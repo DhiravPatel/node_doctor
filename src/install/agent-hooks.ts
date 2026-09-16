@@ -27,7 +27,7 @@ const run = (bin, args) => {
 const args = ["--diff", "--blocking", "none", "--json"];
 const out = existsSync("node_modules/.bin/node-doctor")
   ? run("node_modules/.bin/node-doctor", args)
-  : run("npx", ["--yes", "node-doctor@latest", ...args]);
+  : run("npx", ["--yes", "@dhiravpatel/node-doctor@latest", ...args]);
 
 let report;
 try {

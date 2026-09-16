@@ -33,7 +33,7 @@ const HOOK_BODIES: Record<GitHookKind, string> = {
 if [ -x node_modules/.bin/node-doctor ]; then
   node_modules/.bin/node-doctor --staged --blocking warning || true
 else
-  npx --yes node-doctor@latest --staged --blocking warning || true
+  npx --yes @dhiravpatel/node-doctor@latest --staged --blocking warning || true
 fi
 ${END}`,
   // Whole project: a push is rare, and is the last point before the code
@@ -43,7 +43,7 @@ ${END}`,
 if [ -x node_modules/.bin/node-doctor ]; then
   node_modules/.bin/node-doctor --blocking error || true
 else
-  npx --yes node-doctor@latest --blocking error || true
+  npx --yes @dhiravpatel/node-doctor@latest --blocking error || true
 fi
 ${END}`,
 };

@@ -386,7 +386,7 @@ const VERIFY = (capabilities: Set<string>): string => [
   ),
   "",
   "```bash",
-  "npx node-doctor@latest .",
+  "npx @dhiravpatel/node-doctor@latest .",
   "```",
   "",
   para(

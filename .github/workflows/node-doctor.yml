@@ -28,16 +28,16 @@ jobs:
       - name: Scan base branch (baseline)
         run: |
           git checkout --detach origin/${{ github.base_ref }}
-          npx node-doctor@latest . --json-out /tmp/baseline.json --blocking none
+          npx @dhiravpatel/node-doctor@latest . --json-out /tmp/baseline.json --blocking none
 
       - name: Scan head
         run: |
           git checkout --detach ${{ github.sha }}
-          npx node-doctor@latest . --json-out /tmp/current.json --blocking none
+          npx @dhiravpatel/node-doctor@latest . --json-out /tmp/current.json --blocking none
 
       - name: Report introduced findings only
         run: |
-          npx node-doctor@latest delta \
+          npx @dhiravpatel/node-doctor@latest delta \
             --baseline /tmp/baseline.json \
             --current /tmp/current.json \
             --blocking error

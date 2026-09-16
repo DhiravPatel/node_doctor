@@ -46,7 +46,7 @@ runs:
           git fetch origin "${{ github.base_ref }}" --depth=1 || true
           git checkout --detach "origin/${{ github.base_ref }}" 2>/dev/null \
             || git checkout --detach "${{ github.base_ref }}" || true
-          npx --yes node-doctor@${{ inputs.version }} "${{ inputs.directory }}" \
+          npx --yes @dhiravpatel/node-doctor@${{ inputs.version }} "${{ inputs.directory }}" \
             --json-out "$RUNNER_TEMP/baseline.json" --blocking none || true
           git checkout --detach "${{ github.sha }}" || true
         else
@@ -59,13 +59,13 @@ runs:
         set -e
         ARGS=""
         if [ -n "${{ inputs.sarif-out }}" ]; then ARGS="--sarif-out ${{ inputs.sarif-out }}"; fi
-        npx --yes node-doctor@${{ inputs.version }} "${{ inputs.directory }}" \
+        npx --yes @dhiravpatel/node-doctor@${{ inputs.version }} "${{ inputs.directory }}" \
           --json-out "$RUNNER_TEMP/current.json" --blocking none $ARGS
 
     - name: Compute delta (introduced vs baseline)
       shell: bash
       run: |
-        npx --yes node-doctor@${{ inputs.version }} delta \
+        npx --yes @dhiravpatel/node-doctor@${{ inputs.version }} delta \
           --baseline "$RUNNER_TEMP/baseline.json" \
           --current "$RUNNER_TEMP/current.json" \
           --blocking none --json > "$RUNNER_TEMP/delta.json"
@@ -104,7 +104,7 @@ runs:
     - name: Gate on introduced findings
       shell: bash
       run: |
-        npx --yes node-doctor@${{ inputs.version }} delta \
+        npx --yes @dhiravpatel/node-doctor@${{ inputs.version }} delta \
           --baseline "$RUNNER_TEMP/baseline.json" \
           --current "$RUNNER_TEMP/current.json" \
           --blocking "${{ inputs.blocking }}"

@@ -11,6 +11,98 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Code review: the scoped scan failed open, in every direction
+
+An audit built one real repository per scenario and ran the review path against
+it. Six of the seven ways to scope a run were wrong, and every one of them failed
+**silently, toward a wrong PASS or a wrong gate**:
+
+```
+docs-only branch vs main             → scanned the WHOLE project, 5 errors, exit 1
+unreachable base ref                 → scanned the WHOLE project, nothing on stderr
+shallow clone (no merge base)        → scanned the WHOLE project, nothing on stderr
+--diff HEAD (the documented default) → "✓ No findings", exit 0, with a new defect present
+--changed-files-from + --scope lines → hid every finding, exit 0
+--include-untracked --scope lines    → a brand-new file was never gated
+scanning packages/api inside a repo  → ENOENT, 0 findings, "100/100 healthy", exit 0
+```
+
+One cause sat under most of them: git errors were swallowed into an empty file
+list, and an empty file list was read by the scanner as "no filter" — so a broken
+base reviewed everything, and a docs-only change was gated on findings it never
+touched.
+
+**Two new modules replace the ad-hoc git handling.** `core/git.ts` is the plumbing
+layer: `-z` everywhere (a non-ASCII path came back C-quoted as
+`"src/caf\303\251.js"` and was dropped), `-M` always (rename detection had
+depended on the user's `diff.renames`), repo-root resolution, merge bases, index
+blobs, and errors that name what to do — a missing local branch now says
+`origin/main` resolves and to pass that, because the old advice
+(`git fetch origin main`) was measured NOT to create a local `main`.
+`core/diff-scope.ts` builds the scope on top of it and holds four rules:
+
+- a selector that matches nothing yields an EMPTY scope, never a full scan;
+- a git failure is an error the caller surfaces (exit 2), never an empty answer;
+- the file list, the line ranges, and the bytes analysed all come from the SAME
+  comparison, so they cannot disagree — `--diff <base>` used to take its lines
+  from `base...HEAD` while reading the working tree, so three uncommitted comment
+  lines hid a real defect;
+- `--diff <base>` compares against the MERGE BASE, so commits pushed to the base
+  branch after the fork are not attributed to this change.
+
+`--diff HEAD` now means what bare `--diff` means. `--staged` reports when a file
+has further unstaged edits, because line numbers come from the index while the
+analyzer reads the working tree. `--scope lines` says how many pre-existing
+findings it did not gate, instead of hiding them silently. `--scope lines` with
+only a file list is now a usage error naming the fix, rather than a gate on
+unrelated line numbers.
+
+**Adversarial review of the git layer found four more, all reproduced and fixed.**
+Three reviewers drove it against real repositories; six of their reports did not
+reproduce under default git config (Unicode NFD paths, a case-different scan
+directory, rename pathspecs, range syntax) and are not "fixed". These did:
+
+- `GIT_LITERAL_PATHSPECS=1` made every pathspec match nothing. `git
+  --literal-pathspecs commit` exports it and so does Magit, so it is present in
+  exactly the pre-commit hook this tool installs: measured, a staged edit on line
+  3 gave no ranges and no blob — a staged defect made invisible.
+- An inherited `GIT_DIR`, which git sets for a linked worktree's hooks, made
+  `repoRoot` return the SCAN directory, resurrecting the doubled-path ENOENT.
+- `readContent` followed a symlinked PARENT directory and returned a file from
+  outside the repository for a path git reports as deleted.
+- A directory that exists but cannot be entered was reported as a missing git
+  binary, telling the user to install git, which is installed.
+
+`--no-optional-locks` is now passed on every call. Measured honestly: it does NOT
+stop `git diff HEAD` rewriting a stat-dirty index, so it narrows the window in
+which a review makes the user's own `git add` fail on `index.lock` without
+closing it.
+
+Eighteen behavioural tests for the scope and forty-seven for the git layer, where
+there were none: the audit found the only existing coverage was argument parsing.
+
+### Security: CI, hooks and the agent prompt ran a different author's package
+
+Nine places invoked `node-doctor` unscoped — `npx --yes node-doctor@latest`. This
+project publishes as **`@dhiravpatel/node-doctor`**; the unscoped name on npm
+belongs to someone else entirely (a different tool, by a different maintainer).
+The invocations were in the pre-commit and pre-push hooks, the Cursor/Claude
+post-edit hooks, the generated `CLAUDE.md`, the composite GitHub Action, the
+repository's own workflows, the Markdown PR footer, and the prompt the `fix`
+command hands to an AI agent — several of them inside a job holding a
+`pull-requests: write` token. All nine now name the scoped package, and the tests
+that had pinned the wrong name were updated rather than deleted.
+
+### Fixed alongside
+
+- **`node-doctor ci install` wrote the workflow to `./install/.github/workflows/`**
+  and reported success. The documented verb was being read as the target
+  directory, so CI never ran and nothing said so.
+- **`--json` with `--annotations` produced unparseable output** — both write to
+  stdout and the `::error` lines land after the closing brace. The combination is
+  now refused with the flag that does what was meant (`--json-out`).
+- **`--md-out` was missing from `--help`** despite being parsed and documented.
+
 ### Route extraction: AdonisJS and NestJS reported ZERO routes
 
 An audit built one minimal app per framework and ran the analyzer against each.

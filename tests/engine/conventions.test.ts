@@ -195,8 +195,8 @@ describe("conventions: every citation is one the scanner can actually report", (
     // must not leave " ." / " ," / " ;" / " ()" behind. Checked on the unwrapped text so
     // a line break is not mistaken for a gap.
     for (const tokens of STACKS) {
-      // `npx node-doctor@latest .` legitimately ends in " ." — it is a path argument.
-      const text = flat(generateConventions(project(tokens))).replace("node-doctor@latest .", "");
+      // `npx @dhiravpatel/node-doctor@latest .` legitimately ends in " ." — it is a path argument.
+      const text = flat(generateConventions(project(tokens))).replace("@dhiravpatel/node-doctor@latest .", "");
       const label = tokens.join(", ") || "bare";
       assert.ok(!text.includes(" ()"), `empty parenthetical for [${label}]`);
       // ` ...` (an elided argument list) is prose, not an orphaned period.
@@ -359,7 +359,7 @@ describe("conventions: always-present guidance", () => {
 
   test("verification and the MCP snippet check are always emitted", () => {
     const output = flat(generateConventions(project(["esm"])));
-    assert.ok(output.includes("npx node-doctor@latest ."));
+    assert.ok(output.includes("npx @dhiravpatel/node-doctor@latest ."));
     assert.ok(output.includes("node_doctor_check_snippet"));
     assert.ok(output.includes("before* it reaches disk"));
   });
@@ -522,7 +522,7 @@ describe("conventions: writeConventions", () => {
       assert.equal(result.written.length, 1);
       const content = await readFile(join(dir, "AGENTS.md"), "utf8");
       assert.ok(content.includes("## Every request handler — answer these four questions"));
-      assert.ok(content.includes("npx node-doctor@latest ."));
+      assert.ok(content.includes("npx @dhiravpatel/node-doctor@latest ."));
       assert.ok(content.endsWith("\n"));
     } finally {
       await rm(dir, { recursive: true, force: true });

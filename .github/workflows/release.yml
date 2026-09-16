@@ -58,7 +58,7 @@ jobs:
           npm init -y >/dev/null
           npm install "$GITHUB_WORKSPACE/$TARBALL" --silent
           # The binary must run from a real install, not from the source tree.
-          npx node-doctor --version
+          npx @dhiravpatel/node-doctor --version
           npx node-doctor diagnostics --json > /dev/null
           mkdir -p src && printf 'export const add = (a, b) => a + b;\n' > src/index.js
           npx node-doctor . --json > /dev/null

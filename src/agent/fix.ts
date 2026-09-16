@@ -138,7 +138,7 @@ ${list}${remainder}${reportLine}
 
 ## Verify — don't assume
 
-After your edits, re-run \`npx node-doctor@latest .\` and confirm the health score went up and these findings are gone against the real tool before moving on.
+After your edits, re-run \`npx @dhiravpatel/node-doctor@latest .\` and confirm the health score went up and these findings are gone against the real tool before moving on.
 
 ## Teach me as you go
 

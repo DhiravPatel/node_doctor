@@ -619,8 +619,15 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   const projectDiagnostics = diagnostics.filter((r) => r.scope === "project");
 
   // Resolve the file set.
+  //
+  // An EMPTY `only` is a scope that matched nothing, and it must scan nothing.
+  // Reading it as "no filter" was the fail-open behind every scoped-run defect:
+  // a docs-only branch, nothing staged, or an empty CI changed-file list each
+  // produced `[]`, fell through to the glob below, and gated the pull request on
+  // pre-existing findings it never touched. `undefined` means "no selector was
+  // given", which is the only case a full scan is correct for.
   let files: string[];
-  if (options.only && options.only.length > 0) {
+  if (options.only !== undefined) {
     files = options.only.slice().sort();
   } else {
     const found = await fg([SOURCE_GLOB], {

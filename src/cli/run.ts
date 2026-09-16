@@ -86,6 +86,14 @@ import type { NodeDoctorConfig } from "../core/config.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { startLanguageServer } from "../lsp/server.ts";
 import type { Finding } from "../core/types.ts";
+import {
+  ScopeError,
+  changedLineIndex,
+  hasGitScopeSelector,
+  isOnChangedLine,
+  resolveDiffScope,
+} from "../core/diff-scope.ts";
+import type { DiffScope } from "../core/diff-scope.ts";
 
 /** Clickable OSC-8 links only in known-capable interactive terminals. */
 const HYPERLINK_TERMS = new Set(["iTerm.app", "WezTerm", "vscode", "Hyper", "ghostty", "rio"]);
@@ -200,58 +208,55 @@ const gitFiles = async (dir: string, subcommand: string[]): Promise<string[]> =>
 const hasScopeSelector = (args: ParsedArgs): boolean =>
   args.staged || args.diff !== undefined || !!args.only || !!args.changedFilesFrom;
 
-/** Resolve an explicit file subset for --only / --diff / --staged / --changed-files-from. */
-const resolveOnly = async (args: ParsedArgs, dir: string): Promise<string[] | undefined> => {
-  const files = new Set<string>();
+/**
+ * Resolve the scope of a run: which files, and which of their lines are new.
+ *
+ * The git-backed selectors (`--diff`, `--staged`, `--changed-files-from`) are
+ * answered by `core/diff-scope.ts`, which fails LOUDLY — an unreachable base, a
+ * shallow clone, or a directory that is not a repository throws rather than
+ * degrading to an empty list. That distinction is the whole point: an empty list
+ * used to mean "scan everything", so a broken base silently reviewed the entire
+ * project and a docs-only branch failed on findings it never touched.
+ *
+ * `--only` is a plain glob over the file system and needs no repository.
+ */
+const resolveScope = async (
+  args: ParsedArgs,
+  dir: string,
+): Promise<{ only: string[] | undefined; scope: DiffScope | null }> => {
+  const scope = await resolveDiffScope(
+    {
+      diff: args.diff === undefined ? undefined : args.diff === "" ? true : args.diff,
+      staged: args.staged,
+      changedFilesFrom: args.changedFilesFrom,
+      includeUntracked: args.includeUntracked,
+      lineScope: args.scope === "lines",
+    },
+    dir,
+  );
 
-  if (args.staged) {
-    for (const f of await gitFiles(dir, ["diff", "--cached", "--name-only", "--diff-filter=d"])) {
-      if (SOURCE_EXT.test(f)) files.add(resolve(dir, f));
-    }
-  }
-  if (args.diff !== undefined) {
-    const base = args.diff || "HEAD";
-    const range = args.diff ? `${base}...HEAD` : "HEAD";
-    for (const f of await gitFiles(dir, ["diff", "--name-only", "--diff-filter=d", range])) {
-      if (SOURCE_EXT.test(f)) files.add(resolve(dir, f));
-    }
-  }
+  const files = new Set<string>();
+  if (scope) for (const file of scope.files) files.add(file.absPath);
+
   if (args.only) {
     const fg = (await import("fast-glob")).default;
     const matched = await fg([args.only], { cwd: dir, absolute: true, dot: false, suppressErrors: true });
     for (const f of matched) if (SOURCE_EXT.test(f)) files.add(f);
   }
-  // The plumbing the CI Action uses: a newline-delimited changed-file list.
-  if (args.changedFilesFrom) {
-    try {
-      const raw = await readFile(resolve(args.changedFilesFrom), "utf8");
-      for (const line of raw.split("\n")) {
-        const f = line.trim();
-        if (f && SOURCE_EXT.test(f)) files.add(resolve(dir, f));
-      }
-    } catch (err) {
-      process.stderr.write(
-        `node-doctor: --changed-files-from ${args.changedFilesFrom}: ${err instanceof Error ? err.message : String(err)}\n`,
-      );
-    }
-  }
 
-  if (!hasScopeSelector(args)) {
+  if (scope === null && !args.only) {
     if (args.includeUntracked) {
       process.stderr.write("node-doctor: --include-untracked needs a scope (--staged/--diff/--only); ignoring.\n");
     }
-    return undefined;
+    return { only: undefined, scope: null };
   }
 
-  // Optionally add untracked (but gitignored-respecting) files to the scope.
-  if (args.includeUntracked) {
-    for (const f of await gitFiles(dir, ["ls-files", "--others", "--exclude-standard"])) {
-      if (SOURCE_EXT.test(f)) files.add(resolve(dir, f));
-    }
-  }
-
-  return [...files];
+  return { only: [...files], scope };
 };
+
+/** Back-compat wrapper for the commands that only need the file list. */
+const resolveOnly = async (args: ParsedArgs, dir: string): Promise<string[] | undefined> =>
+  (await resolveScope(args, dir)).only;
 
 /**
  * Changed line ranges per file (normalized path → [start,end] inclusive), from
@@ -355,6 +360,7 @@ Options:
   --json-out <path>      Write the JSON report to a file
   --sarif-out <path>     Write a SARIF 2.1.0 report to a file
   --html-out <path>      Write a self-contained HTML report to a file
+  --md-out <path>        Write a Markdown summary to a file (for a PR comment)
   --annotations          Emit GitHub Actions annotation lines
   --score                Print only the health score (quiet, for badges/CI)
   --fix                  Apply safe autofixes (e.g. node: protocol imports)
@@ -599,7 +605,21 @@ const runWorkspaceScan = async (
 
 const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   const { dir, config } = await resolveScanTarget(args);
-  const only = await resolveOnly(args, dir);
+  const { only, scope } = await resolveScope(args, dir);
+
+  // A selector that matched nothing reviews nothing. Saying so explicitly is the
+  // difference between "this change is clean" and the old silent full scan.
+  if (scope !== null && scope.empty && !args.only) {
+    if (!args.json && !args.scoreOnly) {
+      process.stderr.write(`node-doctor: no changed source files in scope (${scope.describe}) — nothing to review.\n`);
+    }
+  }
+  for (const drifted of scope?.driftWarnings ?? []) {
+    process.stderr.write(
+      `node-doctor: ${drifted} has unstaged edits — --staged numbers lines from the index but analyses the ` +
+        "working tree, so a finding in this file may be attributed to the wrong line.\n",
+    );
+  }
 
   // Monorepo: when the root declares workspaces and this isn't a scoped/targeted
   // scan, scan every member project and aggregate a worst-of report.
@@ -665,11 +685,19 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   // lines (falls back to the file set with a warning when no base is available).
   let gated = report.findings;
   if (args.scope === "lines") {
-    const ranges = await changedLineRanges(args, dir);
-    if (!ranges) {
-      process.stderr.write("node-doctor: --scope lines needs a git base; falling back to file scope.\n");
+    if (scope === null) {
+      process.stderr.write("node-doctor: --scope lines needs --diff or --staged; gating on every finding.\n");
     } else {
-      gated = report.findings.filter((f) => inChangedRanges(f, ranges));
+      // The ranges come from the SAME comparison that chose the files, so a
+      // finding's line and the bytes it was found in cannot disagree.
+      const index = changedLineIndex(scope);
+      gated = report.findings.filter((f) => isOnChangedLine(index, f.normalizedFilePath, f.line));
+      const hidden = report.findings.length - gated.length;
+      if (hidden > 0 && !args.json && !args.scoreOnly) {
+        process.stderr.write(
+          `node-doctor: ${hidden} pre-existing finding(s) on unchanged lines are not gated (--scope lines).\n`,
+        );
+      }
     }
   }
 
@@ -689,6 +717,17 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   if (args.sarifOut) await writeFile(resolve(args.sarifOut), toSarif(report, { version }) + "\n");
   if (args.htmlOut) await writeFile(resolve(args.htmlOut), toHtml(report, { version }));
   if (args.mdOut) await writeFile(resolve(args.mdOut), renderReportMarkdown(report));
+
+  if (args.json && args.annotations) {
+    // Both write to stdout, and the annotation lines land AFTER the closing
+    // brace — measured, JSON.parse then fails at the first `::`. Refuse the
+    // combination and name the flag that does what the user meant.
+    process.stderr.write(
+      "node-doctor: --json and --annotations both write to stdout, which produces unparseable output. " +
+        "Use --json-out <path> with --annotations.\n",
+    );
+    return 2;
+  }
 
   if (args.json) {
     const payload = dead ? { ...scopedReport, deadCode: dead } : scopedReport;
@@ -871,8 +910,12 @@ const runGitHook = async (args: ParsedArgs): Promise<number> => {
 };
 
 const runCi = async (args: ParsedArgs): Promise<number> => {
-  const cwd = resolve(args.positionals[0] ?? ".");
-  // Accept `ci install` (or bare `ci`); the verb is documentary.
+  // `ci install` is the documented spelling, and the verb is documentary — but
+  // it was being read as the TARGET DIRECTORY, so the documented command wrote
+  // the workflow to ./install/.github/workflows/, reported success, and left a
+  // file GitHub never reads. Drop the verb before resolving the directory.
+  const positional = args.positionals[0] === "install" ? args.positionals[1] : args.positionals[0];
+  const cwd = resolve(positional ?? ".");
   const result = await installCiWorkflow(cwd);
   if (result.action === "skipped") {
     process.stderr.write(`node-doctor ci: ${result.path} already exists — leaving it untouched.\n`);
@@ -2122,6 +2165,15 @@ export const main = async (argv: string[]): Promise<number> => {
         return args.watch ? await runWatch(args, version) : await runScan(args, version);
     }
   } catch (err) {
+    // A scope that cannot be built is a usage or repository-state error, and it
+    // must STOP the run. Degrading to a full scan was how an unreachable base ref
+    // or a shallow clone silently reviewed the whole project and gated a pull
+    // request on findings it never touched.
+    if (err instanceof ScopeError) {
+      if (args.json) process.stdout.write(toJsonError(err, { compact: args.jsonCompact }) + "\n");
+      else process.stderr.write(`node-doctor: ${err.message}\n`);
+      return 2;
+    }
     // A bad scan target is a usage error, not a crash — no stack, just the fact.
     if (err instanceof ScanTargetError) {
       if (args.json) process.stdout.write(toJsonError(err, { compact: args.jsonCompact }) + "\n");

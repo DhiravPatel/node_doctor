@@ -19,7 +19,7 @@ describe("agent-fix prompt builder", () => {
     assert.match(prompt, /node-doctor\/no-/); // a diagnostic id
     assert.match(prompt, /:\d+:\d+/); // a file:line:col site
     assert.match(prompt, /suppress or silence/i);
-    assert.match(prompt, /npx node-doctor@latest \./); // verify step
+    assert.match(prompt, /npx @dhiravpatel\/node-doctor@latest \./); // verify step, and the SCOPED package
     assert.match(prompt, /Teach me/);
     assert.match(prompt, /\/tmp\/report\.json/); // report pointer
   });

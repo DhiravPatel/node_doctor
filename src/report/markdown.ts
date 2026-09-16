@@ -81,7 +81,7 @@ export const renderDeltaMarkdown = (
     lines.push(`✅ ${resolved.length} finding(s) resolved by this change.`);
   }
   lines.push("");
-  lines.push("<sub>Reports only findings this change introduced (evidence-based baseline delta). Run `npx node-doctor@latest .` locally.</sub>");
+  lines.push("<sub>Reports only findings this change introduced (evidence-based baseline delta). Run `npx @dhiravpatel/node-doctor@latest .` locally.</sub>");
   lines.push("");
   return lines.join("\n");
 };

@@ -1261,7 +1261,7 @@ Health score, dependency graph, API graph, architecture graph, database graph, r
 - Hover explanations (rule + recommendation).
 
 ## 42. Git Integration
-**Status: Core** for diff analysis, pre-commit hooks, and blame analysis; **Planned** for PR inline comments and pre-push hooks.
+**Status: Core** for diff analysis, pre-commit hooks, and blame analysis; **Planned** for PR inline comments.
 
 - PR scanning (inline comments on introduced findings) *(Planned)*.
 - Commit scanning — `--diff`, `--staged`, `--changed-files-from`.
@@ -1269,6 +1269,28 @@ Health score, dependency graph, API graph, architecture graph, database graph, r
 - **Blame analysis** — `node-doctor blame` (aliases `finding-age`, `age`).
 - Pre-commit hooks — `node-doctor install --git-hook`.
 - **Pre-push hooks** — `node-doctor install --git-hook pre-push`.
+
+**The scoped scan was rebuilt on a real git layer, because it failed open in every direction.** An audit built one repository per scenario and ran the review path against it. Six of the seven ways to scope a run were wrong, and every one failed *silently*, toward a wrong pass or a wrong gate:
+
+| scenario | before | after |
+| --- | --- | --- |
+| docs-only branch vs `main` | scanned the **whole project**, 5 errors, exit 1 | reviews nothing, exit 0 |
+| unreachable base ref | scanned the **whole project**, nothing on stderr | exit 2, naming the ref and the fix |
+| shallow clone, no merge base | scanned the **whole project**, silently | exit 2, says to fetch full history |
+| `--diff HEAD` (the documented default) | `No findings`, exit 0, with a new defect present | finds it, exit 1 |
+| `--changed-files-from` + `--scope lines` | hid every finding, exit 0 | usage error naming the fix |
+| `--include-untracked --scope lines` | a brand-new file was never gated | gated, every line counts as changed |
+| scanning `packages/api` inside a repo | ENOENT, 0 findings, **100/100 healthy**, exit 0 | finds the defect, exit 1 |
+
+**One cause sat under most of them.** Git errors were swallowed into an empty file list, and an empty file list was read by the scanner as "no filter" — so a broken base reviewed everything, and a change that touched no source file was gated on findings it never introduced. The distinction the engine now makes is between *no selector was given* (the only case a full scan is correct for) and *a selector matched nothing* (review nothing).
+
+`core/git.ts` is the plumbing: `-z` everywhere, because a non-ASCII path came back C-quoted and was dropped; `-M` always, because rename detection had depended on the user's `diff.renames`, and with it off a rename became delete-plus-add that gated a whole file's pre-existing findings as new; plus repo-root resolution, merge bases, index blobs, and errors that name a command that works — a missing local branch now points at `origin/main`, because the old advice, `git fetch origin main`, was measured **not** to create a local `main`.
+
+`core/diff-scope.ts` holds four rules: an empty match is an empty scope, never a full scan; a git failure is an error the caller surfaces; the file list, the line ranges and the bytes analysed all come from the **same** comparison, so they cannot disagree; and `--diff <base>` compares against the **merge base**, so commits pushed to the base branch after the fork are not attributed to this change.
+
+**Adversarial review of the git layer found four more, each reproduced before it was fixed** — and six reports that did *not* reproduce under default git config are recorded as such rather than counted as fixes. The real ones were all silent wrong answers: `GIT_LITERAL_PATHSPECS=1`, which `git --literal-pathspecs commit` and Magit export into every hook environment, made each pathspec match nothing, so a staged edit on line 3 yielded no ranges and no blob; an inherited `GIT_DIR`, which git sets for a linked worktree's hooks, made the repo root come back as the *scan* directory and resurrected the doubled-path ENOENT; `readContent` followed a symlinked parent directory and returned a file from outside the repository for a path git reports as deleted; and a directory that exists but cannot be entered was reported as a missing git binary, telling the user to install software that is installed.
+
+Sixty-five behavioural tests now cover this, where the audit found the only existing coverage was argument parsing.
 
 **The two hooks get deliberately different scans**, because they run at different rates. `pre-commit` stays staged-only: a commit happens dozens of times a day, and a full scan there is a tax people uninstall rather than pay. `pre-push` scans the whole project at `--blocking error`, because a push is rare and is the last point before the code becomes somebody else's problem. Both stay advisory and say in a comment how to enforce; a bare `--git-hook` behaves exactly as it always has.
 
