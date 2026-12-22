@@ -1,7 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { Binding } from "../../core/scope.ts";
+import { collectDescendants, walk } from "../../core/walk.ts";
 import {
   getMethodName,
+  getPropertyValue,
+  isFunctionLike,
   hasInterpolation,
   isStringConcatWithVariable,
   looksCallerControlled,
@@ -30,7 +34,9 @@ import {
  *  - an ESCAPING/QUOTING call — `escape`, `escapeId`, `escapeLiteral`,
  *    `quoteIdent`, … — or a quote-doubling `.replace(/"/g, '""')`;
  *  - a NUMERIC coercion — `Number(x)`, `parseInt(x)`, `Math.*(…)`, `.length`;
- *  - a `const` bound to a plain literal.
+ *  - anything ASSEMBLED from literals: a `conditions` array of literal clauses
+ *    and its `.join(" AND ")`, a column list, a ternary between two fragments, a
+ *    module-level function of constants or returning only such text — provided every write to it is inert.
  *
  * Also silent in a MIGRATION file unless request data reaches the query: a
  * migration interpolates table prefixes and column constants into DDL, and is
@@ -111,7 +117,7 @@ const isPlaceholderList = (n: AstNode): boolean => {
 };
 
 /** Names of escaping/quoting functions across mysql, pg, pg-format, knex and hand-rolled helpers. */
-const ESCAPE_CALL_RE = /^(?:escape(?:Id|Identifier|Literal|String|Value)?|quote(?:Ident|Identifier|Literal|Name|Table|Column)?|quote_ident|quote_literal|sqlIdent|ident)$/i;
+const ESCAPE_CALL_RE = /^(?:escape(?:Id|Identifier|Literal|String|Value)?|quote(?:Ident|Identifier|Literal|Name|Table|Column)?|quote_ident|quote_literal|sqlIdent|ident|escapeSql(?:Identifier|Literal|String|Value)?)$/i;
 
 const isEscapeCall = (n: AstNode): boolean => {
   if (n.type !== "CallExpression") return false;
@@ -145,24 +151,143 @@ const isNumeric = (n: AstNode): boolean => {
   return false;
 };
 
-/** Is this interpolated piece incapable of carrying caller data into the SQL grammar? */
-const isInert = (n: AstNode, ctx: DiagnosticContext, hops: number): boolean => {
-  if (n.type === "ParenthesizedExpression") return isInert(n.expression, ctx, hops);
-  if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
-  if (n.type === "Literal") return true;
-  if (n.type === "TemplateLiteral" && ((n.expressions as AstNode[]) ?? []).length === 0) return true;
-  if (n.type === "Identifier" && hops > 0) {
-    const binding = ctx.scope.getBinding(n.name, n);
-    const init = binding?.initNode;
-    // A plain `const x = …` only — destructuring binds a PART of its initializer.
-    const decl = binding?.declNode;
-    if (binding?.kind !== "const" || !init || decl?.parent?.type !== "VariableDeclarator" || decl.parent.id !== decl) {
-      return false;
-    }
-    return isInert(init, ctx, hops - 1);
+/** Every value a binding ever holds: its initializers, assignments, and pushed elements. */
+const bindingWrites = new WeakMap<AstNode, Map<Binding, AstNode[]>>();
+const ARRAY_ADDERS = new Set(["push", "unshift", "splice"]);
+
+const writesTo = (binding: Binding, ctx: DiagnosticContext): AstNode[] => {
+  let index = bindingWrites.get(ctx.program);
+  if (!index) {
+    index = new Map();
+    const add = (id: AstNode, value: AstNode | null | undefined): void => {
+      const target = ctx.scope.resolveIdentifier(id);
+      if (target && value) index!.set(target, [...(index!.get(target) ?? []), value]);
+    };
+    walk(ctx.program, {
+      enter: (n) => {
+        // A destructured or loop-bound name takes a value this cannot follow. The
+        // pattern (or loop) itself is recorded as the write, which is never inert.
+        const opaque = (pattern: AstNode, marker: AstNode): void => {
+          for (const id of collectDescendants(pattern, (x) => x.type === "Identifier", undefined, true)) add(id, marker);
+        };
+        if (n.type === "VariableDeclarator") {
+          if (n.id?.type === "Identifier") add(n.id, n.init);
+          else if (n.id?.type === "ObjectPattern") {
+            // `{ where }` records the property itself, which names the part taken.
+            for (const p of n.id.properties as AstNode[]) opaque((p.value ?? p.argument) as AstNode, p);
+          } else opaque(n.id, n.id);
+        } else if (n.type === "ForOfStatement" || n.type === "ForInStatement") {
+          opaque(n.left.type === "VariableDeclaration" ? n.left.declarations[0].id : n.left, n);
+        } else if (n.type === "AssignmentExpression" && /Pattern$/.test(n.left.type)) {
+          opaque(n.left, n.left);
+        } else if (n.type === "AssignmentExpression") {
+          // `parts[i] = x` writes into `parts` just as `parts = x` replaces it.
+          let target = n.left as AstNode;
+          while (target?.type === "MemberExpression") target = target.object as AstNode;
+          if (target?.type === "Identifier") add(target, n.right);
+        } else if (n.type === "CallExpression" && ARRAY_ADDERS.has(getMethodName(n) ?? "")) {
+          const target = calleeObject(n);
+          if (target?.type === "Identifier") for (const arg of n.arguments as AstNode[]) add(target, arg);
+        }
+      },
+    });
+    bindingWrites.set(ctx.program, index);
   }
-  return false;
+  return index.get(binding) ?? [];
 };
+
+/**
+ * What a synchronous function in this file returns, or null when that is not
+ * plain to see. With `key`, the value of that property of the returned object:
+ * `const { where, params } = buildWhere(filters)` takes only `where`.
+ */
+const returnedValues = (call: AstNode | null | undefined, key: string | null, ctx: DiagnosticContext): AstNode[] | null => {
+  if (call?.type !== "CallExpression" || call.callee?.type !== "Identifier") return null;
+  const binding = ctx.scope.resolveIdentifier(call.callee);
+  const fn = binding?.scopeKind === "module" && binding.kind !== "let" ? binding.initNode : null;
+  if (!fn || !isFunctionLike(fn) || fn.async || fn.generator) return null;
+  const returned: (AstNode | null)[] =
+    fn.body.type === "BlockStatement"
+      ? collectDescendants(fn.body, (n) => n.type === "ReturnStatement", isFunctionLike).map((r) => r.argument)
+      : [fn.body];
+  const values = returned.map((r) => {
+    const value = r?.type === "ParenthesizedExpression" ? (r.expression as AstNode) : r;
+    // A spread could override the property, so it hides what is returned.
+    if (key === null || value?.type !== "ObjectExpression") return key === null ? value : null;
+    return value.properties.some((p: AstNode) => p.type !== "Property") ? null : getPropertyValue(value, key);
+  });
+  return values.length > 0 && values.every((v): v is AstNode => !!v) ? values : null;
+};
+
+/** `SalesforceObject.CONTACT`: an enum member or constant, by the convention for both. */
+const isConstantMember = (n: AstNode): boolean =>
+  n.type === "MemberExpression" &&
+  !n.computed &&
+  n.object?.type === "Identifier" &&
+  /^[A-Z]/.test(n.object.name) &&
+  /^[A-Z][A-Z0-9_]*$/.test(String(n.property?.name ?? ""));
+
+/**
+ * Is this interpolated piece incapable of carrying data into the SQL grammar?
+ *
+ * Structural: a value is inert when everything it is assembled FROM is. That
+ * covers the ordinary query builder — a `conditions` array of literal clauses
+ * joined with `AND`, a column list, a ternary between two fragments — with every
+ * write to the variable checked, so one `conditions.push(req.query.x)` disproves it.
+ */
+const isInert = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
+  if (!n) return false;
+  const all = (nodes: (AstNode | null)[]): boolean => nodes.every((x) => isInert(x, ctx, hops));
+  switch (n.type) {
+    case "Literal":
+      return true;
+    case "ParenthesizedExpression":
+    case "TSAsExpression":
+    case "TSSatisfiesExpression":
+    case "TSNonNullExpression":
+      return isInert(n.expression, ctx, hops);
+    case "SpreadElement":
+      return isInert(n.argument, ctx, hops);
+    case "TemplateLiteral":
+      return all(n.expressions);
+    case "ArrayExpression":
+      return all(n.elements);
+    case "ConditionalExpression":
+      return all([n.consequent, n.alternate]);
+    case "LogicalExpression":
+      return all([n.left, n.right]);
+    case "BinaryExpression":
+      return n.operator === "+" ? all([n.left, n.right]) : isNumeric(n);
+    case "MemberExpression":
+      return isNumeric(n) || isConstantMember(n);
+    case "Identifier": {
+      const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
+      if (!binding || !["const", "let", "var"].includes(binding.kind)) return false;
+      const writes = writesTo(binding, ctx);
+      return writes.length > 0 && writes.every((w) => isInert(w, ctx, hops - 1));
+    }
+    case "Property": {
+      // A destructured name: `const { where } = buildWhere(filters)`.
+      const declarator = n.parent?.parent as AstNode | undefined;
+      if (n.computed || n.value?.type !== "Identifier" || declarator?.type !== "VariableDeclarator") return false;
+      const values = returnedValues(declarator.init, String(n.key.name ?? n.key.value), ctx);
+      return values !== null && values.every((v) => isInert(v, ctx, hops - 1));
+    }
+    case "CallExpression": {
+      if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
+      if (getMethodName(n) === "join" && calleeObject(n)) return isInert(calleeObject(n), ctx, hops) && all(n.arguments);
+      // `dtSelect(DATE_COLUMNS)`: a module-level function of constants is a constant.
+      const values = returnedValues(n, null, ctx);
+      if (values === null || hops === 0) return false;
+      return (n.arguments.length > 0 && all(n.arguments)) || values.every((v) => isInert(v, ctx, hops - 1));
+    }
+    default:
+      return isNumeric(n);
+  }
+};
+
+/** Enough for clause → clauses array → spread sub-array → column constant. */
+const MAX_HOPS = 5;
 
 const MIGRATION_PATH_RE = /(^|\/)migrations?\//i;
 
@@ -192,7 +317,7 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
       // Inert pieces cannot carry data whatever their provenance: a placeholder
       // list built from a tainted array discards every element.
       const parts = interpolatedParts(arg0);
-      if (parts.length > 0 && parts.every((p) => isInert(p, ctx, 2))) return;
+      if (parts.length > 0 && parts.every((p) => isInert(p, ctx, MAX_HOPS))) return;
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
       if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return;
       ctx.report(

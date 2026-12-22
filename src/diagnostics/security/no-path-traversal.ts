@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, rootObjectName, looksCallerControlled, findEnclosingFunction } from "../../core/ast.ts";
+import { getMethodName, rootObjectName, staticMemberPath, looksCallerControlled, findEnclosingFunction } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -23,6 +23,18 @@ const hasContainmentGuard = (scope: AstNode): boolean =>
     return !!m && GUARD_METHODS.has(m);
   }) !== null;
 
+/**
+ * A directory the SERVER chose, whatever object carries it: a job runner's
+ * `ctx.workDir`, or `config.backup_folder` read from the app's own settings.
+ * A request's own data never matches, because it hangs off `params`/`query`/`body`.
+ */
+const SERVER_CHOSEN_PATH = /^(?:ctx|context)\.\w*(?:Dir|Directory|Folder|Root)$|(?:^|\.)(?:config|settings|env)\.\w+$/;
+
+const isServerChosen = (arg: AstNode): boolean => {
+  const path = staticMemberPath(arg);
+  return path !== null && SERVER_CHOSEN_PATH.test(path) && !/\b(?:req|request|params|query|body)\b/.test(path);
+};
+
 export const noPathTraversal = defineDiagnostic({
   id: "no-path-traversal",
   title: "Filesystem path built from caller input without containment",
@@ -38,8 +50,8 @@ export const noPathTraversal = defineDiagnostic({
       const root = rootObjectName(node.callee);
       if (!root || !/path/i.test(root)) return;
 
-      const callerControlled = (node.arguments as AstNode[]).some((a) =>
-        looksCallerControlled(a, ctx.taintedBindings),
+      const callerControlled = (node.arguments as AstNode[]).some(
+        (a) => !isServerChosen(a) && looksCallerControlled(a, ctx.taintedBindings),
       );
       if (!callerControlled) return;
 

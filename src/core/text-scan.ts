@@ -16,6 +16,7 @@ import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import fg from "fast-glob";
 import { PLUGIN, confidenceOf, type Category, type Severity, type Finding, type Confidence } from "./types.ts";
+import { classifyFileContext, isRelaxedInContext } from "./file-context.ts";
 import { BUILTIN_IGNORES, effectiveSetting, settingsForFile, globToRegExp, type NodeDoctorConfig } from "./config.ts";
 
 const execFileAsync = promisify(execFile);
@@ -169,9 +170,11 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
     const byteLength = Buffer.byteLength(content);
     const perFile = settingsForFile(config, normalizedFilePath);
     const contentLines = content.split("\n");
+    const context = classifyFileContext(normalizedFilePath, content);
 
     for (const { d } of applicable) {
       if (byteLength > (d.maxBytes ?? DEFAULT_MAX_BYTES)) continue;
+      if (isRelaxedInContext(d.id, context)) continue;
       const setting = perFile[d.id] ?? effectiveSetting(d.id, d.severity, config);
       if (setting === "off") continue;
 

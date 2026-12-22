@@ -11,6 +11,83 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: fixed-size loops, closed key spaces, and placeholder secrets
+
+On the same corpus, findings fell from **4,736 to 4,605**, and error-severity
+findings from **1,451 to 1,352**, with no new ones.
+
+```
+no-committed-env-secret                36 →   2
+no-secret-in-config-file               35 →  11
+no-query-in-loop                      416 → 387
+no-unbounded-promise-all              875 → 861
+no-hardcoded-secret-literal            85 →  73
+no-unbounded-module-cache             117 → 107
+no-dead-async                         357 → 349
+```
+
+- **`no-query-in-loop`** is silent when the code fixes the number of iterations: a literal list, a `const` array nothing appends to, `Object.keys` of a literal object, or a counting loop up to 20. A list read from data, a spread, or a `push` anywhere in the file still counts.
+- **`no-unbounded-promise-all`** needs each element to start async work: an `async` callback that awaits, or a callback that returns a call or makes one as a statement. A callback that only builds objects settles synchronously.
+- **`no-unbounded-module-cache`** is silent when the key space is closed: a literal union, an enum, a same-file alias of either, a constructor (`Map<Class, …>` in a DI container), or only literal keys. An imported key type still counts as open.
+- **`no-hardcoded-secret-literal`** ignores PEM blocks with an elided body (`MIIE....`, `<...>`), n8n's `__n8n_EMPTY_VALUE_<uuid>` sentinels, `*_SCOPES`/`*_PERMISSIONS` names, and a camelCase word bound to a non-password name (`AZURE_CREDENTIALS = 'azureAiSearchApi'`).
+- **`no-committed-env-secret`** skips keys that name a secret's location (`*_HEADER_NAME`), and `.env.test` values that announce they are fixtures (`test-meta-token`). A generated-looking value in `.env.test` still fires.
+- **`no-secret-in-config-file`** ignores the access key ID inside a presigned URL's `X-Amz-Credential=`. The ID is public by design, and the secret never appears in the URL. A bare key on the same line still fires.
+- **`no-dead-async`** treats a Fastify plugin (`fastify` parameter or `FastifyInstance`) and VS Code's `activate(context: ExtensionContext)` as host contracts: both hosts read the `async` keyword.
+
+### Accuracy: `Promise.all` was mistaken for a route, and error rules judged by name
+
+On the same corpus, findings fell from **5,027 to 4,736**, with no new ones. Most
+of the removed findings were error-severity.
+
+```
+no-sql-template-interpolation         136 →  69
+no-math-random-for-token               63 →  47   (test files)
+no-weak-hash-for-password              31 →  10
+no-missing-catch-on-async-iife         30 →   7
+no-missing-await-on-query              24 →  11
+no-express4-removed-api                22 →   0
+no-weak-cipher                         22 →   1   (test files)
+no-path-traversal                      17 →   7
+no-listener-added-per-request          10 →   0
+no-tainted-sink-via-helper              8 →   0
+```
+
+- **Request handlers.** `Promise.all(xs.map(fn))` matched the route verb `all`, so `fn` was treated as a request handler. So were callbacks to `http.get(url, cb)`, `cache.get(key, loader)` and sqlite's `db.all(sql, cb)`. Every request-path rule inherited the mistake. A callback inside a real handler is still covered.
+- **`no-express4-removed-api`** looked method names up with `in`, so an inherited name such as `toString` counted as a removed API. It now needs an own key, and `req.param` must be called on the request itself.
+- **`no-tainted-sink-via-helper`** reported `/re/.exec(text)` as a shell command. All shell rules now share one definition: a bare `exec`, or `exec` on `child_process`.
+- **`no-weak-hash-for-password`** judges what is hashed, or what the result is called. A password elsewhere in the function no longer counts, so `Content-MD5`, Gravatar hashes, cache keys and digest auth are silent.
+- **`no-missing-await-on-query`** is silent where there is no promise: callback-style calls, `pool.on("connection", …)` setup, and synchronous stores such as better-sqlite3.
+- **`no-sql-template-interpolation`** follows how the SQL was assembled. A `conditions` array of literal clauses, a column list, a ternary, or a same-file builder that returns only literal text is inert. One non-literal write disproves it.
+- **`no-query-in-loop`** is silent when the loop supplies the table name, which cannot be batched.
+- **`no-listener-added-per-request`** and **`no-path-traversal`** recognize emitters obtained in the handler, and directories the server chose (`ctx.workDir`, `config.backup_folder`).
+- **File roles.** Rules that need an attacker (injection, weak ciphers, disabled TLS, and similar) are relaxed in tests. Committed-credential and plain-bug rules are not. Build-tool configs such as `vite.config.js` are a new role, separate from application config. Infrastructure rules skip test fixtures.
+- **Bundles.** A small minified file with a content-hashed name (`landing-CeHXhRNP.js`) is skipped as build output, and so is `playwright-report/`.
+- **Self-check.** A new test runs the ReDoS analyzer over every regex literal in `src/`.
+
+### Accuracy: ReDoS is now proven, and browser code is not a server
+
+On the same corpus, findings fell from **11,329 to 5,027**, with no new ones.
+
+```
+no-dead-async                        4937 → 358
+no-unbounded-promise-all             1086 → 875
+require-pagination-limit              804 → 563
+require-fetch-timeout                 790 → 468
+no-unbounded-module-cache             377 → 117
+no-missing-stream-error-handler       331 →  26
+no-timing-unsafe-secret-compare       222 → 147
+no-redos-prone-regex                  140 →   4
+no-unsafe-regexp-from-input           116 →  16
+secret-in-env-fallback                 47 →   9
+no-substring-host-check                45 →  18
+```
+
+- **`no-redos-prone-regex`** builds the automaton and reports only exponential ambiguity, instead of matching a nested-quantifier shape. Of 4,047 distinct corpus regexes, the old rule flagged 143, of which 13 were exponential. The new one flags 26, and 23 of those were confirmed by hanging V8.
+- **Browser code** is a new file role, taken from the nearest `package.json` and the file's own text. Rules about a long-lived server process (fetch timeouts, module caches, timing-safe comparison) no longer apply there.
+- **`no-dead-async`** is silent where `async` is part of someone else's contract: framework hooks, `"use server"` actions, generators, and test callbacks.
+- The other rules above now need evidence of the defect: a real stream for `.pipe`, an unbounded collection for `Promise.all`, and unescaped input for `new RegExp`.
+- **Cache:** the tool version is part of the cache key. An upgrade used to serve findings computed by the previous version.
+
 ### Accuracy: false positives cut by a quarter, measured on 72 real projects
 
 Every default-on rule was run over a local corpus of 72 Node.js backends and

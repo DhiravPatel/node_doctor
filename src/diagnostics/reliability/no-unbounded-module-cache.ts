@@ -17,6 +17,12 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ function group(items) { const m = new Map(); ...; return m; }  // function-scoped
  * ✅ for (const c of COUNTRIES) byCode.set(c.code, c);  // filled once, at load
  * ✅ export function registerHandler(k, h) { handlers.set(k, h); }  // a registry
+ * ✅ const templates = new Map<TemplateName, string>();  // keyed by a closed set
+ * ✅ cache.set("config", load());                       // only literal keys
+ *
+ * A cache can only grow as far as its key space. When the key type is a union of
+ * literals, an enum, or a class (a DI container keyed by constructor), or every
+ * write uses a literal key, the number of entries is fixed by the code.
  */
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
@@ -24,6 +30,48 @@ const EVICT_METHODS = new Set(["delete", "clear", "evict", "prune", "expire", "r
 
 /** Registration runs once per handler at startup, not once per request. */
 const REGISTRAR_RE = /^(?:register|define|declare)(?=[A-Z_]|$)/;
+
+/** Key types whose values are fixed by the code: constructors and DI tokens. */
+const CODE_DEFINED_KEY = /^(?:Class|Constructor|Newable|Function|ServiceIdentifier|InjectionToken)$|Ctor$/;
+
+/** Is this key type a closed set — literals, an enum, or a type the code itself defines? */
+const isClosedKeyType = (type: AstNode | null | undefined, program: AstNode, depth = 0): boolean => {
+  if (!type || depth > 3) return false;
+  switch (type.type) {
+    case "TSLiteralType":
+    case "TSBooleanKeyword":
+    case "TSTypeOperator": // `keyof typeof CONFIG`
+      return true;
+    case "TSUnionType":
+      return (type.types as AstNode[]).every((t) => isClosedKeyType(t, program, depth + 1));
+    case "TSTypeReference": {
+      const name = type.typeName?.type === "Identifier" ? String(type.typeName.name) : null;
+      if (name === null) return false;
+      if (CODE_DEFINED_KEY.test(name)) return true;
+      // Resolve an alias or enum declared in this file; an imported name stays open.
+      for (const stmt of (program.body as AstNode[]) ?? []) {
+        const decl = stmt.type === "ExportNamedDeclaration" ? (stmt.declaration as AstNode | null) : stmt;
+        if (decl?.id?.name !== name) continue;
+        if (decl.type === "TSEnumDeclaration") return true;
+        if (decl.type === "TSTypeAliasDeclaration") return isClosedKeyType(decl.typeAnnotation, program, depth + 1);
+      }
+      return false;
+    }
+    default:
+      return false;
+  }
+};
+
+/** The key type of `new Map<K, V>()` or `const m: Map<K, V> = new Map()`. */
+const keyTypeOf = (declarator: AstNode): AstNode | null => {
+  const fromNew = (declarator.init?.typeArguments ?? declarator.init?.typeParameters) as AstNode | undefined;
+  const annotation = declarator.id?.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  const fromAnnotation = (annotation?.typeArguments ?? annotation?.typeParameters) as AstNode | undefined;
+  return ((fromNew ?? fromAnnotation)?.params as AstNode[] | undefined)?.[0] ?? null;
+};
+
+const isLiteralKey = (arg: AstNode | undefined): boolean =>
+  arg?.type === "Literal" || (arg?.type === "TemplateLiteral" && (arg.expressions as AstNode[]).length === 0);
 
 export const noUnboundedModuleCache = defineDiagnostic({
   id: "no-unbounded-module-cache",
@@ -44,6 +92,7 @@ export const noUnboundedModuleCache = defineDiagnostic({
         if (!init || init.type !== "NewExpression") return;
         const ctor = getCalleeName(init);
         if (ctor !== "Map" && ctor !== "Set") return; // WeakMap/WeakSet/LRUCache excluded
+        if (isClosedKeyType(keyTypeOf(node), ctx.program)) return;
         caches.set(node.id.name, node.id);
       },
 
@@ -66,7 +115,8 @@ export const noUnboundedModuleCache = defineDiagnostic({
           if (WRITE_METHODS.has(method)) {
             // A write that runs while the module loads happens a fixed number of times.
             const fn = findEnclosingFunction(call);
-            if (fn && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
+            const literalKey = method !== "push" && isLiteralKey((call.arguments as AstNode[])[0]);
+            if (fn && !literalKey && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
           }
           if (EVICT_METHODS.has(method)) evicts.add(obj);
         }

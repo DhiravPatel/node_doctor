@@ -10,7 +10,7 @@
 import type { AstNode } from "./types.ts";
 import { collectDescendants } from "./walk.ts";
 import { getMethodName, getCalleeName } from "./ast.ts";
-import { SYNC_IO_METHODS, SHELL_EXEC } from "./signals.ts";
+import { SYNC_IO_METHODS, isShellExecCall } from "./signals.ts";
 
 export interface EffectSummary {
   syncIo: boolean;
@@ -41,7 +41,7 @@ export const summarizeEffects = (fn: AstNode | null | undefined): EffectSummary 
     if (method && SYNC_IO_METHODS.has(method)) {
       syncIoCalls.push(method);
     }
-    if (method && SHELL_EXEC.has(method)) {
+    if (isShellExecCall(call)) {
       shell = true;
     }
     const callee = getCalleeName(call);

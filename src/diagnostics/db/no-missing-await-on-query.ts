@@ -1,7 +1,15 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName } from "../../core/ast.ts";
-import { QUERY_METHODS, DB_RECEIVER_HINTS } from "../../core/signals.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import {
+  findEnclosingFunction,
+  getCalleeName,
+  getMethodName,
+  getReceiverName,
+  isFunctionLike,
+} from "../../core/ast.ts";
+import { isDbReceiver } from "../../core/db-receiver.ts";
+import { QUERY_METHODS } from "../../core/signals.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * A db-shaped query used as a bare statement — never awaited, returned, chained,
@@ -20,22 +28,85 @@ import { QUERY_METHODS, DB_RECEIVER_HINTS } from "../../core/signals.ts";
  *
  * Fires when: a `QUERY_METHODS` call on a db-shaped receiver is a standalone
  * ExpressionStatement.
- * Stays silent when: awaited, returned, chained, assigned, or voided.
+ * Stays silent when: awaited, returned, chained, assigned, or voided; or when
+ * the call returns no promise — it takes a callback, or the store is synchronous.
  */
 
-/** Segment-aware db-receiver test (short hints require a whole-segment match). */
-const isDbReceiver = (receiver: string): boolean => {
-  const segments = receiver.split(".").map((s) => s.toLowerCase());
-  for (const seg of segments) {
-    for (const hint of DB_RECEIVER_HINTS) {
-      if (hint.length < 4) {
-        if (seg === hint) return true;
-      } else if (seg.includes(hint)) {
-        return true;
-      }
-    }
+/** Option names under which a driver takes its completion callback (Snowflake `complete`). */
+const CALLBACK_OPTION = /^(?:complete|callback|cb|done|onComplete)$/;
+
+/** A callback-style driver call returns no promise, so there is nothing to await. */
+const takesCallback = (call: AstNode): boolean =>
+  ((call.arguments as AstNode[]) ?? []).some(
+    (arg) =>
+      isFunctionLike(arg) ||
+      (arg.type === "ObjectExpression" &&
+        (arg.properties as AstNode[]).some(
+          (p) => p.type === "Property" && isFunctionLike(p.value) && CALLBACK_OPTION.test(String(p.key?.name ?? "")),
+        )),
+  );
+
+/**
+ * `pool.on("connection", (c) => { c.query("SET time_zone = …"); })` — the
+ * documented way to initialize a pooled session. The event hands over the raw
+ * callback-style connection, and an emitter could not wait for a promise anyway.
+ */
+const isConnectionEventSetup = (call: AstNode, receiver: string): boolean => {
+  const fn = findEnclosingFunction(call);
+  const registration = fn?.parent as AstNode | undefined;
+  return (
+    registration?.type === "CallExpression" &&
+    getMethodName(registration) === "on" &&
+    ((fn!.params as AstNode[]) ?? []).some((p) => p.type === "Identifier" && p.name === receiver)
+  );
+};
+
+/** better-sqlite3's `db.transaction(() => { … })`: synchronous, and handed no transaction client. */
+const isInSyncTransaction = (call: AstNode): boolean => {
+  const fn = findEnclosingFunction(call);
+  const owner = fn?.parent as AstNode | undefined;
+  return (
+    owner?.type === "CallExpression" &&
+    getMethodName(owner) === "transaction" &&
+    !fn!.async &&
+    ((fn!.params as AstNode[]) ?? []).length === 0
+  );
+};
+
+const PROMISE_MEMBERS = new Set(["then", "catch", "finally"]);
+
+/** Is this call's result used on the spot as a plain value: `repo.find(id).name`, `!repo.find(id)`? */
+const isUsedAsValue = (call: AstNode, ctx: DiagnosticContext): boolean => {
+  const parent = call.parent as AstNode | undefined;
+  if (parent?.type === "MemberExpression" && parent.object === call) return !PROMISE_MEMBERS.has(getMethodName(parent) ?? "");
+  if (parent?.type === "UnaryExpression") return parent.operator === "!";
+  if (parent?.type === "CallExpression" && parent.callee !== call) {
+    const chained = getMethodName(parent.parent as AstNode);
+    return getCalleeName(parent) === "expect" && chained !== "resolves" && chained !== "rejects";
   }
-  return false;
+  if (parent?.type !== "VariableDeclarator" || parent.id?.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(parent.id);
+  return (
+    findDescendant(
+      ctx.program,
+      (n) =>
+        n.type === "MemberExpression" &&
+        n.object?.type === "Identifier" &&
+        n.object.name === parent.id.name &&
+        !PROMISE_MEMBERS.has(getMethodName(n) ?? "") &&
+        ctx.scope.resolveIdentifier(n.object) === binding,
+    ) !== null
+  );
+};
+
+/**
+ * Is this receiver a SYNCHRONOUS store? The file says so: it uses the results of
+ * other calls on the same receiver as plain values and never awaits one. A
+ * promise-returning repository used that way would not work at all.
+ */
+const isSynchronousReceiver = (receiver: string, ctx: DiagnosticContext): boolean => {
+  const calls = collectDescendants(ctx.program, (n) => n.type === "CallExpression" && getReceiverName(n) === receiver);
+  return !calls.some((c) => c.parent?.type === "AwaitExpression") && calls.some((c) => isUsedAsValue(c, ctx));
 };
 
 export const noMissingAwaitOnQuery = defineDiagnostic({
@@ -68,6 +139,8 @@ export const noMissingAwaitOnQuery = defineDiagnostic({
       // assigned (VariableDeclarator/AssignmentExpression), chained (its parent
       // would be a MemberExpression), or voided (UnaryExpression).
       if (parent.type !== "ExpressionStatement" || parent.expression !== value) return;
+      if (takesCallback(node) || isConnectionEventSetup(node, receiver)) return;
+      if (isInSyncTransaction(node) || isSynchronousReceiver(receiver, ctx)) return;
 
       ctx.report(
         node,

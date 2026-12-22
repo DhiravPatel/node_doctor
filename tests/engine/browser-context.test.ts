@@ -39,7 +39,7 @@ describe("browser file context", () => {
     ] as const) {
       assert.equal(classifyFileContext(path, source), "source", path);
     }
-    assert.equal(classifyFileContext("vite.config.ts", `import path from "node:path";`, true), "source");
+    assert.equal(classifyFileContext("vite.config.ts", `import path from "node:path";`, true), "tooling");
     assert.equal(classifyFileContext("src/api.js", `export const x = 1;`, true), "browser");
     assert.equal(classifyFileContext("src/api.test.js", `export const x = 1;`, true), "test");
   });

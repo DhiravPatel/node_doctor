@@ -99,6 +99,7 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
         // A known provider key shape is unambiguous — fire regardless of name, but
         // only when actual key material follows the prefix. A bare `"sk_live_"`
         // constant is what a *detector* is built from, not a credential.
+        if (looksLikeStandIn(value)) return;
         const prefix = KEY_PREFIX_RE.exec(value);
         if (prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) {
         if (isTestFile && announcesFakeKey(value)) return;
@@ -119,6 +120,9 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
         const name = assignedName(node);
         if (name && SECRET_NAME_RE.test(name)) {
           if (isReferenceName(name) || valueNamesItsBinding(name, value)) return;
+          // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
+          // credential TYPE. Only a password binding holds a word as its value.
+          if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return;
           if (isTestFile && !looksGeneratedCredential(value)) return;
           ctx.report(node, `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`);
         }

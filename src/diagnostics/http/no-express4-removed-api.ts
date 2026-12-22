@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, rootObjectName, getStaticStringValue } from "../../core/ast.ts";
+import { getMethodName, getReceiverName, rootObjectName, getStaticStringValue } from "../../core/ast.ts";
 
 /**
  * An Express 4 API that Express 5 removed, which fails when the route RUNS
@@ -61,17 +61,15 @@ const REQUEST_ROOTS = new Set(["req", "request"]);
 const RESPONSE_ROOTS = new Set(["res", "response"]);
 
 /** Removed request methods → the plural/replacement that survived. */
-const REMOVED_REQUEST_METHODS: Record<string, string> = {
-  param: "req.params.<name>",
-  acceptsCharset: "req.acceptsCharsets(…)",
-  acceptsEncoding: "req.acceptsEncodings(…)",
-  acceptsLanguage: "req.acceptsLanguages(…)",
-};
+const REMOVED_REQUEST_METHODS = new Map([
+  ["param", "req.params.<name>"],
+  ["acceptsCharset", "req.acceptsCharsets(…)"],
+  ["acceptsEncoding", "req.acceptsEncodings(…)"],
+  ["acceptsLanguage", "req.acceptsLanguages(…)"],
+]);
 
 /** Removed response methods → the replacement that survived. */
-const REMOVED_RESPONSE_METHODS: Record<string, string> = {
-  sendfile: "res.sendFile(…)",
-};
+const REMOVED_RESPONSE_METHODS = new Map([["sendfile", "res.sendFile(…)"]]);
 
 /** Request members that are getters in Express 5, so assigning throws. */
 const READONLY_REQUEST_MEMBERS = new Set(["query"]);
@@ -93,8 +91,9 @@ export const noExpress4RemovedApi = defineDiagnostic({
       const root = rootObjectName(node.callee as AstNode);
       if (root === null) return;
 
-      if (REQUEST_ROOTS.has(root) && method in REMOVED_REQUEST_METHODS) {
-        const replacement = REMOVED_REQUEST_METHODS[method]!;
+      // On the request itself: `req.rawBody.x()` is a method of something else.
+      const replacement = REMOVED_REQUEST_METHODS.get(method);
+      if (replacement && REQUEST_ROOTS.has(getReceiverName(node) ?? "")) {
         const plural = method !== "param";
         ctx.report(
           node,
@@ -103,10 +102,11 @@ export const noExpress4RemovedApi = defineDiagnostic({
         return;
       }
 
-      if (RESPONSE_ROOTS.has(root) && method in REMOVED_RESPONSE_METHODS) {
+      const responseReplacement = REMOVED_RESPONSE_METHODS.get(method);
+      if (responseReplacement && RESPONSE_ROOTS.has(root)) {
         ctx.report(
           node,
-          `Express 5 removed \`res.${method}\` — measured on Express 5.2.1, \`typeof res.${method}\` is \`"undefined"\`, while \`res.sendFile\` (capital F) is still a function. This throws \`TypeError\` when the route runs, not at boot. Use \`${REMOVED_RESPONSE_METHODS[method]}\`.`,
+          `Express 5 removed \`res.${method}\` — measured on Express 5.2.1, \`typeof res.${method}\` is \`"undefined"\`, while \`res.sendFile\` (capital F) is still a function. This throws \`TypeError\` when the route runs, not at boot. Use \`${responseReplacement}\`.`,
         );
         return;
       }

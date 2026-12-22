@@ -295,7 +295,7 @@ export const noDeprecatedNodeApi = defineDiagnostic({
         const builtin = builtinFor(segments[0]!, node, ctx, bound());
         if (builtin === null) return;
         const key = `${builtin}.${segments[1]!}`;
-        const hit = DEPRECATED_PATHS[key];
+        const hit = Object.hasOwn(DEPRECATED_PATHS, key) ? DEPRECATED_PATHS[key] : undefined;
         if (!hit) return;
         ctx.report(node, `${consequenceOf(key, hit)}. Use ${hit.replacement}.`);
       },

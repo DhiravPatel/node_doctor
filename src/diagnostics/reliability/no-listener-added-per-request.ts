@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, rootObjectName } from "../../core/ast.ts";
+import { getMethodName, getReceiverName } from "../../core/ast.ts";
 import { findEnclosingRequestHandler } from "../../core/request-path.ts";
 
 /**
@@ -41,8 +41,10 @@ const emitterOf = (node: AstNode): AstNode | null => {
 };
 
 /** A call or construction produces a NEW object every time it is evaluated. */
-const isConstruction = (node: AstNode | null | undefined): boolean =>
-  node?.type === "CallExpression" || node?.type === "NewExpression";
+const isConstruction = (node: AstNode | null | undefined): boolean => {
+  const value = node?.type === "AwaitExpression" ? (node.argument as AstNode) : node;
+  return value?.type === "CallExpression" || value?.type === "NewExpression";
+};
 
 /** Does `node` sit inside `container`, by source range? */
 const isWithin = (node: AstNode, container: AstNode): boolean =>
@@ -65,8 +67,8 @@ export const noListenerAddedPerRequest = defineDiagnostic({
       const method = getMethodName(node);
       if (!method || !ADD_METHODS.has(method)) return;
 
-      const root = rootObjectName(node);
-      if (root && REQUEST_SCOPED_ROOTS.has(root)) return; // per-request emitter, self-cleaning
+      // `req.on`, and equally `ctx.response.response.on`: any request-scoped segment.
+      if (getReceiverName(node)?.split(".").some((s) => REQUEST_SCOPED_ROOTS.has(s))) return;
 
       const handler = findEnclosingRequestHandler(node, ctx.requestHandlers);
       if (!handler) return;

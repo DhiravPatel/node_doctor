@@ -4,6 +4,9 @@
  * in the diagnostic file; only the cross-cutting sets live here.
  */
 
+import type { AstNode } from "./types.ts";
+import { getMethodName, rootObjectName } from "./ast.ts";
+
 /** Synchronous, event-loop-blocking stdlib calls (method segment names). */
 export const SYNC_IO_METHODS = new Set([
   // fs
@@ -44,7 +47,19 @@ export const SYNC_IO_METHODS = new Set([
 ]);
 
 /** Shell-spawning execution APIs (a shell re-parses the string). */
-export const SHELL_EXEC = new Set(["exec", "execSync"]);
+const SHELL_EXEC = new Set(["exec", "execSync"]);
+const CHILD_PROCESS_RECEIVERS = new Set(["child_process", "childProcess", "cp", "cproc", "require"]);
+
+/**
+ * Is this an `exec`/`execSync` on child_process, or the bare import? The method
+ * name alone is not evidence: `/re/.exec(text)` is the commonest `exec` in
+ * JavaScript, and `db.exec(sql)` runs no shell either.
+ */
+export const isShellExecCall = (call: AstNode): boolean => {
+  if (!SHELL_EXEC.has(getMethodName(call) ?? "")) return false;
+  if (call.callee?.type === "Identifier") return true;
+  return CHILD_PROCESS_RECEIVERS.has(rootObjectName(call.callee as AstNode) ?? "");
+};
 
 /** Shell-free execution APIs (argument array, no re-parse). */
 export const SAFE_EXEC = new Set(["execFile", "execFileSync", "spawn", "spawnSync"]);

@@ -21,7 +21,7 @@
 import type { AstNode } from "./types.ts";
 import type { ProjectGraph } from "./graph.ts";
 import { REQUEST_ROOTS, isFunctionLike, getMethodName, getCalleeName, hasInterpolation, isStringConcatWithVariable } from "./ast.ts";
-import { SHELL_EXEC, QUERY_METHODS } from "./signals.ts";
+import { isShellExecCall, QUERY_METHODS } from "./signals.ts";
 import { looksLikeExpressHandler } from "./request-path.ts";
 import { walk, findDescendant } from "./walk.ts";
 
@@ -263,11 +263,10 @@ export const collectTaintedSinkSites = (
 
           const method = getMethodName(call);
           const callee = getCalleeName(call);
-          const name = method ?? callee ?? "";
 
           let kind: TaintedSinkSite["kind"] | null = null;
           if (callee === "eval" || callee === "Function") kind = "eval";
-          else if (SHELL_EXEC.has(name)) kind = "shell";
+          else if (isShellExecCall(call)) kind = "shell";
           else if (method && QUERY_METHODS.has(method) && (hasInterpolation(arg0) || isStringConcatWithVariable(arg0))) {
             kind = "sql";
           }

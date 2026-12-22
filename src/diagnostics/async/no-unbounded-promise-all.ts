@@ -1,8 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { containsOwnAwait, getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { findDescendant } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * `Promise.all` (or allSettled/race/any) over `collection.map(asyncFn)` with no
@@ -68,6 +68,47 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticCon
   return false;
 };
 
+/** Could this expression be a promise — a call, a construction, or a choice between them? */
+const mayBePromise = (raw: AstNode | null | undefined): boolean => {
+  const node = unwrapChain(raw);
+  if (!node) return false;
+  switch (node.type) {
+    case "CallExpression":
+    case "NewExpression":
+    case "AwaitExpression":
+      return true;
+    case "ParenthesizedExpression":
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+      return mayBePromise(node.expression);
+    case "ConditionalExpression":
+      return mayBePromise(node.consequent) || mayBePromise(node.alternate);
+    case "LogicalExpression":
+      return mayBePromise(node.left) || mayBePromise(node.right);
+    default:
+      return false;
+  }
+};
+
+/**
+ * Does each element start asynchronous work? An \`async\` mapper that awaits, or
+ * any mapper that returns a call or makes one as a statement. \`rows.map((r) => { totals[r.id] = sum(r); })\`
+ * and \`users.map(async (u) => ({ id: u.id }))\` both call things, and settle
+ * every element synchronously — there is nothing in flight to bound.
+ */
+const producesWork = (mapper: AstNode): boolean => {
+  const body = (mapper.body ?? mapper) as AstNode;
+  if (mapper.async && containsOwnAwait(mapper)) return true;
+  if (body.type !== "BlockStatement") return mayBePromise(body);
+  // A call made as a statement is started and not waited for — \`sendWebhook(s);\`
+  // still opens one request per element, so it counts as work too.
+  return collectDescendants(
+    body,
+    (n) => (n.type === "ReturnStatement" || n.type === "ExpressionStatement") && mayBePromise(n.argument ?? n.expression),
+    isFunctionLike,
+  ).length > 0;
+};
+
 export const noUnboundedPromiseAll = defineDiagnostic({
   id: "no-unbounded-promise-all",
   title: "Unbounded Promise.all over a mapped collection",
@@ -93,14 +134,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const mapper = (arg0.arguments as AstNode[])[0];
       if (!isFunctionLike(mapper)) return;
 
-      // The mapper must actually produce async work (async keyword or a call).
-      // An arrow's expression body may itself be the call, so test it inclusively.
-      const body = (mapper.body ?? mapper) as AstNode;
-      const producesWork =
-        mapper.async ||
-        body.type === "CallExpression" ||
-        findDescendant(body, (n) => n.type === "CallExpression", isFunctionLike) !== null;
-      if (!producesWork) return;
+      if (!producesWork(mapper)) return;
 
       if (usesConcurrencyLimiter(mapper)) return;
 

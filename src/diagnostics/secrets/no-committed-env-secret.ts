@@ -1,5 +1,5 @@
 import { defineTextDiagnostic } from "../../core/text-scan.ts";
-import { secretInAssignment, cleanValue } from "../../core/secret-patterns.ts";
+import { announcesFakeKey, cleanValue, isReferenceName, secretInAssignment } from "../../core/secret-patterns.ts";
 
 /**
  * A real secret committed in a `.env` file. `.env` holds live credentials; once
@@ -13,6 +13,8 @@ import { secretInAssignment, cleanValue } from "../../core/secret-patterns.ts";
 
 const EXAMPLE_RE = /\.(example|sample|template|tmpl|dist)$/i;
 const ENV_KEY_RE = /^[A-Za-z_][A-Za-z0-9_]*$/;
+/** The test runner's env file: its values are fixtures unless they look generated. */
+const TEST_ENV_RE = /(^|\/)\.env\.(test|testing)$/i;
 
 export const noCommittedEnvSecret = defineTextDiagnostic({
   id: "no-committed-env-secret",
@@ -39,6 +41,10 @@ export const noCommittedEnvSecret = defineTextDiagnostic({
       const rawValue = line.slice(eq + 1);
       const value = cleanValue(rawValue);
       if (value.length === 0 || value.startsWith("$")) continue; // empty or an env-var reference
+      // `CRED_SYNC_HEADER_NAME=calcom-credential-sync-secret` names where a secret goes.
+      if (isReferenceName(key)) continue;
+      // `.env.test`: `META_ACCESS_TOKEN=test-meta-token` announces itself as a fixture.
+      if (TEST_ENV_RE.test(ctx.normalizedFilePath) && announcesFakeKey(value)) continue;
       const reason = secretInAssignment(key, value);
       if (reason) {
         ctx.report({

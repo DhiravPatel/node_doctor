@@ -4,7 +4,7 @@
  * handler but perfectly normal in a test or a CLI script.
  */
 
-export type FileContext = "test" | "script" | "browser" | "source";
+export type FileContext = "test" | "tooling" | "script" | "browser" | "source";
 
 /**
  * Test locations. Beyond `*.test.*`/`*.spec.*` and `test(s)/`, this covers the
@@ -20,6 +20,14 @@ const TEST_PATH =
   /(^|\/)(__tests__|__mocks__|__specs__|e2e|playwright|cypress)(\/|$)|\.(test|spec|e2e|e2e-spec|integration-test)\.[cm]?[jt]sx?$|(^|\/)tests?\//i;
 const SCRIPT_PATH = /(^|\/)(bin|cli|scripts?)\//i;
 const CLI_FILE = /(^|\/)cli\.[cm]?[jt]s$/i;
+
+/**
+ * Configuration a build or test tool loads on a developer's machine. A dev-server
+ * middleware in `vite.config.js` has the shape of a request handler and serves
+ * one person. Named tools only: `database.config.ts` ships with the server.
+ */
+const TOOL_CONFIG =
+  /(^|\/)(?:vite|vitest|webpack|rollup|rolldown|tsup|esbuild|jest|playwright|cypress|next|nuxt|astro|svelte|tailwind|postcss|eslint|prettier|babel|metro|commitlint|stylelint|storybook|karma)(?:\.[\w-]+)*\.config\.[cm]?[jt]s$/i;
 
 /**
  * Text that means the file runs on Node, whatever else it mentions: a builtin
@@ -64,6 +72,7 @@ export const classifyFileContext = (
   browserPackage = false,
 ): FileContext => {
   if (TEST_PATH.test(normalizedPath)) return "test";
+  if (TOOL_CONFIG.test(normalizedPath)) return "tooling";
   if (sourceText.startsWith("#!") || SCRIPT_PATH.test(normalizedPath) || CLI_FILE.test(normalizedPath)) {
     return "script";
   }
@@ -71,10 +80,6 @@ export const classifyFileContext = (
   return "source";
 };
 
-/**
- * Diagnostics auto-relaxed (dropped) in a given file context. Kept small and
- * explicit — only diagnostics that are genuinely noise-not-defect in that role.
- */
 /**
  * Rules about what a long-lived, shared SERVER process can afford. None of them
  * describes a defect in code that serves one user, or that exits when done: a
@@ -90,6 +95,55 @@ const SERVER_PROCESS_RULES = [
   "no-unsafe-regexp-from-input",
 ];
 
+/** Blocking the event loop matters when other requests are waiting on it. */
+const SHARED_EVENT_LOOP_RULES = ["no-sync-io-in-request-path", "no-sync-io-reachable-from-handler"];
+
+/**
+ * Rules whose defect needs an ATTACKER, or production data behind it. A test
+ * supplies its own input and signs with its own throwaway key: it interpolates a
+ * table name into SQL, or encrypts with ECB to check that the server can decrypt
+ * a payment gateway's payload. Rules about committed credentials are not here —
+ * a real key leaks from a test file as well as from any other — and neither are
+ * rules about plain bugs, which make a test lie.
+ */
+const ATTACK_ONLY_RULES = [
+  "no-sql-template-interpolation",
+  "no-exec-with-interpolation",
+  "no-tainted-sink-via-helper",
+  "no-path-traversal",
+  "no-eval-with-input",
+  "no-function-constructor-with-input",
+  "no-vm-run-untrusted",
+  "no-open-redirect",
+  "no-prototype-pollution",
+  "no-mass-assignment",
+  "no-disabled-tls-verification",
+  "no-weak-cipher",
+  "no-weak-hash-for-password",
+  "no-weak-password-hash-cost",
+  "no-weak-crypto-parameters",
+  "no-static-cipher-iv",
+  "no-math-random-for-token",
+  "no-predictable-security-token",
+  "no-jwt-decode-as-verify",
+  "jwt-missing-expiration",
+  "require-jwt-algorithms-allowlist",
+];
+
+/** Infrastructure definitions under a test path are scanner fixtures; nothing deploys them. */
+const INFRASTRUCTURE_RULES = [
+  "no-public-cloud-storage",
+  "no-open-security-group",
+  "dockerfile-runs-as-root",
+  "dockerfile-mutable-base-tag",
+  "k8s-host-namespace",
+  "k8s-privileged-container",
+];
+
+/**
+ * Diagnostics auto-relaxed (dropped) in a given file context. Kept small and
+ * explicit — only diagnostics that are genuinely noise-not-defect in that role.
+ */
 const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
   test: new Set([
     "no-console-log-in-committed-code",
@@ -99,6 +153,11 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     // Fixture setup creates rows one by one; there is no request to slow down.
     "no-query-in-loop",
     ...SERVER_PROCESS_RULES,
+    ...SHARED_EVENT_LOOP_RULES,
+    ...ATTACK_ONLY_RULES,
+    ...INFRASTRUCTURE_RULES,
+    // Assigning `req.query` on a hand-built mock is not Express's getter.
+    "no-express4-removed-api",
     "no-redos-prone-regex",
     "require-pagination-limit",
     "secret-in-env-fallback",
@@ -107,12 +166,14 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     // of 4,937 corpus findings were test callbacks and fixtures.
     "no-dead-async",
   ]),
+  tooling: new Set(["no-console-log-in-committed-code", ...SERVER_PROCESS_RULES, ...SHARED_EVENT_LOOP_RULES]),
   script: new Set([
     "no-console-log-in-committed-code",
     // The process ends, and the cache with it.
     "no-unbounded-module-cache",
   ]),
-  browser: new Set(SERVER_PROCESS_RULES),
+  // A rejected promise in a tab logs an error; it does not take a process down.
+  browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife"]),
   source: new Set<string>(),
 };
 

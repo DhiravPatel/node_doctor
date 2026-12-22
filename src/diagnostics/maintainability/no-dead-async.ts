@@ -36,8 +36,27 @@ const hasDirective = (body: AstNode | null | undefined, text: string): boolean =
     (s) => s.type === "ExpressionStatement" && s.expression?.type === "Literal" && s.expression.value === text,
   );
 
+/**
+ * Host APIs that read the \`async\` keyword itself. Fastify treats a plugin with
+ * no \`done\` callback as finished only when it is async, and VS Code awaits
+ * \`activate(context)\`. Recognized by the host's own parameter type, or the
+ * conventional \`fastify\` parameter name.
+ */
+const HOST_PARAMETER_TYPES = /^(?:FastifyInstance|ExtensionContext)$/;
+
+const takesHostInstance = (fn: AstNode): boolean => {
+  const first = ((fn.params as AstNode[]) ?? [])[0];
+  if (first?.type !== "Identifier") return false;
+  if (first.name === "fastify") return true;
+  const type = first.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  const name = type?.type === "TSTypeReference" ? type.typeName : null;
+  const last = name?.type === "TSQualifiedName" ? name.right : name;
+  return last?.type === "Identifier" && HOST_PARAMETER_TYPES.test(String(last.name));
+};
+
 /** Is this function's signature dictated by whoever consumes it? */
 const fillsForeignContract = (fn: AstNode): boolean => {
+  if (takesHostInstance(fn)) return true;
   let node = fn;
   let parent = fn.parent as AstNode | null | undefined;
   while (parent && ["ParenthesizedExpression", "TSAsExpression", "TSSatisfiesExpression"].includes(parent.type)) {

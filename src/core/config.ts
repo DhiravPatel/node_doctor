@@ -82,6 +82,8 @@ export const BUILTIN_IGNORES: readonly string[] = [
   "**/*.min.js",
   "**/*.bundle.js",
   "**/*.vendor.js",
+  // Playwright's HTML report carries its own minified trace viewer.
+  "**/playwright-report/**",
 ];
 
 const JS_CONFIG_FILES = ["node-doctor.config.js", "node-doctor.config.mjs", "node-doctor.config.cjs"];
@@ -417,8 +419,16 @@ const VENDORED_PROBE_BYTES = 4096;
 const MINIFIED_LINE_LENGTH = 2000;
 const MINIFIED_MIN_BYTES = 50_000;
 
-const hasMachineLengthLine = (sourceText: string): boolean => {
-  if (sourceText.length < MINIFIED_MIN_BYTES) return false;
+/**
+ * `landing-CeHXhRNP.js`, `index.Bx16ehp1.js` — the content hash rollup, vite and
+ * webpack put in an output name. It must hold a digit or an inner capital, so
+ * `user-settings.js` is not one. With a machine-length line beside it, the size
+ * floor is not needed: two independent marks of a bundler.
+ */
+const HASHED_BUNDLE_NAME = /[-.](?=[\w-]*(?:\d|[a-z][A-Z]))[\w-]{8,20}\.m?js$/;
+
+const hasMachineLengthLine = (sourceText: string, filePath: string): boolean => {
+  if (sourceText.length < MINIFIED_MIN_BYTES && !HASHED_BUNDLE_NAME.test(filePath)) return false;
   const head = sourceText.slice(0, VENDORED_PROBE_BYTES * 2);
   // No newline at all within the probe window means the first line is at least
   // this long already.
@@ -448,11 +458,11 @@ const SOURCE_MAP_PROBE_BYTES = 512;
 const hasSourceMapTrailer = (sourceText: string): boolean =>
   SOURCE_MAP_TRAILER.test(sourceText.slice(-SOURCE_MAP_PROBE_BYTES));
 
-export const looksVendoredLibrary = (sourceText: string): boolean => {
+export const looksVendoredLibrary = (sourceText: string, filePath = ""): boolean => {
   const head = sourceText.slice(0, VENDORED_PROBE_BYTES);
   return (
     VENDORED_SIGNALS.some((signal) => signal.test(head)) ||
-    hasMachineLengthLine(sourceText) ||
+    hasMachineLengthLine(sourceText, filePath) ||
     hasSourceMapTrailer(sourceText)
   );
 };

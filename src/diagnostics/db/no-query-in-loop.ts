@@ -2,7 +2,9 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getMethodName, getReceiverName, isFunctionLike, runsPerIteration } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
-import { QUERY_METHODS, DB_RECEIVER_HINTS } from "../../core/signals.ts";
+import { constInitializer } from "../../core/scope.ts";
+import { isDbReceiver } from "../../core/db-receiver.ts";
+import { QUERY_METHODS } from "../../core/signals.ts";
 
 /**
  * A database query inside a loop — the N+1. One query to list, then one query
@@ -40,8 +42,17 @@ import { QUERY_METHODS, DB_RECEIVER_HINTS } from "../../core/signals.ts";
  *     answer, so it cannot be batched), or a fixed number of attempts.
  *     `const u = users[i]; find(u.id)` still reaches `i` and still fires.
  *
+ *  5. ONE STATEMENT PER TABLE — `TRUNCATE TABLE "${table}"`: the loop supplies
+ *     the table's NAME. An identifier cannot be bound or put in an `IN` list, so
+ *     there is no single query to batch into.
+ *
+ *  6. A LIST FIXED BY THE CODE — `for (const field of ["a", "b", "c"])`,
+ *     `Object.keys(ALL_ROLES)`, `for (let i = 0; i < 3; i++)`. The number of
+ *     queries is set when the code is written and does not grow with the data,
+ *     which is what makes an N+1 dangerous.
+ *
  * A `for…of`/`for…in` loop iterates a collection by construction, so only
- * shape 1 applies to it.
+ * shapes 1, 5 and 6 apply to it.
  */
 
 const LOOP_TYPES = new Set([
@@ -51,21 +62,6 @@ const LOOP_TYPES = new Set([
   "WhileStatement",
   "DoWhileStatement",
 ]);
-
-/** Segment-aware db-receiver test. Short hints require an exact segment match. */
-const isDbReceiver = (receiver: string): boolean => {
-  const segments = receiver.split(".").map((s) => s.toLowerCase());
-  for (const seg of segments) {
-    for (const hint of DB_RECEIVER_HINTS) {
-      if (hint.length < 4) {
-        if (seg === hint) return true;
-      } else if (seg.includes(hint)) {
-        return true;
-      }
-    }
-  }
-  return false;
-};
 
 /** The nearest enclosing loop, but stop at a function boundary. */
 const enclosingLoopInSameFunction = (node: AstNode): AstNode | null => {
@@ -231,6 +227,75 @@ const readsCounter = (expr: AstNode, counters: Set<string>, loop: AstNode, ctx: 
   return false;
 };
 
+/** SQL that ends where a table (or other object) name goes, optionally quoted. */
+const ENDS_BEFORE_OBJECT_NAME = /\b(?:FROM|INTO|UPDATE|TABLE|VIEW|JOIN|DATABASE|SCHEMA|INDEX|SEQUENCE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?["'`[]?$/i;
+
+/** Shape 5: does the loop supply the name of the table this SQL addresses? */
+const namesTableFromLoop = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
+  let sql = ((node.arguments as AstNode[]) ?? [])[0];
+  if (sql?.type === "Identifier") sql = (ctx.scope.resolveIdentifier(sql)?.initNode as AstNode | undefined) ?? sql;
+  if (sql?.type !== "TemplateLiteral") return false;
+  const quasis = sql.quasis as AstNode[];
+  return (sql.expressions as AstNode[]).some(
+    (expr, i) =>
+      ENDS_BEFORE_OBJECT_NAME.test(String(quasis[i]?.value?.cooked ?? "")) &&
+      collectDescendants(expr, (n) => n.type === "Identifier", undefined, true).some((id) => {
+        const declaration = isReferenceIdentifier(id) ? ctx.scope.resolveIdentifier(id)?.declNode : null;
+        return !!declaration && within(declaration, loop);
+      }),
+  );
+};
+
+/** Counting loops up to this literal bound are a fixed handful of queries. */
+const FIXED_COUNT_LIMIT = 20;
+const ARRAY_GROWERS = new Set(["push", "unshift", "splice"]);
+
+const unwrapType = (n: AstNode | null | undefined): AstNode | null | undefined =>
+  n && (n.type === "TSAsExpression" || n.type === "TSSatisfiesExpression" || n.type === "ParenthesizedExpression")
+    ? unwrapType(n.expression as AstNode)
+    : n;
+
+/** A literal array or object, or a \`const\` bound to one that nothing grows. */
+const isFixedLiteral = (raw: AstNode | null | undefined, ctx: DiagnosticContext, objects: boolean): boolean => {
+  const n = unwrapType(raw);
+  if (n?.type === "ArrayExpression") return !(n.elements as (AstNode | null)[]).some((e) => !e || e.type === "SpreadElement");
+  if (n?.type === "ObjectExpression") return objects && !(n.properties as AstNode[]).some((p) => p.type !== "Property");
+  if (n?.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(n);
+  const init = constInitializer(binding);
+  if (!init || !isFixedLiteral(init, ctx, objects)) return false;
+  return !collectDescendants(
+    ctx.program,
+    (c) =>
+      c.type === "CallExpression" &&
+      ARRAY_GROWERS.has(getMethodName(c) ?? "") &&
+      c.callee?.object?.type === "Identifier" &&
+      ctx.scope.resolveIdentifier(c.callee.object) === binding,
+  ).length;
+};
+
+/** Shape 6: does this loop walk a list whose length the code fixes? */
+const iteratesFixedList = (loop: AstNode, ctx: DiagnosticContext): boolean => {
+  if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") {
+    const right = unwrapType(loop.right as AstNode);
+    if (loop.type === "ForInStatement") return isFixedLiteral(right, ctx, true);
+    if (isFixedLiteral(right, ctx, false)) return true;
+    // `Object.keys(ROLES)` / `.values` / `.entries` of a literal object.
+    const callee = right?.type === "CallExpression" ? (right.callee as AstNode) : null;
+    return (
+      callee?.type === "MemberExpression" &&
+      callee.object?.type === "Identifier" &&
+      callee.object.name === "Object" &&
+      ["keys", "values", "entries"].includes(getMethodName(right) ?? "") &&
+      isFixedLiteral((right!.arguments as AstNode[])[0], ctx, true)
+    );
+  }
+  if (loop.type !== "ForStatement") return false;
+  const test = loop.test as AstNode | null;
+  const bound = test?.type === "BinaryExpression" && (test.operator === "<" || test.operator === "<=") ? (test.right as AstNode) : null;
+  return bound?.type === "Literal" && typeof bound.value === "number" && bound.value <= FIXED_COUNT_LIMIT;
+};
+
 /** Is this per-iteration query actually an N+1 — one query per element of a collection? */
 const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
   // A query in a loop's TEST or UPDATE re-runs unconditionally every iteration
@@ -245,7 +310,7 @@ const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext)
       return !(whileLike && isPaginatedQuery(node, ctx));
     }
   }
-  if (runsAtMostOnce(node, loop)) return false;
+  if (runsAtMostOnce(node, loop) || namesTableFromLoop(node, loop, ctx) || iteratesFixedList(loop, ctx)) return false;
   if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") return true;
   if (isStrideLoop(loop)) return false;
   if (isPaginatedQuery(node, ctx)) return false;

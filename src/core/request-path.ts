@@ -22,7 +22,7 @@
 import type { AstNode } from "./types.ts";
 import type { ScopeResolver } from "./scope.ts";
 import { walk, findDescendant } from "./walk.ts";
-import { getMethodName, isFunctionLike, findAncestor } from "./ast.ts";
+import { getMethodName, getReceiverName, getStaticStringValue, isFunctionLike, findAncestor } from "./ast.ts";
 
 /** Router/app method names that register a request handler. */
 const HTTP_METHODS = new Set([
@@ -128,6 +128,29 @@ export const looksLikeExpressHandler = (fn: AstNode | null | undefined): boolean
   return !!first && FIRST_PARAM_NAMES.has(first) && !!second && SECOND_PARAM_NAMES.has(second);
 };
 
+/** Receivers whose `get`/`all`/`post` is not route registration, by last path segment. */
+const NON_ROUTER_RECEIVER = /^(?:promise|bluebird|https?|axios|got|superagent|request|_|lodash|reflect)$|cache|redis|memo|client$/i;
+
+/** Array callbacks run in place; `xs.map(fn)` is not a middleware wrapper around `fn`. */
+const ITERATION_METHODS = new Set(["map", "filter", "forEach", "reduce", "flatMap", "some", "every", "find", "sort"]);
+
+/**
+ * Is this `x.get(…)` / `x.all(…)` / `x.use(…)` really a route registration?
+ *
+ * The method names are ordinary words. `Promise.all(xs.map(async (x) => …))`
+ * used to make every such callback a "request handler", and with it every CLI
+ * and build script that fans out; so did `http.get(url, cb)`,
+ * `cache.get(key, loader)` and sqlite's `db.all("SELECT …", cb)`. A callback
+ * genuinely inside a handler is still found, through its enclosing function.
+ */
+const isRouteRegistration = (call: AstNode): boolean => {
+  const receiver = getReceiverName(call);
+  if (receiver !== null && NON_ROUTER_RECEIVER.test(receiver.split(".").pop() ?? "")) return false;
+  // A route path never contains whitespace or a scheme; SQL and URLs do.
+  const first = getStaticStringValue(((call.arguments as AstNode[]) ?? [])[0]);
+  return first === null || !/\s|:\/\//.test(first);
+};
+
 /** Pull function-like handler nodes out of a registration argument. */
 const handlersFromArg = (arg: AstNode | null | undefined, scope: ScopeResolver, out: Set<AstNode>): void => {
   if (!arg) return;
@@ -137,6 +160,7 @@ const handlersFromArg = (arg: AstNode | null | undefined, scope: ScopeResolver, 
   }
   // Wrapper call: asyncHandler(fn) / catchAsync(fn) — descend into its args.
   if (arg.type === "CallExpression") {
+    if (arg.callee?.type === "MemberExpression" && ITERATION_METHODS.has(getMethodName(arg) ?? "")) return;
     for (const inner of (arg.arguments as AstNode[]) ?? []) handlersFromArg(inner, scope, out);
     return;
   }
@@ -383,17 +407,8 @@ export const collectRequestHandlers = (program: AstNode, scope: ScopeResolver): 
       if (node.type === "CallExpression") {
         const method = getMethodName(node);
         if (method && HTTP_METHODS.has(method)) {
-          const args = (node.arguments as AstNode[]) ?? [];
-          // A real registration passes at least one function; skip Map.get etc.
-          let hasFunctionArg = false;
-          for (const arg of args) {
-            const before = handlers.size;
-            handlersFromArg(arg, scope, handlers);
-            if (handlers.size > before || isFunctionLike(arg)) hasFunctionArg = true;
-          }
-          if (!hasFunctionArg) {
-            // Roll back: nothing here was actually a handler (e.g. `cache.get(k)`).
-            // handlersFromArg only adds functions, so size only grew on real ones.
+          if (isRouteRegistration(node)) {
+            for (const arg of (node.arguments as AstNode[]) ?? []) handlersFromArg(arg, scope, handlers);
           }
         } else if (method === "route") {
           const options = (node.arguments as AstNode[])?.[0];

@@ -164,7 +164,7 @@ export const detectCapabilities = (
   const deps = allDependencies(manifest);
 
   for (const [dep, version] of Object.entries(deps)) {
-    const token = DEP_TOKENS[dep];
+    const token = Object.hasOwn(DEP_TOKENS, dep) ? DEP_TOKENS[dep] : undefined;
     if (token) caps.add(token);
     if (dep === "express") {
       const major = majorVersion(version);

@@ -226,7 +226,7 @@ describe("no-sql-template-interpolation: interpolation that cannot carry data", 
   });
 
   test("fires: a mutable binding, a parameter, or caller data is not inert", () => {
-    expectFires(R, `let T = "orders"; async function f() { await db.query(\`SELECT * FROM \${T}\`); }`);
+    expectFires(R, `let T = "orders"; export const use = (t) => { T = t; }; async function f() { await db.query(\`SELECT * FROM \${T}\`); }`);
     expectFires(R, `async function f(t) { await connection.query(\`DELETE FROM \${t}\`); }`);
     expectFires(R, `async function f(email) { await conn.query(\`SELECT Id FROM User WHERE Email = '\${email}'\`); }`);
   });

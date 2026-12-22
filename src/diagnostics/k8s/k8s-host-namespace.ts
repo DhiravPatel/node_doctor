@@ -50,7 +50,7 @@ export const k8sHostNamespace = defineTextDiagnostic({
         // for a Deployment. Anchoring to that parent keeps look-alike keys in
         // unrelated config out of the rule.
         if (parent.key !== "spec") return;
-        const consequence = HOST_NAMESPACE_FIELDS[node.key];
+        const consequence = Object.hasOwn(HOST_NAMESPACE_FIELDS, node.key) ? HOST_NAMESPACE_FIELDS[node.key] : undefined;
         if (consequence === undefined || !isTrue(node.value)) return;
         ctx.report({
           line: node.line + 1,

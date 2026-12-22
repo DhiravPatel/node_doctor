@@ -710,7 +710,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     // ignored; a committed copy of jQuery under `webroot/` or `public/js/` is
     // invisible to both. Measured: one CakePHP app reported 1,871 findings, ALL
     // of them from vendored copies, and none from its own code.
-    if (looksVendoredLibrary(sourceText)) {
+    if (looksVendoredLibrary(sourceText, normalizedFilePath)) {
       return { filePath, normalizedFilePath, pending: [], suppressedKeys: [], totalLines: 0 };
     }
 

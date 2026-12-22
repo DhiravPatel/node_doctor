@@ -23,7 +23,8 @@ export const looksSecretLike = (v: string): boolean =>
 /**
  * A value that is an IDENTIFIER, not key material: words of letters only, each
  * word single-case (or Capitalized), joined by `_ . - : /`, optionally led by a
- * `#`/`.` (a CSS selector) or ending in `/` (a path prefix).
+ * `#`/`.` (a CSS selector), a `-` (a suffix such as `'-preview'`), or ending
+ * in `/` (a path prefix).
  *
  * `looksSecretLike` counts any non-alphanumeric character as entropy, so a
  * separator alone made `'crm_integrations'`, `'SUBSCRIPTION_ACTIVATED'`,
@@ -40,7 +41,7 @@ export const looksLikeIdentifier = (v: string): boolean => {
   // Written without a nested quantifier (letters and separators, no two
   // separators adjacent, ending in a letter or `/`), so it is linear by
   // construction rather than by argument.
-  if (!/^[#.]?[A-Za-z][A-Za-z._:/-]*$/.test(v) || /[._:/-]{2}/.test(v) || /[._:-]$/.test(v)) return false;
+  if (!/^[#.-]?[A-Za-z][A-Za-z._:/-]*$/.test(v) || /[._:/-]{2}/.test(v) || /[._:-]$/.test(v)) return false;
   return v
     .split(/[._\-:/#]/)
     .filter(Boolean)
@@ -93,7 +94,19 @@ export const looksLikeStandIn = (v: string): boolean =>
   /^\$[A-Za-z_][\w.]*$/.test(v) ||
   // A template expression resolved at runtime — n8n's `={{$credentials.password}}`,
   // Handlebars/Mustache `{{ secrets.token }}` — names where the value comes from.
-  /^=?\{\{[^{}]*\}\}$/.test(v.trim());
+  /^=?\{\{[^{}]*\}\}$/.test(v.trim()) ||
+  // A PEM block with its body elided (`MIIE....`, `MIIEvQ…`, `<...>`) or too short
+  // to hold a key. The shortest real private key body is several hundred characters.
+  (/^-----BEGIN [A-Z ]+-----/.test(v) && (/\.{3}|…|</.test(v) || pemBodyLength(v) < 120)) ||
+  // A sentinel that marks a secret as absent or masked: n8n's
+  // `__n8n_EMPTY_VALUE_<uuid>` and `__n8n_CLIENT_SECRET_VALUE_<uuid>`.
+  /^__[A-Za-z0-9]+_(?:[A-Z]+_)*(?:EMPTY|BLANK|MASKED|REDACTED|PLACEHOLDER|SENTINEL|VALUE)_[0-9a-f]{8}-[0-9a-f-]{27}$/.test(v);
+
+/** Characters of base64 between a PEM block's BEGIN and END lines. */
+const pemBodyLength = (v: string): number =>
+  v
+    .replace(/-----(?:BEGIN|END) [A-Z ]+-----/g, "")
+    .replace(/[^A-Za-z0-9+/=]/g, "").length;
 
 const nameWords = (name: string): string[] =>
   name
@@ -108,7 +121,8 @@ const REFERENCE_SUFFIXES: ReadonlySet<string> = new Set([
   "path", "url", "uri", "param", "params", "event", "type", "column", "prefix", "suffix",
   "storage", "cookie", "regex", "pattern", "length", "policy", "hint", "placeholder", "input",
   "route", "endpoint", "query", "attr", "attribute", "file", "filename", "dir", "env", "var",
-  "variable", "mode", "format", "schema", "table", "collection",
+  "variable", "mode", "format", "schema", "table", "collection", "scope", "scopes", "permission",
+  "permissions", "provider",
 ]);
 
 const SECRET_WORDS: ReadonlySet<string> = new Set([
