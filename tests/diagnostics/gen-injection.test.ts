@@ -264,3 +264,48 @@ describe("no-open-redirect: validated and fixed destinations reached through a b
     expectFires(R, `app.get('/cb', (req, res) => { res.redirect(\`\${req.query.host}/x\`); });`, caps);
   });
 });
+
+describe("no-open-redirect: the prefix decides the destination", () => {
+  const R = "no-open-redirect";
+  const caps = { capabilities: ["node", "express"] };
+  const handler = (body: string): string => `app.get('/cb', async (req, res) => { const q = req.query.q; ${body} });`;
+
+  test("silent: a fixed origin or path built with +", () => {
+    expectSilent(R, handler(`res.redirect('/profiles/' + q);`), caps);
+    expectSilent(R, handler(`res.redirect('https://search.example.com/results?q=' + encodeURIComponent(q));`), caps);
+  });
+  test("silent: a base the caller does not control, then a separator", () => {
+    expectSilent(R, handler("res.redirect(`${getSafeRedirectUrl(q) ?? getInstalledAppPath({ slug: 'x' })}?error=${q}`);"), caps);
+    expectSilent(R, handler("res.redirect(`${process.env.WEB_URL}/done?q=${q}`);"), caps);
+  });
+  test("silent: the url of a record the caller only selected", () => {
+    expectSilent(R, handler(`const session = await stripe.checkout.sessions.create({ q }); res.redirect(session.url);`), caps);
+    expectSilent(R, handler("const p = await prisma.payment.findFirst({ where: { q } }); res.redirect(`/${p.user.name}/${p.slug}`);"), caps);
+  });
+  test("silent: each block's own `const url` is judged", () => {
+    expectSilent(R, handler("if (!q) { const url = q; log(url); } const url = `/booking/${q}`; res.redirect(url);"), caps);
+  });
+  test("fires: nothing fixes the host before caller data", () => {
+    expectFires(R, handler(`res.redirect('/' + q);`), caps);
+    expectFires(R, handler(`res.redirect('https://good.example' + q);`), caps);
+    expectFires(R, handler("res.redirect(`${process.env.WEB_URL}${q}`);"), caps);
+    expectFires(R, handler("res.redirect(`${q}/welcome`);"), caps);
+    expectFires(R, handler("const url = `/ok`; if (q) { const url = q; res.redirect(url); }"), caps);
+    expectFires(R, handler(`const input = await schema.parseAsync(req.query); res.redirect(input.next);`), caps);
+  });
+});
+
+describe("no-sql-template-interpolation: a query built before it is passed", () => {
+  const R = "no-sql-template-interpolation";
+  const handler = (body: string): string => `app.post('/x', async (req, res) => { ${body} });`;
+  test("fires when caller-controlled input reaches the const", () => {
+    expectFires(R, handler(`const sql = "UPDATE accounts SET email = '" + req.body.email + "'"; await db.execute(sql);`));
+    expectFires(R, handler("const id = req.params.id; const q = `SELECT * FROM users WHERE id = ${id}`; await pool.query(q);"));
+  });
+  test("silent when it carries placeholders, numbers, or nothing from the caller", () => {
+    expectSilent(R, handler("const ids = req.body.ids; const q = `SELECT * FROM t WHERE id IN (${ids.map(() => '?').join(',')})`; await db.query(q, ids);"));
+    expectSilent(R, handler("const q = `SELECT * FROM t LIMIT ${Number(req.query.n)}`; await db.query(q);"));
+    expectSilent(R, handler("const q = `SELECT * FROM ${table}`; await db.query(q);"));
+    expectSilent(R, handler("const q = 'SELECT * FROM t WHERE id = ?'; await db.query(q, [req.body.id]);"));
+  });
+});

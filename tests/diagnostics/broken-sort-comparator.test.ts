@@ -171,20 +171,8 @@ describe("no-broken-sort-comparator", () => {
       fires(`rows.sort(({ k: x }, { k: y }) => x - x);`);
     });
 
-    test("a nested-block shadow is a documented recall gap, not a precision one", () => {
-      // This comparator IS broken — it reads the inner `b`, never the element,
-      // and the array comes back unsorted (verified). But the scope resolver
-      // models module/function/catch scopes and not nested blocks, so the inner
-      // `const b` hoists to the function scope and reads as the parameter.
-      //
-      // A top-level `const b` beside a parameter `b` is a SyntaxError
-      // ("Identifier 'b' has already been declared"), so a nested block is the
-      // only legal way to write this — which is why the gap is narrow.
-      //
-      // Pinned as SILENT deliberately: the rule under-reports here rather than
-      // reporting correct code. If block scopes are ever modelled, this test
-      // should flip to `fires` on purpose, not by accident.
-      silent(`
+    test("fires: a nested block shadows the element, so it is never read", () => {
+      fires(`
         rows.sort((a, b) => {
           {
             const b = { v: 1 };

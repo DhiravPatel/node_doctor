@@ -181,6 +181,20 @@ describe("no-disabled-tls-verification", () => {
   });
 });
 
+describe("no-disabled-tls-verification: other ways to turn it off", () => {
+  const R = "no-disabled-tls-verification";
+  test("fires on an options assignment and on strictSSL", () => {
+    expectFires(R, `https.globalAgent.options.rejectUnauthorized = false;`);
+    expectFires(R, `request({ url: "https://internal.example", strictSSL: false });`);
+  });
+  test("silent when verification stays on or the value is configured", () => {
+    expectSilent(R, `https.globalAgent.options.rejectUnauthorized = true;`);
+    expectSilent(R, `agent.options.rejectUnauthorized = config.verifyTls;`);
+    expectSilent(R, `if (credentials.allowUnauthorizedCerts) { tls.rejectUnauthorized = false; }`);
+    expectSilent(R, `request({ url, strictSSL: true });`);
+  });
+});
+
 describe("require-secure-cookie-flags", () => {
   test("silent when both flags are set", () => {
     expectSilent(

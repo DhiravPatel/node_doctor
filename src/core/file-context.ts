@@ -4,7 +4,7 @@
  * handler but perfectly normal in a test or a CLI script.
  */
 
-export type FileContext = "test" | "tooling" | "script" | "browser" | "source";
+export type FileContext = "test" | "tooling" | "one-off" | "script" | "browser" | "source";
 
 /**
  * Test locations. Beyond `*.test.*`/`*.spec.*` and `test(s)/`, this covers the
@@ -58,6 +58,25 @@ const REACT_HOOK_IMPORT =
 const DOM_GLOBAL =
   /\b(?:localStorage|sessionStorage)\.|\bdocument\.(?:getElementById|querySelector|querySelectorAll|createElement|addEventListener|cookie)\b|\bwindow\.(?:location|addEventListener|open|localStorage)\b|\bself\.addEventListener\(\s*["'](?:fetch|install|activate)["']/;
 
+/**
+ * A program that does one job and exits: it calls its own entry point at the top
+ * level, ends the process (or releases its client) when done, and starts nothing
+ * that keeps it alive. Measured: enterprise-poss keeps its `backfill_*.ts` beside
+ * the tenant schema, not under `scripts/`, and each was judged as request code.
+ *
+ * Read from the text, never the path: n8n's entire server lives in
+ * `packages/cli/`. `main().catch(() => process.exit(1))` alone proves nothing,
+ * because a queue consumer starts exactly that way; a SUCCESSFUL exit is needed.
+ */
+const RUNS_ITSELF = /^(?:void |await )?[A-Za-z_$][\w$]*\(\)(?:;|\s*\.(?:then|catch|finally)\(|[ \t]*$)/m;
+const EXITS_WHEN_DONE =
+  /process\.exit\(\s*0?\s*\)|\bfinally\b[^]{0,200}?\.(?:\$disconnect|disconnect|end|close|destroy)\(/;
+const STAYS_ALIVE =
+  /\.(?:listen|consume|subscribe|schedule)\(|\bSIG(?:TERM|INT)\b|\bsetInterval\(|new (?:Worker|CronJob)\(|\bserve\(/;
+
+const isOneOffProgram = (sourceText: string): boolean =>
+  EXITS_WHEN_DONE.test(sourceText) && RUNS_ITSELF.test(sourceText) && !STAYS_ALIVE.test(sourceText);
+
 /** Static assets a server hands to browsers: `public/js/app.js`. */
 const STATIC_ASSET_PATH = /(^|\/)(public|webroot|wwwroot)\/.*\.m?js$/i;
 
@@ -85,6 +104,7 @@ export const classifyFileContext = (
 ): FileContext => {
   if (TEST_PATH.test(normalizedPath)) return "test";
   if (TOOL_CONFIG.test(normalizedPath)) return "tooling";
+  if (isOneOffProgram(sourceText)) return "one-off";
   if (sourceText.startsWith("#!") || SCRIPT_PATH.test(normalizedPath) || CLI_FILE.test(normalizedPath)) {
     return "script";
   }
@@ -152,6 +172,9 @@ const INFRASTRUCTURE_RULES = [
   "k8s-privileged-container",
 ];
 
+/** The process ends, and its cache with it; its output is the console. */
+const SCRIPT_RULES = ["no-console-log-in-committed-code", "no-unbounded-module-cache"];
+
 /**
  * Diagnostics auto-relaxed (dropped) in a given file context. Kept small and
  * explicit — only diagnostics that are genuinely noise-not-defect in that role.
@@ -179,11 +202,10 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     "no-dead-async",
   ]),
   tooling: new Set(["no-console-log-in-committed-code", ...SERVER_PROCESS_RULES, ...SHARED_EVENT_LOOP_RULES]),
-  script: new Set([
-    "no-console-log-in-committed-code",
-    // The process ends, and the cache with it.
-    "no-unbounded-module-cache",
-  ]),
+  script: new Set(SCRIPT_RULES),
+  // No request is waiting on a backfill, and one row at a time is how it reports
+  // progress and resumes after a failure.
+  "one-off": new Set([...SCRIPT_RULES, "no-query-in-loop"]),
   // A rejected promise in a tab logs an error; it does not take a process down.
   browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife"]),
   source: new Set<string>(),

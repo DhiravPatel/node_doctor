@@ -206,3 +206,48 @@ describe("bundled output", () => {
     assert.equal(looksVendoredLibrary("const a = 1;\n", "src/landing-CeHXhRNP.js"), false);
   });
 });
+
+describe("no-query-in-loop: a list of statements cannot be batched", () => {
+  const R = "no-query-in-loop";
+  test("silent when the loop supplies the SQL itself", () => {
+    expectSilent(R, `async function f() { for (const stmt of statements) { await db.query(stmt); } }`);
+    expectSilent(R, `async function f() { for (const m of migrations) { await db.execute(m.sql, m.params); } }`);
+    expectSilent(R, `async function f() { for (let i = 0; i < queries.length; i++) { const { query, values } = queries[i]; await db.execute(query, values); } }`);
+    expectSilent(R, `async function f() { for (const stmt of statements) { const s = /x/.test(stmt) ? stmt.replace("a", "b") : stmt; await db.query(s); } }`);
+  });
+  test("fires when the SQL is written in the code", () => {
+    expectFires(R, `async function f() { for (const o of orders) { await db.query("SELECT * FROM items WHERE order_id = ?", [o.id]); } }`);
+    expectFires(R, "async function f() { for (const o of orders) { const sql = `SELECT * FROM items WHERE order_id = ${o.id}`; await db.query(sql); } }");
+    expectFires(R, `const SQL = "SELECT 1 FROM t WHERE id = ?"; async function f() { for (const o of orders) { await db.query(SQL, [o.id]); } }`);
+    expectFires(R, `async function f() { for (const id of ids) { await db.user.findUnique(id); } }`);
+    expectFires(R, `async function f() { for (const o of orders) { const { sql, params } = build(o.id); await db.query(sql, params); } }`);
+  });
+});
+
+describe("no-prototype-pollution: a fresh object under the key takes the write", () => {
+  const R = "no-prototype-pollution";
+  const handler = (body: string): string => `app.post("/x", (req, res) => { const out = {}; const k = req.body.k; ${body} });`;
+  test("silent when the same key was just assigned a new object", () => {
+    expectSilent(R, handler(`out[k] = {}; out[k].count = 1;`));
+    expectSilent(R, handler(`out[k] = { n: 0 }; for (let r = 1; r < 5; r++) { out[k][names[r]] = r; }`));
+    expectSilent(R, handler(`out[req.body.id] = {}; log(k); out[req.body.id].x = 1;`));
+  });
+  test("fires when `__proto__` would skip or undo the assignment", () => {
+    expectFires(R, handler(`if (!out[k]) out[k] = {}; out[k].count = 1;`));
+    expectFires(R, handler(`if (out[k] === undefined) { out[k] = {}; } out[k].count = 1;`));
+    expectFires(R, handler(`out[k] = out[k] || {}; out[k].count = 1;`));
+    expectFires(R, handler(`out[k] = 5; out[k].count = 1;`));
+    expectFires(R, `app.post("/x", (req, res) => { const out = {}; let k = req.body.a; out[k] = {}; k = req.body.b; out[k].count = 1; });`);
+    expectFires(R, handler(`out[k].count = 1; out[k] = {};`));
+  });
+});
+
+describe("no-sql-template-interpolation: arithmetic is a number", () => {
+  const R = "no-sql-template-interpolation";
+  test("silent on a computed offset", () => {
+    expectSilent(R, "const offset = (page - 1) * size; db.query(`SELECT * FROM t LIMIT ${Number.parseInt(n, 10)} OFFSET ${offset}`);");
+  });
+  test("fires on +, which concatenates", () => {
+    expectFires(R, "const offset = page + size; db.query(`SELECT * FROM t OFFSET ${offset}`);");
+  });
+});

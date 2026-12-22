@@ -37,6 +37,8 @@ import { classifyFileContext } from "../../core/file-context.ts";
  *  - stand-ins: `'[REDACTED]'`, `'$account.access_token'`;
  *  - names that LOCATE a credential: `OAUTH_TOKEN_URL`, `CRON_SECRET_HEADER`,
  *    `CLIENT_SECRET_ENV`, `TOKEN_KEY` (but `SECRET_KEY`/`API_KEY` still fire);
+ *  - what every key STARTS with (`PREFIX_LEGACY_API_KEY = 'n8n_api_'`), and a
+ *    namespaced label (`DYNAMIC_CREDENTIALS: 'feat:dynamicCredentials'`);
  *  - in a test file, hand-written fixtures (`'sk-first-1111'`,
  *    `'fake-access-token-12345'`). A generated-looking value in a test still
  *    fires: a real key pasted into a spec is a leak like any other.
@@ -60,6 +62,11 @@ const keyMaterialLength = (value: string, prefix: string): number =>
   prefix.startsWith("sk-") ? value.length - "sk-".length : value.length - prefix.length;
 
 const minMaterialFor = (prefix: string): number => (prefix.startsWith("sk-") ? MIN_DASH_SK_MATERIAL : MIN_KEY_MATERIAL);
+
+/** `n8n_api_`: words, then the separator the key material would follow. */
+const BARE_PREFIX_RE = /^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*[_-]$/;
+/** `feat:dynamicCredentials`: letters only on both sides, so no key material. */
+const NAMESPACED_LABEL_RE = /^[a-z]+:[a-z]+(?:[A-Z][a-z]+)*$/;
 
 /** The binding name a string literal is assigned to, via its parent context. */
 const assignedName = (node: AstNode): string | null => {
@@ -119,6 +126,7 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
 
         const name = assignedName(node);
         if (name && SECRET_NAME_RE.test(name)) {
+          if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value))) return;
           if (isReferenceName(name) || valueNamesItsBinding(name, value)) return;
           // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
           // credential TYPE. Only a password binding holds a word as its value.

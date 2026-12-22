@@ -67,14 +67,8 @@ import type { Binding } from "../../core/scope.ts";
  * them, whatever it returns. References are resolved through the scope resolver
  * and matched by BINDING rather than by name.
  *
- * The binding match has one known limit, and it errs toward silence. The resolver
- * models module, function and `catch` scopes but not nested blocks, so a
- * `{ const b = …; }` inside the comparator body — the only legal way to shadow a
- * parameter, since a top-level `const b` beside a parameter `b` is a SyntaxError
- * — is hoisted to the function scope and reads as the parameter itself. Such a
- * comparator is therefore treated as having read its element and stays quiet.
- * That is a recall gap, not a precision one: the rule under-reports rather than
- * reporting correct code, which is the direction this project accepts.
+ * A `{ const b = …; }` inside the body is a different `b`, and a comparator that
+ * reads only that one never compared its element.
  *
  * Silent, each for a stated reason rather than an oversight:
  *

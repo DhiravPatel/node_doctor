@@ -11,6 +11,56 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: limited pages, local ciphers, and pasted-together paths
+
+On the same corpus, findings fell from **4,082 to 3,996**. The two new ones are
+labelled path traversals in a rule-test fixture that were missed before.
+
+```
+no-unbounded-promise-all              861 → 798
+no-unbounded-module-cache             106 →  83
+no-hardcoded-secret-literal            73 →  71
+no-path-traversal                       7 →   9
+```
+
+- **`no-unbounded-promise-all`** is silent when the query that filled the list was limited: `.limit(n)`, `findMany({ take })`, a `$limit` stage, or the matching element of `const [total, rows] = await Promise.all([…])`. It is also silent when every call the mapper waits for is an in-process `encrypt…`/`decrypt…`, which opens no connection. A mapper that also makes a request still fires, and so does a KMS or vault client.
+- **`no-unbounded-module-cache`** recognizes eviction in a helper that takes the cache (`pruneCache(areaCache, MAX, now)`), and a cache that is replaced with a new `Map`.
+- **`no-hardcoded-secret-literal`** is silent on the prefix keys start with (`'n8n_api_'`) and on a namespaced label (`'feat:dynamicCredentials'`). Neither applies to a password.
+- **`no-path-traversal`** also reports request text pasted into a path with a template or `+` that reaches an `fs` call, `res.sendFile` or `res.download`, directly or through a `const`. `sendFile(name, { root })` is silent, because Express confines it.
+
+### Accuracy: block scopes, redirect prefixes, and what `__proto__` can reach
+
+On the same corpus, findings fell from **4,174 to 4,082**, and error-severity
+findings from **1,352 to 1,260**. The three new ones are labelled vulnerabilities
+in a rule-test fixture that were missed before.
+
+```
+no-query-in-loop                      387 → 321
+no-open-redirect                       33 →  17
+no-sql-template-interpolation          69 →  63
+no-prototype-pollution                 33 →  27
+no-disabled-tls-verification           26 →  28
+```
+
+- **`let`, `const` and `class` belong to their block.** The scope resolver hoisted them to the function, so the first `const url` in a function answered for every later one, and a tainted `name` in one branch tainted the `name` in the next. `var` and function declarations still hoist. This affects every rule that follows a variable or caller input. `no-broken-sort-comparator` now catches a comparator whose parameter is shadowed by a nested block, which was a documented gap.
+- **`no-open-redirect`** reads the destination from left to right and stops once it is settled. A fixed origin or path is recognized when built with `+` as well as in a template, and so is a base the caller does not control followed by `/`, `?` or `#`: `` `${getSafeRedirectUrl(x) ?? "/apps"}?error=${e}` ``. The `url` of a record that was created or looked up (`stripe.checkout.sessions.create`, `prisma.payment.findFirst`) is silent. `'/' + x`, `'https://good.example' + x` and a raw `returnTo` fallback still fire.
+- **`no-prototype-pollution`** is silent when an earlier statement that always runs has put a new object under the same key: `out[key] = {}; out[key][field] = v`. With `__proto__` as the key, the write lands in the new object. `if (!out[key]) out[key] = {}` still fires, because `__proto__` is truthy and the assignment is skipped. Both were run to confirm it.
+- **`no-query-in-loop`** is silent when the loop supplies the statement itself (`for (const stmt of statements) await db.query(stmt)`), and in a one-off program: a file that calls its own entry point, exits when done, and starts nothing that keeps it alive. This is read from the text, so a `backfill_*.ts` kept beside the schema counts, and a server under `packages/cli/` does not.
+- **`no-sql-template-interpolation`** treats arithmetic such as `(page - 1) * size` as a number. It also follows a query built into a `const` before it is passed, and reports it when caller-controlled input reaches it.
+- **`no-disabled-tls-verification`** also reports `agent.options.rejectUnauthorized = false` and `strictSSL: false`. An assignment behind an `if` is an operator's opt-in and is silent.
+
+### Accuracy: owner-scoped queries and declared promise contracts
+
+On the same corpus, findings fell from **4,538 to 4,174**, with no new ones.
+
+```
+require-pagination-limit              563 → 297
+no-dead-async                         349 → 251
+```
+
+- **`require-pagination-limit`** no longer fires when a scalar foreign key pins the rows to one owner: `where: { userId }`, `{ teamId: team.id, accepted: true }`, `{ bookingId }`, `{ post_id: postId }`. Those rows grow with one user's or one booking's data, not with the table, and the caller needs all of them. A `take` there would silently drop a user's fourth credential or a booking's last attendee. It still fires on keys that name a shared category (`appId`, `featureId`, `roleId`, `statusId`), on `parentId: null`, on a conditional or `undefined` value, on `{ in: ids }` lists, and on filters with no owner (`{ active: true }`, `{ role: "ADMIN" }`). Of the 189 distinct silenced sites (all in cal.com), 25 were read by hand, and each was one owner's child list.
+- **`no-dead-async`** is silent under an explicit `Promise<T>` or `PromiseLike<T>` return type. The author declared a promise-returning API, and dropping `async` would not compile without rewriting that contract. Functions with no return type, or a non-promise one, still fire.
+
 ### Accuracy: browser-only modules, content fingerprints, and fetch's real timeout
 
 On the same corpus, findings fell from **4,605 to 4,538**, with no new ones.

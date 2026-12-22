@@ -5,10 +5,14 @@
  * (so `no-unbounded-module-cache` can require *module* scope) and "what does
  * this name point at?" (alias resolution — `const db = new PrismaClient()`).
  *
- * It is intentionally not a full lexical-environment model: block-scoped
- * `let`/`const` are hoisted to their enclosing function/module scope. That
- * over-approximation can only *merge* bindings, never invent one, so it stays on
- * the precision-first side (§3.4).
+ * `let`, `const` and `class` belong to their block (or `for` head, or `switch`);
+ * `var` hoists to the enclosing function. They used to be hoisted alike, which
+ * MERGED same-named variables from sibling blocks: the first `const url` in a
+ * function answered for every other one, and a tainted `row` in one branch
+ * tainted the `row` in the next.
+ *
+ * A function declared in a block is still hoisted to its function, which is what
+ * sloppy-mode CommonJS does and what a caller outside the block relies on.
  */
 
 import type { AstNode } from "./types.ts";
@@ -34,7 +38,7 @@ export interface Binding {
 }
 
 interface Scope {
-  kind: "module" | "function" | "catch";
+  kind: "module" | "function" | "catch" | "block";
   node: AstNode;
   parent: Scope | null;
   bindings: Map<string, Binding>;
@@ -50,11 +54,26 @@ const FUNCTION_TYPES = new Set([
 // caught parameter. Modelling it (rather than hoisting like `let`/`const`) is a
 // *precision* fix, not a recall one: without it a `catch (id)` that shadows an
 // outer `const id = …` resolves to the wrong, outer binding and every rule that
-// asks "what does `id` point at?" is misled. Block-scoped `let`/`const` inside
-// the catch body correctly land here too; a `var` that would hoist past it only
-// loses recall (resolves to null → no finding), never precision.
+// asks "what does `id` point at?" is misled.
+const BLOCK_TYPES = new Set([
+  "BlockStatement",
+  "StaticBlock",
+  "ForStatement",
+  "ForInStatement",
+  "ForOfStatement",
+  "SwitchStatement",
+]);
+
+/** A function's or catch clause's own body shares the scope that holds its parameters. */
+const isBlockScope = (node: AstNode, parent: AstNode | null | undefined): boolean =>
+  BLOCK_TYPES.has(node.type) &&
+  !(node.type === "BlockStatement" && parent && (FUNCTION_TYPES.has(parent.type) || parent.type === "CatchClause"));
+
 const isScopeNode = (node: AstNode): boolean =>
-  node.type === "Program" || node.type === "CatchClause" || FUNCTION_TYPES.has(node.type);
+  node.type === "Program" ||
+  node.type === "CatchClause" ||
+  FUNCTION_TYPES.has(node.type) ||
+  BLOCK_TYPES.has(node.type);
 
 /** Collect the identifier names bound by a (possibly destructuring) pattern. */
 const patternNames = (pattern: AstNode | null | undefined, out: [AstNode, string][]): void => {
@@ -97,13 +116,14 @@ export class ScopeResolver {
   }
 
   private build(program: AstNode): void {
-    // Pass 1: create a Scope for every function and catch clause; wire parents.
+    // Pass 1: create a Scope for every function, catch clause and block; wire parents.
     walk(program, {
       enter: (node, parent) => {
-        if (FUNCTION_TYPES.has(node.type) || node.type === "CatchClause") {
+        const block = isBlockScope(node, parent);
+        if (block || FUNCTION_TYPES.has(node.type) || node.type === "CatchClause") {
           const parentScope = this.enclosingScope(parent);
           this.scopes.set(node, {
-            kind: node.type === "CatchClause" ? "catch" : "function",
+            kind: block ? "block" : node.type === "CatchClause" ? "catch" : "function",
             node,
             parent: parentScope,
             bindings: new Map(),
@@ -121,7 +141,8 @@ export class ScopeResolver {
             for (const decl of node.declarations as AstNode[]) {
               const names: [AstNode, string][] = [];
               patternNames(decl.id, names);
-              const target = this.enclosingScope(node);
+              const owner = this.enclosingScope(node);
+              const target = kind === "var" ? ScopeResolver.hoistTarget(owner) : owner;
               for (const [declNode, name] of names) {
                 this.define(target, {
                   name,
@@ -136,7 +157,7 @@ export class ScopeResolver {
           }
           case "FunctionDeclaration": {
             if (node.id?.type === "Identifier") {
-              const target = this.enclosingScope(node.parent);
+              const target = ScopeResolver.hoistTarget(this.enclosingScope(node.parent));
               this.define(target, {
                 name: node.id.name,
                 kind: "function",
@@ -216,9 +237,22 @@ export class ScopeResolver {
     if (!scope.bindings.has(binding.name)) scope.bindings.set(binding.name, binding);
   }
 
-  /** A binding's `scopeKind` only distinguishes module from everything else. */
+  /** The function (or module) a `var` or function declaration hoists to. */
+  private static hoistTarget(scope: Scope): Scope {
+    let cur = scope;
+    while (cur.parent && (cur.kind === "block" || cur.kind === "catch")) cur = cur.parent;
+    return cur;
+  }
+
+  /**
+   * A binding's `scopeKind` only distinguishes module from everything else. A
+   * block outside any function runs once, when the module loads, so what it
+   * declares counts as module state.
+   */
   private static kindOf(scope: Scope): "module" | "function" {
-    return scope.kind === "module" ? "module" : "function";
+    let cur = scope;
+    while (cur.kind === "block" && cur.parent) cur = cur.parent;
+    return cur.kind === "module" ? "module" : "function";
   }
 
   /**

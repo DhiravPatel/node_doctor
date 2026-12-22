@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { containsOwnAwait, getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { getCalleeName, getMethodName, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -15,6 +15,8 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  *    await Promise.all(restaurants.map((r) => limit(() => fetch(`.../${r.id}`))));
  * ✅ await Promise.all([fetchA(), fetchB()]);  // literal, known-small
  * ✅ for (const batch of chunk(ids, 50)) await Promise.all(batch.map(load));
+ * ✅ const page = await db.order.findMany({ take: 50 }); await Promise.all(page.map(load));
+ * ✅ await Promise.all(ids.map((id) => decryptToken(id)));  // in-process, opens nothing
  */
 
 const COMBINATORS = new Set(["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]);
@@ -43,15 +45,61 @@ const growsLater = (name: string, ctx: DiagnosticContext): boolean =>
       n.callee.object.name === name,
   ) !== null;
 
+const PAGE_SIZE_KEYS = new Set(["take", "limit", "pageSize", "perPage", "$limit"]);
+
+const hasPageSizeOption = (options: AstNode | null | undefined): boolean =>
+  options?.type === "ObjectExpression" &&
+  (options.properties as AstNode[]).some(
+    (p) =>
+      p.type === "Property" &&
+      !p.computed &&
+      PAGE_SIZE_KEYS.has(String(p.key?.name ?? p.key?.value)) &&
+      !(p.value?.type === "Identifier" && p.value.name === "undefined"),
+  );
+
+/** One page of rows: `.find(q).limit(n)`, `findMany({ take })`, `aggregate([…, { $limit }])`. */
+const isPageOfRows = (raw: AstNode | null | undefined): boolean => {
+  for (let n = unwrapChain(raw); n; ) {
+    if (n.type === "AwaitExpression") n = unwrapChain(n.argument);
+    else if (n.type === "TSAsExpression" || n.type === "ParenthesizedExpression" || n.type === "TSNonNullExpression") n = unwrapChain(n.expression);
+    else if (n.type === "MemberExpression") n = unwrapChain(n.object);
+    else if (n.type === "CallExpression") {
+      const args = (n.arguments as AstNode[]) ?? [];
+      if (getMethodName(n) === "limit" && args.length === 1) return true;
+      if (args.some((a) => hasPageSizeOption(a) || (a.type === "ArrayExpression" && (a.elements as AstNode[]).some(hasPageSizeOption)))) return true;
+      n = n.callee?.type === "MemberExpression" ? unwrapChain(n.callee) : null;
+    } else return false;
+  }
+  return false;
+};
+
+/** What a `const` holds, including one element of `const [total, rows] = await Promise.all([…])`. */
+const heldValue = (id: AstNode, ctx: DiagnosticContext): AstNode | null => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  const whole = constInitializer(binding);
+  if (whole || binding?.kind !== "const") return whole;
+  const pattern = binding.declNode.parent as AstNode | null | undefined;
+  const call = binding.initNode?.type === "AwaitExpression" ? (binding.initNode.argument as AstNode) : null;
+  if (pattern?.type !== "ArrayPattern" || pattern.parent?.type !== "VariableDeclarator") return null;
+  if (call?.type !== "CallExpression" || getCalleeName(call) !== "Promise.all") return null;
+  const list = (call.arguments as AstNode[])[0];
+  if (list?.type !== "ArrayExpression" || (list.elements as AstNode[]).some((e) => e?.type === "SpreadElement")) return null;
+  return (list.elements as AstNode[])[(pattern.elements as (AstNode | null)[]).indexOf(binding.declNode)] ?? null;
+};
+
 /** Is the collection's size fixed by the code rather than by the data? */
 const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
   const node = unwrapChain(raw);
   if (!node) return false;
   if (node.type === "TSAsExpression" || node.type === "ParenthesizedExpression") return isBoundedCollection(node.expression, ctx, hops);
+  // `(rows ?? [])`, `Array.isArray(xs) ? xs : []`: as bounded as its largest branch.
+  if (node.type === "LogicalExpression") return isBoundedCollection(node.left, ctx, hops) && isBoundedCollection(node.right, ctx, hops);
+  if (node.type === "ConditionalExpression") return isBoundedCollection(node.consequent, ctx, hops) && isBoundedCollection(node.alternate, ctx, hops);
+  if (isPageOfRows(node)) return true;
   if (node.type === "ArrayExpression") return !(node.elements as Array<AstNode | null>).some((e) => e?.type === "SpreadElement");
   if (node.type === "Identifier") {
     if (BATCH_NAME_RE.test(node.name)) return true;
-    const init = hops > 0 ? constInitializer(ctx.scope.getBinding(node.name, node)) : null;
+    const init = hops > 0 ? heldValue(node, ctx) : null;
     return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node.name, ctx);
   }
   if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return false;
@@ -62,10 +110,25 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticCon
   if (method === "splice") return args.length >= 2;
   if (method === "filter" || method === "sort" || method === "reverse") return isBoundedCollection(node.callee.object, ctx, hops);
   if (/^Object\.(?:keys|values|entries)$/.test(getCalleeName(node) ?? "")) {
-    const init = args[0]?.type === "Identifier" ? constInitializer(ctx.scope.getBinding(args[0].name, args[0])) : args[0];
+    const init = args[0]?.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(args[0])) : args[0];
     return init?.type === "ObjectExpression" && !(init.properties as AstNode[]).some((p) => p.type === "SpreadElement");
   }
   return false;
+};
+
+/**
+ * `decryptToken(id)`, `auth.encrypt_refresh_token(x)`: cipher work in this
+ * process, usually behind an `async` that never awaits. Measured: 29 sites, and
+ * each helper was a plain `createCipheriv`. A KMS or vault client is a request.
+ */
+const LOCAL_CIPHER_RE = /^(?:en|de)crypt(?=[A-Z_]|$)/;
+const REMOTE_CIPHER_RE = /kms|vault|client/i;
+
+const isLocalCipherCall = (raw: AstNode | null | undefined): boolean => {
+  const call = unwrapChain(raw);
+  if (call?.type !== "CallExpression") return false;
+  const name = getMethodName(call) ?? getCalleeName(call) ?? "";
+  return LOCAL_CIPHER_RE.test(name) && !REMOTE_CIPHER_RE.test(`${getReceiverName(call) ?? ""} ${name}`);
 };
 
 /** Could this expression be a promise — a call, a construction, or a choice between them? */
@@ -74,8 +137,10 @@ const mayBePromise = (raw: AstNode | null | undefined): boolean => {
   if (!node) return false;
   switch (node.type) {
     case "CallExpression":
-    case "NewExpression":
+      return !isLocalCipherCall(node);
     case "AwaitExpression":
+      return !isLocalCipherCall(node.argument);
+    case "NewExpression":
       return true;
     case "ParenthesizedExpression":
     case "TSAsExpression":
@@ -98,7 +163,8 @@ const mayBePromise = (raw: AstNode | null | undefined): boolean => {
  */
 const producesWork = (mapper: AstNode): boolean => {
   const body = (mapper.body ?? mapper) as AstNode;
-  if (mapper.async && containsOwnAwait(mapper)) return true;
+  const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
+  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocalCipherCall(n.argument))) return true;
   if (body.type !== "BlockStatement") return mayBePromise(body);
   // A call made as a statement is started and not waited for — \`sendWebhook(s);\`
   // still opens one request per element, so it counts as work too.

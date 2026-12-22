@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { Binding } from "../../core/scope.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, walk } from "../../core/walk.ts";
 import {
   getMethodName,
@@ -33,7 +34,8 @@ import {
  *    variable-length `IN`, whose values travel in the bind array;
  *  - an ESCAPING/QUOTING call — `escape`, `escapeId`, `escapeLiteral`,
  *    `quoteIdent`, … — or a quote-doubling `.replace(/"/g, '""')`;
- *  - a NUMERIC coercion — `Number(x)`, `parseInt(x)`, `Math.*(…)`, `.length`;
+ *  - a NUMBER — `Number(x)`, `parseInt(x)`, `Math.*(…)`, `.length`, and arithmetic
+ *    such as `(page - 1) * size`, which cannot produce anything else;
  *  - anything ASSEMBLED from literals: a `conditions` array of literal clauses
  *    and its `.join(" AND ")`, a column list, a ternary between two fragments, a
  *    module-level function of constants or returning only such text — provided every write to it is inert.
@@ -42,6 +44,9 @@ import {
  * migration interpolates table prefixes and column constants into DDL, and is
  * run by the developer, not by a caller. (n8n's migrations alone were several
  * hundred findings.) Caller-controlled input is reported everywhere.
+ *
+ * A query built into a `const` first (`const sql = "… " + req.body.email`) is
+ * followed one step, and reported only when caller-controlled input reaches it.
  *
  * ✅ db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
  * ✅ db.query(`ALTER TABLE ${quoteIdent(name)} OWNER TO app`);
@@ -137,16 +142,21 @@ const isEscapeCall = (n: AstNode): boolean => {
   return false;
 };
 
+/** `+` is absent: it concatenates strings. */
+const ARITHMETIC = new Set(["-", "*", "/", "%", "**", "|", "&", "^", "<<", ">>", ">>>"]);
 const NUMERIC_CALLS = new Set(["Number", "parseInt", "parseFloat"]);
 
 const isNumeric = (n: AstNode): boolean => {
   if (n.type === "Literal" && typeof n.value === "number") return true;
+  if (n.type === "UpdateExpression" || (n.type === "BinaryExpression" && ARITHMETIC.has(n.operator))) return true;
   if (n.type === "UnaryExpression" && (n.operator === "+" || n.operator === "-")) return true;
   if (n.type === "MemberExpression" && !n.computed && n.property?.name === "length") return true;
   if (n.type === "CallExpression") {
     const c = n.callee as AstNode;
     if (c?.type === "Identifier" && NUMERIC_CALLS.has(c.name)) return true;
-    if (c?.type === "MemberExpression" && c.object?.type === "Identifier" && c.object.name === "Math") return true;
+    if (c?.type === "MemberExpression" && c.object?.type === "Identifier") {
+      return c.object.name === "Math" || (c.object.name === "Number" && NUMERIC_CALLS.has(getMethodName(n) ?? ""));
+    }
   }
   return false;
 };
@@ -307,8 +317,10 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
       const isAmbiguous = AMBIGUOUS_SINKS.has(method);
       if (!isRaw && !isAmbiguous) return;
 
-      const arg0 = (node.arguments as AstNode[])[0];
-      if (!arg0) return;
+      const passed = (node.arguments as AstNode[])[0];
+      if (!passed) return;
+      const built = passed.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(passed)) : null;
+      const arg0 = built ?? passed;
       if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return;
 
       // For ambiguous sinks, require the string to actually look like SQL.
@@ -319,9 +331,15 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
       const parts = interpolatedParts(arg0);
       if (parts.length > 0 && parts.every((p) => isInert(p, ctx, MAX_HOPS))) return;
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
+      if (built) {
+        // Judge only the pieces that can carry data: a tainted `ids` array that
+        // became a placeholder list does not taint the query beside it.
+        const carriers = parts.filter((p) => !isInert(p, ctx, MAX_HOPS));
+        if (!carriers.some((p) => looksCallerControlled(p, ctx.taintedBindings))) return;
+      }
       if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return;
       ctx.report(
-        arg0,
+        passed,
         tainted
           ? "SQL is built from caller-controlled input via interpolation — this is SQL injection."
           : "SQL built by string interpolation instead of parameter binding — the data/grammar boundary is lost before the driver sees it.",

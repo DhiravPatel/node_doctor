@@ -92,3 +92,25 @@ describe("browser file context", () => {
     }
   });
 });
+
+describe("one-off programs", () => {
+  const backfill = `async function main() { for (const r of rows) await db.update(r); process.exit(0); }\n\nmain().catch(() => process.exit(1));\n`;
+  test("a file that runs itself and exits when done, wherever it lives", () => {
+    assert.equal(classifyFileContext("src/db/tenant/backfill_roles.ts", backfill), "one-off");
+    assert.equal(
+      classifyFileContext("src/seed.ts", `async function main() { try { a(); } finally { await prisma.$disconnect(); } }\n\nmain();\n`),
+      "one-off",
+    );
+    assert.ok(isRelaxedInContext("no-query-in-loop", "one-off"));
+    assert.ok(!isRelaxedInContext("no-query-in-loop", "script"));
+    assert.ok(!isRelaxedInContext("no-sql-template-interpolation", "one-off"));
+  });
+  test("a long-lived process, or a module nobody runs, is not one", () => {
+    for (const source of [
+      `async function start() { await consumer.run(); }\nstart().catch(() => process.exit(1));\n`,
+      `async function start() { app.listen(3000); }\nstart().finally(() => process.exit(0));\n`,
+      `process.on("SIGTERM", () => process.exit(0));\nstart();\n`,
+      `export async function run() { process.exit(0); }\n`,
+    ]) assert.equal(classifyFileContext("src/worker.ts", source), "source", source);
+  });
+});

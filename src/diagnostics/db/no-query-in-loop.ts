@@ -51,8 +51,13 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *     queries is set when the code is written and does not grow with the data,
  *     which is what makes an N+1 dangerous.
  *
+ *  7. A LIST OF STATEMENTS — `for (const stmt of statements) await db.query(stmt)`,
+ *     `const { query, values } = queries[i]`: the loop supplies the SQL itself.
+ *     Each pass runs a different statement (a migration file, a dump being
+ *     restored), so there is no one query to batch them into.
+ *
  * A `for…of`/`for…in` loop iterates a collection by construction, so only
- * shapes 1, 5 and 6 apply to it.
+ * shapes 1, 5, 6 and 7 apply to it.
  */
 
 const LOOP_TYPES = new Set([
@@ -246,6 +251,35 @@ const namesTableFromLoop = (node: AstNode, loop: AstNode, ctx: DiagnosticContext
   );
 };
 
+/** Methods whose first argument is the statement text, not a filter or an id. */
+const STATEMENT_METHODS = new Set(["query", "execute", "exec", "raw", "unsafe", "run"]);
+/** String methods that hand back the same statement, adjusted. */
+const TEXT_METHODS = new Set(["replace", "replaceAll", "trim", "trimEnd", "toString"]);
+
+/** Shape 7: is this text an element of what the loop walks, rather than SQL written in the loop? */
+const comesFromLoopElement = (raw: AstNode | null | undefined, loop: AstNode, ctx: DiagnosticContext, hops: number): boolean => {
+  const n = unwrapType(raw);
+  if (!n || hops <= 0) return false;
+  if (n.type === "ConditionalExpression") {
+    return comesFromLoopElement(n.consequent, loop, ctx, hops) && comesFromLoopElement(n.alternate, loop, ctx, hops);
+  }
+  if (n.type === "MemberExpression") {
+    return n.computed ? loop.type === "ForStatement" : comesFromLoopElement(n.object, loop, ctx, hops);
+  }
+  if (n.type === "CallExpression") {
+    return TEXT_METHODS.has(getMethodName(n) ?? "") && comesFromLoopElement(n.callee?.object, loop, ctx, hops);
+  }
+  if (n.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(n);
+  if (!binding || !within(binding.declNode, loop)) return false;
+  if (loop.left && within(binding.declNode, loop.left as AstNode)) return true;
+  return binding.kind === "const" && comesFromLoopElement(binding.initNode, loop, ctx, hops - 1);
+};
+
+const runsListedStatement = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean =>
+  STATEMENT_METHODS.has(getMethodName(node) ?? "") &&
+  comesFromLoopElement((node.arguments as AstNode[])?.[0], loop, ctx, 4);
+
 /** Counting loops up to this literal bound are a fixed handful of queries. */
 const FIXED_COUNT_LIMIT = 20;
 const ARRAY_GROWERS = new Set(["push", "unshift", "splice"]);
@@ -310,7 +344,8 @@ const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext)
       return !(whileLike && isPaginatedQuery(node, ctx));
     }
   }
-  if (runsAtMostOnce(node, loop) || namesTableFromLoop(node, loop, ctx) || iteratesFixedList(loop, ctx)) return false;
+  if (runsAtMostOnce(node, loop) || namesTableFromLoop(node, loop, ctx)) return false;
+  if (iteratesFixedList(loop, ctx) || runsListedStatement(node, loop, ctx)) return false;
   if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") return true;
   if (isStrideLoop(loop)) return false;
   if (isPaginatedQuery(node, ctx)) return false;

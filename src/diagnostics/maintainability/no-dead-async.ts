@@ -21,6 +21,10 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * member or typed binding fills a signature someone else wrote (Next's
  * `async headers()`, an awaited `beforeEach`), a `"use server"` action must be
  * async, and a body that throws would start throwing synchronously.
+ *
+ * Silent, too, under an explicit `Promise<T>` return type: the author declared a
+ * promise-returning API, and dropping `async` would not compile without also
+ * rewriting that contract and every caller's expectations.
  */
 
 /** Return arguments that are plainly not a promise — safe to demand the async keyword go. */
@@ -52,6 +56,14 @@ const takesHostInstance = (fn: AstNode): boolean => {
   const name = type?.type === "TSTypeReference" ? type.typeName : null;
   const last = name?.type === "TSQualifiedName" ? name.right : name;
   return last?.type === "Identifier" && HOST_PARAMETER_TYPES.test(String(last.name));
+};
+
+/** `(): Promise<void>`, `(): PromiseLike<T>` — a declared promise contract. */
+const declaresPromiseReturn = (fn: AstNode): boolean => {
+  const type = fn.returnType?.typeAnnotation as AstNode | undefined;
+  if (type?.type !== "TSTypeReference") return false;
+  const name = type.typeName as AstNode | undefined;
+  return name?.type === "Identifier" && (name.name === "Promise" || name.name === "PromiseLike");
 };
 
 /** Is this function's signature dictated by whoever consumes it? */
@@ -103,7 +115,7 @@ export const noDeadAsync = defineDiagnostic({
       const stmts = body.body as AstNode[];
       if (stmts.length === 0) return; // empty body — nothing to advise
       if (containsOwnAwait(node)) return;
-      if (fillsForeignContract(node) || hasDirective(body, "use server")) return;
+      if (fillsForeignContract(node) || declaresPromiseReturn(node) || hasDirective(body, "use server")) return;
       if (findDescendant(body, (n) => n.type === "ThrowStatement", isFunctionLike) !== null) return;
 
       // If any own-body return could forward a promise, stay silent.

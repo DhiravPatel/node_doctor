@@ -68,25 +68,30 @@ const hasValidationGuard = (fn: AstNode): boolean =>
  * and the two locals share a name. Shape is decidable where that provenance is
  * not, so the rule now asks the question it should always have asked.
  *
- * Both accepted shapes leave the caller no room:
- *   - `https://host/path...`  an absolute origin followed by at least one path
- *     character. The `[^/?#]+` before the slash is what stops
- *     `` `https://${host}/x` `` from qualifying — there the host IS dynamic.
+ * Three shapes leave the caller no room, written as a template or with `+`:
+ *   - `https://host/path...`  an absolute origin followed by at least one
+ *     separator. Without it, `https://good.com` + `.evil.com` moves the host.
  *   - `/path...` a site-root-relative path whose second character is not `/`,
  *     so it cannot be read as a protocol-relative `//evil.com` URL.
+ *   - a base the caller does not control, then `/`, `?` or `#`:
+ *     `` `${getSafeRedirectUrl(x) ?? "/apps"}?error=${e}` ``, `` `${WEB_URL}/done` ``.
  */
-const REDIRECT_DESTINATION_FIXED = [
-  /^[a-z][a-z0-9+.-]*:\/\/[^/?#]+\//i,
-  /^\/[^/]/,
-];
+const REDIRECT_DESTINATION_FIXED = /^(?:[a-z][a-z0-9+.-]*:\/\/[^/?#]+[/?#]|\/[^/\\]|\0[^/?#]*[/?#])/i;
 
-const destinationIsFixed = (node: AstNode | null | undefined): boolean => {
-  if (!node || node.type !== "TemplateLiteral") return false;
-  const first = ((node.quasis as AstNode[] | undefined) ?? [])[0];
-  const raw = (first?.value as { cooked?: string; raw?: string } | undefined)?.cooked
-    ?? (first?.value as { raw?: string } | undefined)?.raw;
-  if (typeof raw !== "string" || raw === "") return false;
-  return REDIRECT_DESTINATION_FIXED.some((re) => re.test(raw));
+/** Stands for an interpolated value the caller does not control. */
+const TRUSTED_PIECE = "\0";
+
+const isConcat = (n: AstNode): boolean => n.type === "BinaryExpression" && n.operator === "+";
+
+/** The pieces of a template or `+` chain, in order: literal text or an expression. */
+const urlPieces = (n: AstNode): (string | AstNode)[] => {
+  if (n.type === "Literal") return [String(n.value ?? "")];
+  if (isConcat(n)) return [...urlPieces(n.left), ...urlPieces(n.right)];
+  if (n.type !== "TemplateLiteral") return [n];
+  return (n.quasis as AstNode[]).flatMap((q, i) => {
+    const expression = (n.expressions as AstNode[])[i];
+    return [String(q.value?.cooked ?? q.value?.raw ?? ""), ...(expression ? urlPieces(expression) : [])];
+  });
 };
 
 /**
@@ -104,6 +109,28 @@ const isSanitizerCall = (n: AstNode): boolean => {
 };
 
 /**
+ * `await stripe.checkout.sessions.create(…)`, `await prisma.payment.findFirst(…)`:
+ * the caller's input chose WHICH record, not what it says. The record's own `url`
+ * was written by the payment provider or stored earlier.
+ */
+const RECORD_METHOD_RE = /^(?:create|retrieve|find(?:One|First|Unique|ById)?(?:OrThrow|OrFail)?)$/;
+
+const isFieldOfFetchedRecord = (n: AstNode, ctx: DiagnosticContext): boolean => {
+  let root = n;
+  while (root.type === "MemberExpression" || root.type === "ChainExpression" || root.type === "TSNonNullExpression") {
+    root = (root.type === "MemberExpression" ? root.object : root.expression) as AstNode;
+  }
+  if (root === n) return false;
+  const init = constInitializer(ctx.scope.resolveIdentifier(root));
+  const call = init?.type === "AwaitExpression" ? (init.argument as AstNode) : null;
+  return (
+    call?.type === "CallExpression" &&
+    call.callee?.type === "MemberExpression" &&
+    RECORD_METHOD_RE.test(getMethodName(call) ?? "")
+  );
+};
+
+/**
  * Can the caller steer this destination? Branches of `??`/`||`/`?:` are judged
  * separately, and a `const` is followed to its initializer, so
  * `getSafeRedirectUrl(state.returnTo) ?? getInstalledAppPath(config)` and
@@ -112,12 +139,22 @@ const isSanitizerCall = (n: AstNode): boolean => {
 const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
   if (!n) return false;
   if (n.type === "ParenthesizedExpression") return isSteerable(n.expression, ctx, hops);
-  if (destinationIsFixed(n) || isSanitizerCall(n)) return false;
+  if (isSanitizerCall(n) || isFieldOfFetchedRecord(n, ctx)) return false;
   if (n.type === "Literal") return false;
+  if (n.type === "TemplateLiteral" || isConcat(n)) {
+    // Read left to right until the destination is settled; what follows cannot move it.
+    let prefix = "";
+    for (const piece of urlPieces(n)) {
+      if (typeof piece !== "string" && isSteerable(piece, ctx, hops)) return true;
+      prefix += typeof piece === "string" ? piece : TRUSTED_PIECE;
+      if (REDIRECT_DESTINATION_FIXED.test(prefix)) return false;
+    }
+    return false;
+  }
   if (n.type === "LogicalExpression") return isSteerable(n.left, ctx, hops) || isSteerable(n.right, ctx, hops);
   if (n.type === "ConditionalExpression") return isSteerable(n.consequent, ctx, hops) || isSteerable(n.alternate, ctx, hops);
   if (n.type === "Identifier" && hops > 0) {
-    const init = constInitializer(ctx.scope.getBinding(n.name, n));
+    const init = constInitializer(ctx.scope.resolveIdentifier(n));
     if (init) return isSteerable(init, ctx, hops - 1);
   }
   return looksCallerControlled(n, ctx.taintedBindings);

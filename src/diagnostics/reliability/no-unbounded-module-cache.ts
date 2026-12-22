@@ -20,6 +20,9 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ const templates = new Map<TemplateName, string>();  // keyed by a closed set
  * ✅ cache.set("config", load());                       // only literal keys
  *
+ * ✅ pruneCache(areaCache, MAX, now);                    // a helper that evicts
+ * ✅ tokenCache = new Map();                              // started over
+ *
  * A cache can only grow as far as its key space. When the key type is a union of
  * literals, an enum, or a class (a DI container keyed by constructor), or every
  * write uses a literal key, the number of entries is fixed by the code.
@@ -27,6 +30,9 @@ import { collectDescendants } from "../../core/walk.ts";
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
 const EVICT_METHODS = new Set(["delete", "clear", "evict", "prune", "expire", "reset", "pop", "shift", "splice"]);
+
+/** `pruneCache(cache, MAX, now)`: the eviction lives in a helper that takes the cache. */
+const EVICTING_HELPER_RE = /^(?:prune|evict|expire|sweep|trim|purge|clean|cap|bound)(?=[A-Z_]|$)/;
 
 /** Registration runs once per handler at startup, not once per request. */
 const REGISTRAR_RE = /^(?:register|define|declare)(?=[A-Z_]|$)/;
@@ -119,6 +125,16 @@ export const noUnboundedModuleCache = defineDiagnostic({
             if (fn && !literalKey && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
           }
           if (EVICT_METHODS.has(method)) evicts.add(obj);
+        }
+
+        const others = collectDescendants(ctx.program, (n) => n.type === "CallExpression" || n.type === "AssignmentExpression");
+        for (const n of others) {
+          if (n.type === "AssignmentExpression") {
+            // Replacing the whole Map drops every entry the old one held.
+            if (n.operator === "=" && n.left?.type === "Identifier" && n.right?.type === "NewExpression" && findEnclosingFunction(n)) evicts.add(n.left.name);
+          } else if (EVICTING_HELPER_RE.test((getCalleeName(n) ?? "").split(".").pop()!)) {
+            for (const arg of n.arguments as AstNode[]) if (arg.type === "Identifier") evicts.add(arg.name);
+          }
         }
 
         for (const [name, idNode] of caches) {

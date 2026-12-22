@@ -44,6 +44,15 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * "at least one further link" is exact rather than "two or more links total",
  * which readmits `a.b[k] = v` — still a single-level write, still inert.
  *
+ * Silent when the same statement list has already put a FRESH object there:
+ *
+ *   out[key] = {}; out[key][field] = v;          // key = "__proto__": writes into the new {}
+ *   if (!out[key]) out[key] = {}; out[key][f] = v;   // still fires: `__proto__` is truthy
+ *
+ * Both were run. The first assignment re-parents `out` to the new object, so the
+ * second lands in that object. The guarded form skips the assignment for exactly
+ * the key that matters, and pollutes.
+ *
  * CLAUSE 2b — THE WALKED POINTER. `base[k] = v` IS dangerous when `base` is
  * itself reassigned from `base = base[...]` somewhere — the `lodash.set` /
  * `dot-prop` / `set-value` CVE shape, where the loop supplies the depth:
@@ -220,6 +229,60 @@ const isWalkedPointer = (name: string, fn: AstNode): boolean =>
   });
 
 
+/** `{}`, `[]`, `{ count: 0 }`, `new Map()`: an object nothing else shares. */
+const FRESH_OBJECT_TYPES = new Set(["ObjectExpression", "ArrayExpression", "NewExpression"]);
+
+/** Same key, and one that reads the same twice: an identifier, or a member path of them. */
+const isSameStableExpression = (a: AstNode | null | undefined, b: AstNode | null | undefined): boolean => {
+  if (!a || !b || a.type !== b.type) return false;
+  if (a.type === "Identifier") return a.name === b.name;
+  if (a.type === "ThisExpression") return true;
+  if (a.type === "Literal") return a.value === b.value;
+  if (a.type !== "MemberExpression" || a.computed !== b.computed) return false;
+  return isSameStableExpression(a.object, b.object) && isSameStableExpression(a.property, b.property);
+};
+
+/** The plain names an expression reads: reassigning one makes it mean something else. */
+const namesIn = (n: AstNode): Set<string> =>
+  new Set([n, ...collectDescendants(n, (x) => x.type === "Identifier")].filter((x) => x.type === "Identifier").map((x) => String(x.name)));
+
+/** Does `statement` assign to any of `names`, or to `member` itself with something not fresh? */
+const disturbs = (statement: AstNode, names: Set<string>, member: AstNode): boolean =>
+  findDescendant(
+    statement,
+    (n) => {
+      if (n.type === "UpdateExpression") return n.argument?.type === "Identifier" && names.has(String(n.argument.name));
+      if (n.type !== "AssignmentExpression") return false;
+      const left = n.left as AstNode;
+      return left.type === "Identifier" ? names.has(String(left.name)) : isSameStableExpression(left, member);
+    },
+    () => false,
+  ) !== null;
+
+/**
+ * Has an earlier statement, one that always runs before `write`, assigned a fresh
+ * object to `member`? Climbs the enclosing blocks up to the function.
+ */
+const wasJustCreated = (member: AstNode, write: AstNode): boolean => {
+  const names = namesIn(member);
+  let cur: AstNode = write;
+  for (let block = write.parent as AstNode | null | undefined; block && !isFunctionLike(cur); block = block.parent as AstNode | null | undefined) {
+    if (block.type === "BlockStatement" || block.type === "Program") {
+      const statements = block.body as AstNode[];
+      for (let i = statements.indexOf(cur) - 1; i >= 0; i--) {
+        const s = statements[i]!;
+        const assignment = s.type === "ExpressionStatement" && s.expression?.type === "AssignmentExpression" ? s.expression : null;
+        if (assignment?.operator === "=" && isSameStableExpression(assignment.left, member)) {
+          return FRESH_OBJECT_TYPES.has(String(assignment.right?.type));
+        }
+        if (disturbs(s, names, member)) return false;
+      }
+    }
+    cur = block;
+  }
+  return false;
+};
+
 /** Calls whose result is a number, so the key can never be the string `__proto__`. */
 const NUMERIC_CALLS = new Set([
   "findIndex", "indexOf", "findLastIndex", "lastIndexOf", "parseInt", "parseFloat", "Number",
@@ -323,6 +386,7 @@ export const noPrototypePollution = defineDiagnostic({
           // write lands BELOW the prototype rather than on the object itself.
           // `index > 0` is exactly that: something in the chain wraps it.
           if (index > 0) {
+            if (wasJustCreated(member, node)) continue;
             ctx.report(
               member,
               "A caller-controlled key is written THROUGH, not just to — so a key of `__proto__` or `constructor` reaches `Object.prototype` and every object in the process. Reject those keys, use a `Map`, or build on `Object.create(null)`.",

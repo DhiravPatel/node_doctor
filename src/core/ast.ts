@@ -250,8 +250,9 @@ export const looksCallerControlled = (
 /**
  * Does anything inside `root` DECLARE `name`, shadowing an outer binding of it?
  *
- * This exists because `ScopeResolver` models module, function and `catch` scopes
- * but not nested BLOCKS. A `{ const c = …; }` inside a function — the only legal
+ * This was written when `ScopeResolver` did not model nested BLOCKS. It does now,
+ * so `resolveIdentifier` tells a shadow from the parameter; the callers keep this
+ * check as a cheap way to bail on code that reuses the name. Before that, a `{ const c = …; }` inside a function — the only legal
  * way to shadow that function's parameter, since a top-level `const c` beside a
  * parameter `c` is a SyntaxError — is hoisted to the function scope, so the inner
  * reference resolves to the PARAMETER's binding. Any rule that concludes "this

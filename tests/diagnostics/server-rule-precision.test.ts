@@ -59,10 +59,17 @@ describe("no-dead-async: `async` the author cannot drop", () => {
   test("silent when dropping it would turn a rejection into a throw", () => {
     expectSilent(R, `async function load(id) { if (!id) throw new Error("id"); log(id); }`);
   });
+  test("silent under a declared Promise return type", () => {
+    expectSilent(R, `export async function start(): Promise<void> { subscribe(topic); }`);
+    expectSilent(R, `class S { static async status(m: Cart): Promise<Record<string, unknown>> { return { ok: true }; } }`);
+    expectSilent(R, `const ping = async (): PromiseLike<number> => { log(); return 1; };`);
+  });
   test("fires on a function the author owns", () => {
     expectFires(R, `async function finalize() { updateStatus(1); }`);
     expectFires(R, `const next = async () => { setStep(step + 1); };`);
     expectFires(R, `class A { async log(x) { this.x = x; } }`);
+    expectFires(R, `async function count(): number { tally(); return 1; }`);
+    expectFires(R, `async function save(x: Row): Promise<void>[] { log(x); }`);
     expectFires(R, `async function f() { items.map(() => { throw new Error("x"); }); }`);
   });
 });
@@ -105,6 +112,26 @@ describe("require-pagination-limit: a primary key is a limit", () => {
     expectFires(R, `await prisma.post.findMany({ where: { userId: { in: ids } } });`);
     expectFires(R, `await prisma.user.findMany({ where: { id: { gt: last } } });`);
     expectFires(R, `await prisma.user.findMany({ where: { id: { notIn: ids } } });`);
+  });
+});
+
+describe("require-pagination-limit: one owner's rows grow with the owner, not the table", () => {
+  const R = "require-pagination-limit";
+  test("silent when a foreign key pins a single owner", () => {
+    expectSilent(R, `await prisma.apiKey.findMany({ where: { teamId } });`);
+    expectSilent(R, `await prisma.membership.findMany({ where: { userId: ctx.user.id, accepted: true } });`);
+    expectSilent(R, `await prisma.attendee.findMany({ where: { bookingId: booking.id! } });`);
+    expectSilent(R, `await prisma.booking.findMany({ where: { recurringEventId: uid } });`);
+    expectSilent(R, `await db.comment.findMany({ where: { post_id: postId } });`);
+  });
+  test("fires when the key is a category, null, conditional, or a list", () => {
+    expectFires(R, `await prisma.credential.findMany({ where: { appId: "stripe" } });`);
+    expectFires(R, `await prisma.teamFeatures.findMany({ where: { featureId } });`);
+    expectFires(R, `await prisma.team.findMany({ where: { parentId: null } });`);
+    expectFires(R, `await prisma.eventType.findMany({ where: { userId: all ? undefined : userId } });`);
+    expectFires(R, `await prisma.user.findMany({ where: { organizationId: undefined } });`);
+    expectFires(R, `await prisma.post.findMany({ where: { authorId: { in: ids } } });`);
+    expectFires(R, `await prisma.user.findMany({ where: { role: "ADMIN" } });`);
   });
 });
 
