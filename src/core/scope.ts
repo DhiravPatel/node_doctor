@@ -277,3 +277,13 @@ export class ScopeResolver {
 
 /** Build a scope resolver for a parsed program. */
 export const resolveScopes = (program: AstNode): ScopeResolver => new ScopeResolver(program);
+
+/**
+ * The initializer of a plain `const name = …`, or null. A destructured or
+ * reassignable binding has no single expression that says what it holds.
+ */
+export const constInitializer = (binding: Binding | null | undefined): AstNode | null => {
+  const decl = binding?.declNode;
+  if (binding?.kind !== "const" || !binding.initNode) return null;
+  return decl?.parent?.type === "VariableDeclarator" && decl.parent.id === decl ? binding.initNode : null;
+};

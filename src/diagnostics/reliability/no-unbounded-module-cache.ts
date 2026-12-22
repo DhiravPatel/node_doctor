@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getCalleeName } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getCalleeName } from "../../core/ast.ts";
 import { isModuleScopePosition } from "../../core/request-path.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
@@ -15,10 +15,15 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ const cache = new LRUCache({ max: 10_000 });   // bounded, not a bare Map
  * ✅ const cache = new WeakMap();                    // self-evicting
  * ✅ function group(items) { const m = new Map(); ...; return m; }  // function-scoped
+ * ✅ for (const c of COUNTRIES) byCode.set(c.code, c);  // filled once, at load
+ * ✅ export function registerHandler(k, h) { handlers.set(k, h); }  // a registry
  */
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
 const EVICT_METHODS = new Set(["delete", "clear", "evict", "prune", "expire", "reset", "pop", "shift", "splice"]);
+
+/** Registration runs once per handler at startup, not once per request. */
+const REGISTRAR_RE = /^(?:register|define|declare)(?=[A-Z_]|$)/;
 
 export const noUnboundedModuleCache = defineDiagnostic({
   id: "no-unbounded-module-cache",
@@ -58,7 +63,11 @@ export const noUnboundedModuleCache = defineDiagnostic({
         for (const call of calls) {
           const obj = call.callee.object.name as string;
           const method = call.callee.property.name as string;
-          if (WRITE_METHODS.has(method)) writes.add(obj);
+          if (WRITE_METHODS.has(method)) {
+            // A write that runs while the module loads happens a fixed number of times.
+            const fn = findEnclosingFunction(call);
+            if (fn && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
+          }
           if (EVICT_METHODS.has(method)) evicts.add(obj);
         }
 

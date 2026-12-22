@@ -4,7 +4,7 @@
  * handler but perfectly normal in a test or a CLI script.
  */
 
-export type FileContext = "test" | "script" | "source";
+export type FileContext = "test" | "script" | "browser" | "source";
 
 /**
  * Test locations. Beyond `*.test.*`/`*.spec.*` and `test(s)/`, this covers the
@@ -21,12 +21,53 @@ const TEST_PATH =
 const SCRIPT_PATH = /(^|\/)(bin|cli|scripts?)\//i;
 const CLI_FILE = /(^|\/)cli\.[cm]?[jt]s$/i;
 
-/** Classify a file from its (forward-slash) path and its source. */
-export const classifyFileContext = (normalizedPath: string, sourceText: string): FileContext => {
+/**
+ * Text that means the file runs on Node, whatever else it mentions: a builtin
+ * import, a server-side environment read, or a browser-automation / server-side
+ * DOM library whose callbacks merely LOOK like page code. `<script` catches a
+ * server that renders HTML containing inline script.
+ */
+const NODE_EVIDENCE =
+  /(?:from\s*|require\(\s*|import\(\s*|import\s+)["'](?:node:|(?:fs|fs\/promises|path|os|http|https|net|crypto|child_process|stream|url|util|zlib)["'])|\b(?:puppeteer|playwright|jsdom|cheerio)\b|typeof (?:window|document)\b|<script|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b|REACT_APP_|VITE_|EXPO_PUBLIC_|PUBLIC_)/;
+
+// `"use client"`, a stateful React hook, or a DOM/storage global.
+// The block-comment branch must not be able to swallow `*/`: a lazy `[^]*?` there
+// reads `/**//**/` as one comment or two, and hangs on a file that opens with many.
+const USE_CLIENT = /^(?:\s|\/\/[^\n]*\n|\/\*(?:[^*]|\*(?!\/))*\*\/)*["']use client["']/;
+const REACT_HOOK_IMPORT =
+  /import\s[^;"']*\b(?:useState|useEffect|useLayoutEffect|useRef|useReducer|useCallback|useMemo)\b[^;"']*from\s*["'](?:react|preact\/hooks)["']/;
+const DOM_GLOBAL =
+  /\b(?:localStorage|sessionStorage)\.|\bdocument\.(?:getElementById|querySelector|querySelectorAll|createElement|addEventListener|cookie)\b|\bwindow\.(?:location|addEventListener|open|localStorage)\b|\bself\.addEventListener\(\s*["'](?:fetch|install|activate)["']/;
+
+/** Static assets a server hands to browsers: `public/js/app.js`. */
+const STATIC_ASSET_PATH = /(^|\/)(public|webroot|wwwroot)\/.*\.m?js$/i;
+
+const runsInBrowser = (normalizedPath: string, sourceText: string, browserPackage: boolean): boolean => {
+  if (NODE_EVIDENCE.test(sourceText)) return false;
+  return (
+    browserPackage ||
+    STATIC_ASSET_PATH.test(normalizedPath) ||
+    USE_CLIENT.test(sourceText) ||
+    REACT_HOOK_IMPORT.test(sourceText) ||
+    DOM_GLOBAL.test(sourceText)
+  );
+};
+
+/**
+ * Classify a file from its (forward-slash) path and its source. `browserPackage`
+ * says the nearest manifest describes a browser app (see `browser-package.ts`);
+ * a caller with no filesystem omits it and the file's own text decides.
+ */
+export const classifyFileContext = (
+  normalizedPath: string,
+  sourceText: string,
+  browserPackage = false,
+): FileContext => {
   if (TEST_PATH.test(normalizedPath)) return "test";
   if (sourceText.startsWith("#!") || SCRIPT_PATH.test(normalizedPath) || CLI_FILE.test(normalizedPath)) {
     return "script";
   }
+  if (runsInBrowser(normalizedPath, sourceText, browserPackage)) return "browser";
   return "source";
 };
 
@@ -34,6 +75,21 @@ export const classifyFileContext = (normalizedPath: string, sourceText: string):
  * Diagnostics auto-relaxed (dropped) in a given file context. Kept small and
  * explicit — only diagnostics that are genuinely noise-not-defect in that role.
  */
+/**
+ * Rules about what a long-lived, shared SERVER process can afford. None of them
+ * describes a defect in code that serves one user, or that exits when done: a
+ * browser enforces its own connection limits, a tab's module cache dies with the
+ * tab, and comparing two strings the user already holds leaks nothing.
+ */
+const SERVER_PROCESS_RULES = [
+  "require-fetch-timeout",
+  "no-unbounded-promise-all",
+  "no-unbounded-module-cache",
+  "no-missing-stream-error-handler",
+  "no-timing-unsafe-secret-compare",
+  "no-unsafe-regexp-from-input",
+];
+
 const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
   test: new Set([
     "no-console-log-in-committed-code",
@@ -42,8 +98,21 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     "no-nondeterministic-stable-key",
     // Fixture setup creates rows one by one; there is no request to slow down.
     "no-query-in-loop",
+    ...SERVER_PROCESS_RULES,
+    "no-redos-prone-regex",
+    "require-pagination-limit",
+    "secret-in-env-fallback",
+    "no-substring-host-check",
+    // A mock is `async` because the thing it stands in for is. Measured: 3,835
+    // of 4,937 corpus findings were test callbacks and fixtures.
+    "no-dead-async",
   ]),
-  script: new Set(["no-console-log-in-committed-code"]),
+  script: new Set([
+    "no-console-log-in-committed-code",
+    // The process ends, and the cache with it.
+    "no-unbounded-module-cache",
+  ]),
+  browser: new Set(SERVER_PROCESS_RULES),
   source: new Set<string>(),
 };
 

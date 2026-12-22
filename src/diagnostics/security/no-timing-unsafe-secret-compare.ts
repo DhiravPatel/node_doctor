@@ -35,6 +35,13 @@ const SECRET_RE = /(secret|token|signature|hmac|apikey|api[_-]?key|seckey|passwo
  */
 const ABBREVIATED_SIG_RE = /(?:^|[^a-zA-Z])sig(?:[^a-zA-Z]|$)|[a-z]Sig(?:[^a-z]|$)/;
 
+/**
+ * A name that DESCRIBES a secret rather than holding one: `tokenStatus`,
+ * `token_type`, `passwordExpiresAt`. Comparing those leaks nothing.
+ */
+const DESCRIBES_SECRET_RE =
+  /(?:[a-z0-9](?:Status|Type|Kind|State|Count|Length|Id|Ids|Name|Version|At|Expiry)|_(?:status|type|kind|state|count|length|id|ids|name|version|at|expiry))$/;
+
 /** Extract a comparable "name" from an operand (identifier or member tail). */
 const operandName = (node: AstNode): string | null => {
   if (node.type === "Identifier") return node.name;
@@ -49,7 +56,7 @@ const operandName = (node: AstNode): string | null => {
 
 const isSecretShaped = (node: AstNode): boolean => {
   const name = operandName(node);
-  if (!name) return false;
+  if (!name || DESCRIBES_SECRET_RE.test(name)) return false;
   // `SECRET_RE` reads a separator-free name so `api_key` and `apiKey` agree;
   // `ABBREVIATED_SIG_RE` needs the separators, which are its word boundaries.
   return SECRET_RE.test(name.replace(/[-_]/g, "")) || ABBREVIATED_SIG_RE.test(name);
@@ -136,6 +143,23 @@ const isPasswordConfirmationPair = (left: AstNode, right: AstNode): boolean => {
   return false;
 };
 
+/**
+ * Two HASHES of a token — `user.refreshTokenHash === tokenHash`. Hashing before
+ * comparing is itself a recognised defence: the attacker controls the token, not
+ * its digest, so a matching prefix tells them nothing about the next byte. A name
+ * that says signature or HMAC is excluded, because there the digest IS the secret.
+ */
+const comparesTokenHashes = (left: AstNode, right: AstNode): boolean =>
+  [left, right].every((n) => {
+    const name = operandName(n) ?? "";
+    return /hash/i.test(name) && !/hmac|signature/i.test(name) && !PASSWORD_WORD_RE.test(name);
+  });
+
+/** `this.config.secret !== this.cached.secret` — the process diffing its own two copies. */
+const comparesOwnState = (left: AstNode, right: AstNode): boolean =>
+  [left, right].every((n) => staticMemberPath(n)?.startsWith("this.") ?? false) &&
+  operandName(left) === operandName(right);
+
 export const noTimingUnsafeSecretCompare = defineDiagnostic({
   id: "no-timing-unsafe-secret-compare",
   title: "Secret compared with a non-constant-time operator",
@@ -163,7 +187,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
       if (!isSecretCompare) return;
 
       // Two values the same submitter just supplied leak nothing to that submitter.
-      if (isPasswordConfirmationPair(l, r)) return;
+      if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r) || comparesOwnState(l, r)) return;
 
       ctx.report(
         node,

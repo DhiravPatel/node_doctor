@@ -3,6 +3,7 @@ import type { AstNode } from "../../core/types.ts";
 import {
   findAncestor,
   findEnclosingFunction,
+  getMethodName,
   getStaticStringValue,
   isUrlOperand,
   namesConcreteHost,
@@ -93,9 +94,18 @@ import { findDescendant } from "../../core/walk.ts";
  */
 const SUBSTRING_METHODS = new Set(["startsWith", "includes", "endsWith", "indexOf"]);
 
+const HOST_NORMALIZERS = new Set(["toLowerCase", "toUpperCase", "trim", "replace", "toString"]);
+
+/** A value NAMED as a bare host, as opposed to `url`, `origin` or `href`. */
+const HOST_NAME_RE = /(?:host|hostname|domain)$/; // `operandName` lower-cases
+
 /** Is this expression a parsed hostname — `new URL(x).hostname` / `.host`? */
 const isParsedHostExpression = (node: AstNode | null | undefined): boolean => {
   const n = unwrapChain(node);
+  // `new URL(u).hostname.toLowerCase()` is still the parsed hostname.
+  if (n?.type === "CallExpression" && HOST_NORMALIZERS.has(getMethodName(n) ?? "")) {
+    return isParsedHostExpression((unwrapChain(n.callee as AstNode)?.object as AstNode | undefined) ?? null);
+  }
   if (!n || n.type !== "MemberExpression" || n.computed) return false;
   const property = n.property as AstNode | undefined;
   if (property?.type !== "Identifier") return false;
@@ -232,6 +242,8 @@ export const noSubstringHostCheck = defineDiagnostic({
       const name = operandName(receiver);
       const parsedHost = receiverIsParsedHost(receiver, findEnclosingFunction(node) ?? ctx.program);
       if (!parsedHost && !isUrlOperand(name)) return;
+      // The documented correct check, on a host that was parsed out of sight.
+      if (method === "endsWith" && literal.startsWith(".") && HOST_NAME_RE.test(name)) return;
 
       if (method === "indexOf" ? !indexOfIsGate(node) : !isBooleanGate(node)) return;
       // A branch that rewrites the tested value is normalization, not admission.

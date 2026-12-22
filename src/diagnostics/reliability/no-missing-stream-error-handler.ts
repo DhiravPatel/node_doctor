@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getStaticStringValue, findEnclosingFunction } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { getCalleeName, getMethodName, getStaticStringValue, findEnclosingFunction, unwrapChain } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -10,6 +11,10 @@ import { findDescendant } from "../../core/walk.ts";
  * every other in-flight request with it). `stream.pipeline(...)` forwards errors
  * to a single callback and cleans up dangling streams; a bare `.pipe()` needs an
  * explicit `.on('error', ...)` on each stream.
+ *
+ * `.pipe` is also how Zod refines a schema, LangChain composes a chain and RxJS
+ * applies operators, and none of those is a stream. So one end of the pipe has to
+ * look like a Node stream before anything is reported.
  *
  * ❌ fs.createReadStream(path).pipe(res);
  * ✅ pipeline(fs.createReadStream(path), res, (err) => { if (err) next(err); });
@@ -25,6 +30,37 @@ const RXJS_OPERATORS = new Set([
   "first", "last", "mapTo", "withLatestFrom", "combineLatestWith", "mergeAll",
   "toArray", "bufferTime", "auditTime", "sampleTime",
 ]);
+
+/** Names that hold a stream: `readStream`, `res`, `gzip`, `file`, `socket`. */
+const STREAM_NAME_RE =
+  /streams?$|[a-z]Socket$|^(?:req|request|res|resp|response|reply|raw|socket|sock|file|gzip|gunzip|zip|unzip|archive|tar|upload|download|proxy(?:req|res)?|stdin|stdout|stderr|passthrough|cipher|decipher|writer|readable|writable)_?$/i;
+const STREAM_FACTORY_RE = /^create(?:Read|Write|Gzip|Gunzip|Deflate|Inflate|Brotli|Cipher|Decipher|Hash|Hmac)|stream/i;
+const STREAM_CLASS_RE = /Stream$|^(?:Readable|Writable|Duplex|Transform|PassThrough|BusBoy)$/i;
+
+const looksLikeStream = (raw: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
+  const node = unwrapChain(raw);
+  if (!node) return false;
+  if (node.type === "Identifier") {
+    if (STREAM_NAME_RE.test(node.name)) return true;
+    const init = hops > 0 ? constInitializer(ctx.scope.getBinding(node.name, node)) : null;
+    return init !== null && looksLikeStream(init, ctx, hops - 1);
+  }
+  if (node.type === "MemberExpression") {
+    return !node.computed && node.property?.type === "Identifier" && STREAM_NAME_RE.test(node.property.name);
+  }
+  if (node.type === "AwaitExpression") return looksLikeStream(node.argument, ctx, hops);
+  if (node.type === "NewExpression") return STREAM_CLASS_RE.test((getCalleeName(node) ?? "").split(".").pop()!);
+  if (node.type !== "CallExpression") return false;
+  const method = getMethodName(node) ?? getCalleeName(node)?.split(".").pop() ?? "";
+  if (STREAM_FACTORY_RE.test(method)) return true;
+  const args = (node.arguments as AstNode[]) ?? [];
+  const receiver = node.callee?.type === "MemberExpression" ? (node.callee.object as AstNode) : null;
+  // `a.pipe(b)` evaluates to `b`, and `.on(…)` returns its own stream.
+  if (method === "pipe") return looksLikeStream(args[0], ctx, hops) || looksLikeStream(receiver, ctx, hops);
+  if (method === "on" || method === "once") return looksLikeStream(receiver, ctx, hops);
+  // `request(url)` — the callee is itself named like a stream.
+  return receiver === null && STREAM_NAME_RE.test(method);
+};
 
 export const noMissingStreamErrorHandler = defineDiagnostic({
   id: "no-missing-stream-error-handler",
@@ -57,6 +93,9 @@ export const noMissingStreamErrorHandler = defineDiagnostic({
           const m = getMethodName(dest);
           if (m && RXJS_OPERATORS.has(m)) return; // RxJS observable, not a stream
         }
+
+        const source = node.callee?.type === "MemberExpression" ? (node.callee.object as AstNode) : null;
+        if (!looksLikeStream(source, ctx, 2) && !looksLikeStream(dest, ctx, 2)) return;
 
         // Search the enclosing function (or whole module) for a nearby error
         // handler or a pipeline() usage — either makes this safe.

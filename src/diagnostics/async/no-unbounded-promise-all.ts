@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -13,6 +14,7 @@ import { findDescendant } from "../../core/walk.ts";
  * ✅ const limit = pLimit(5);
  *    await Promise.all(restaurants.map((r) => limit(() => fetch(`.../${r.id}`))));
  * ✅ await Promise.all([fetchA(), fetchB()]);  // literal, known-small
+ * ✅ for (const batch of chunk(ids, 50)) await Promise.all(batch.map(load));
  */
 
 const COMBINATORS = new Set(["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]);
@@ -24,6 +26,47 @@ const usesConcurrencyLimiter = (mapper: AstNode): boolean =>
     const name = getCalleeName(n) ?? getMethodName(n) ?? "";
     return LIMITER_RE.test(name);
   }) !== null;
+
+/** One slice of a larger list — mapping it IS the concurrency limit. */
+const BATCH_NAME_RE = /^(?:batch|chunk|slice)$|(?:Batch|Chunk|Slice)$/;
+
+const GROWING_METHODS = new Set(["push", "unshift", "splice"]);
+
+/** `const jobs = []; for (…) jobs.push(…)` — the literal says nothing about the final size. */
+const growsLater = (name: string, ctx: DiagnosticContext): boolean =>
+  findDescendant(
+    ctx.program,
+    (n) =>
+      n.type === "CallExpression" &&
+      GROWING_METHODS.has(getMethodName(n) ?? "") &&
+      n.callee?.object?.type === "Identifier" &&
+      n.callee.object.name === name,
+  ) !== null;
+
+/** Is the collection's size fixed by the code rather than by the data? */
+const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
+  const node = unwrapChain(raw);
+  if (!node) return false;
+  if (node.type === "TSAsExpression" || node.type === "ParenthesizedExpression") return isBoundedCollection(node.expression, ctx, hops);
+  if (node.type === "ArrayExpression") return !(node.elements as Array<AstNode | null>).some((e) => e?.type === "SpreadElement");
+  if (node.type === "Identifier") {
+    if (BATCH_NAME_RE.test(node.name)) return true;
+    const init = hops > 0 ? constInitializer(ctx.scope.getBinding(node.name, node)) : null;
+    return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node.name, ctx);
+  }
+  if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return false;
+  const args = (node.arguments as AstNode[]) ?? [];
+  const method = getMethodName(node);
+  // `.slice(0, n)` and `.slice(i, i + n)` both cap the length; `.slice(n)` does not.
+  if (method === "slice") return args.length === 2;
+  if (method === "splice") return args.length >= 2;
+  if (method === "filter" || method === "sort" || method === "reverse") return isBoundedCollection(node.callee.object, ctx, hops);
+  if (/^Object\.(?:keys|values|entries)$/.test(getCalleeName(node) ?? "")) {
+    const init = args[0]?.type === "Identifier" ? constInitializer(ctx.scope.getBinding(args[0].name, args[0])) : args[0];
+    return init?.type === "ObjectExpression" && !(init.properties as AstNode[]).some((p) => p.type === "SpreadElement");
+  }
+  return false;
+};
 
 export const noUnboundedPromiseAll = defineDiagnostic({
   id: "no-unbounded-promise-all",
@@ -44,8 +87,8 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const mapCallee = unwrapChain(arg0.callee);
       if (!mapCallee || mapCallee.type !== "MemberExpression") return;
       const collection = mapCallee.object as AstNode;
-      // A literal array is known-small and fine.
-      if (collection.type === "ArrayExpression") return;
+      // A literal array, a capped slice or one batch of a chunked list is known-small.
+      if (collection.type === "ArrayExpression" || isBoundedCollection(collection, ctx, 2)) return;
 
       const mapper = (arg0.arguments as AstNode[])[0];
       if (!isFunctionLike(mapper)) return;

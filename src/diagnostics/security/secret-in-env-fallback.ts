@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { staticMemberPath } from "../../core/ast.ts";
+import { isReferenceName } from "../../core/secret-patterns.ts";
 
 /**
  * A secret-shaped environment variable with a hardcoded fallback value.
@@ -41,6 +42,8 @@ export const secretInEnvFallback = defineDiagnostic({
 
       const name = envVarName(node.left);
       if (!name || !SECRET_NAME_RE.test(name)) return;
+      // `…_SECRET_HEADER_NAME`, `PASSWORD_RESET_URL` locate a secret; they are not one.
+      if (isReferenceName(name)) return;
 
       const right = node.right;
       if (right.type !== "Literal" || typeof right.value !== "string") return;

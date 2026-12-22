@@ -13,13 +13,15 @@ import { createHash } from "node:crypto";
 import { readFile, writeFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import type { Diagnostic, Severity } from "./types.ts";
+import { toolVersion } from "./version.ts";
 
 export const CACHE_DIR_NAME = ".node-doctor-cache";
 const CACHE_FILE = "cache.json";
 // v2 adds `suppressedKeys` (§161): the ratchet must know which findings vanished
 // because they were SUPPRESSED rather than fixed, and a cached file has to carry
 // that fact too. Bumping the version discards v1 entries cleanly.
-export const CACHE_VERSION = 2;
+// v3 adds the tool version to the probe (below) and the package kind to the hash.
+export const CACHE_VERSION = 3;
 
 /** A cached per-file analysis (file-scope only). */
 export interface CacheEntry {
@@ -41,7 +43,13 @@ export interface CacheStore {
 export const hashContent = (text: string): string =>
   createHash("sha256").update(text).digest("hex").slice(0, 16);
 
-/** The probe hash: enabled diagnostics + severities + capabilities. */
+/**
+ * The probe hash: tool version + enabled diagnostics + severities + capabilities.
+ *
+ * The version is what makes an upgrade take effect. A release that fixes a
+ * rule's false positives usually leaves its id and severity alone, so without it
+ * every unchanged file kept reporting the OLD engine's findings after upgrading.
+ */
 export const computeProbe = (
   diagnostics: Diagnostic[],
   effectiveSeverity: Map<string, Severity>,
@@ -52,7 +60,7 @@ export const computeProbe = (
     .sort()
     .join(",");
   const capSig = [...capabilities].sort().join(",");
-  return createHash("sha256").update(`${CACHE_VERSION}|${ruleSig}|${capSig}`).digest("hex").slice(0, 16);
+  return createHash("sha256").update(`${CACHE_VERSION}|${toolVersion()}|${ruleSig}|${capSig}`).digest("hex").slice(0, 16);
 };
 
 export const loadCache = async (cacheDir: string): Promise<CacheStore> => {

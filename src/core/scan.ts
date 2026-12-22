@@ -28,6 +28,7 @@ import { createLocator, type Locator } from "./location.ts";
 import { discoverProject, shouldEnableDiagnostic, capabilitiesSatisfied } from "./project.ts";
 import { loadConfig, BUILTIN_IGNORES, effectiveSetting, settingsForFile, type NodeDoctorConfig, looksVendoredLibrary } from "./config.ts";
 import { classifyFileContext, isRelaxedInContext } from "./file-context.ts";
+import { createBrowserPackageLookup } from "./browser-package.ts";
 import { runTextScan, selectTextDiagnostics } from "./text-scan.ts";
 import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
 import { parseDirectives, applySuppressions, suppressionNearMiss } from "./suppress.ts";
@@ -234,6 +235,8 @@ interface AnalyzeOptions {
   runScope: "file" | "project";
   graph?: import("./graph.ts").ProjectGraph;
   onRuleError?: (ruleId: string, err: unknown) => void;
+  /** The file's nearest manifest describes a browser app, not a Node one. */
+  browserPackage?: boolean;
   /** Cache hit: parse for facts but reuse these pending findings (skip diagnostics). */
   cachedPending?: PendingFinding[];
   /** §161 — suppressed evidence keys from the cache entry, when this is a hit. */
@@ -419,7 +422,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
 
   // Auto-relax: drop diagnostics that are noise in this file's role (e.g. a
   // stray console.log is fine in a test or CLI script).
-  const context = classifyFileContext(normalizedFilePath, sourceText);
+  const context = classifyFileContext(normalizedFilePath, sourceText, opts.browserPackage);
   const relaxedPending =
     context === "source" ? finalPending : finalPending.filter((p) => !isRelaxedInContext(p.ruleId, context));
 
@@ -681,6 +684,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     cacheEntry?: CacheStore["files"][string];
   }
 
+  const inBrowserPackage = createBrowserPackageLookup(rootDirectory);
+
   // Analyze one file → a self-contained result (no shared-state mutation), so the
   // pool can run reads concurrently and we fan results in deterministically.
   const processFile = async (filePath: string): Promise<FileResult> => {
@@ -709,7 +714,10 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       return { filePath, normalizedFilePath, pending: [], suppressedKeys: [], totalLines: 0 };
     }
 
-    const hash = cacheEnabled ? hashContent(sourceText) : "";
+    const browserPackage = await inBrowserPackage(filePath);
+    // The nearest manifest is an input that neither the content hash nor the
+    // project capabilities cover, so it is part of what must match.
+    const hash = cacheEnabled ? hashContent(browserPackage ? `browser\n${sourceText}` : sourceText) : "";
     const hit = cacheEnabled ? cache.files[normalizedFilePath] : undefined;
     const isHit = !!hit && hit.hash === hash && hit.probe === probe;
 
@@ -734,6 +742,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       capabilities: project.capabilities,
       effectiveSeverity,
       runScope: "file",
+      browserPackage,
       typeSource: options.typeSource,
       onRuleError: options.onRuleError,
       respectInlineDisables: options.respectInlineDisables,

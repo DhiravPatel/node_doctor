@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { containsOwnAwait, isFunctionLike } from "../../core/ast.ts";
-import { collectDescendants } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * An `async` function whose own body never `await`s. The `async` keyword then
@@ -16,6 +16,11 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ function currentUser(req) { const id = req.user.id; return { id }; }
  * ✅ async function save(o) { await db.write(o); }             // awaits
  * ✅ async function fetchUser(id) { return db.user.find(id); }  // returns a call (may be a promise)
+ *
+ * Also silent where `async` is not the author's to drop: a callback, object
+ * member or typed binding fills a signature someone else wrote (Next's
+ * `async headers()`, an awaited `beforeEach`), a `"use server"` action must be
+ * async, and a body that throws would start throwing synchronously.
  */
 
 /** Return arguments that are plainly not a promise — safe to demand the async keyword go. */
@@ -26,6 +31,41 @@ const SYNC_RETURN_TYPES = new Set([
   "TemplateLiteral",
 ]);
 
+const hasDirective = (body: AstNode | null | undefined, text: string): boolean =>
+  ((body?.body as AstNode[] | undefined) ?? []).some(
+    (s) => s.type === "ExpressionStatement" && s.expression?.type === "Literal" && s.expression.value === text,
+  );
+
+/** Is this function's signature dictated by whoever consumes it? */
+const fillsForeignContract = (fn: AstNode): boolean => {
+  let node = fn;
+  let parent = fn.parent as AstNode | null | undefined;
+  while (parent && ["ParenthesizedExpression", "TSAsExpression", "TSSatisfiesExpression"].includes(parent.type)) {
+    if (parent.type !== "ParenthesizedExpression") return true;
+    node = parent;
+    parent = parent.parent as AstNode | null | undefined;
+  }
+  if (!parent) return false;
+  switch (parent.type) {
+    case "CallExpression":
+    case "NewExpression":
+      return parent.callee !== node; // an argument, not an IIFE
+    case "Property":
+    case "JSXExpressionContainer":
+      return true;
+    case "VariableDeclarator":
+      return !!parent.id?.typeAnnotation;
+    case "PropertyDefinition":
+    case "MethodDefinition": {
+      if (parent.override || parent.typeAnnotation || ((parent.decorators as AstNode[] | undefined) ?? []).length > 0) return true;
+      const cls = parent.parent?.parent as AstNode | undefined;
+      return !!cls?.superClass || ((cls?.implements as AstNode[] | undefined) ?? []).length > 0;
+    }
+    default:
+      return false;
+  }
+};
+
 export const noDeadAsync = defineDiagnostic({
   id: "no-dead-async",
   title: "async function with no await",
@@ -35,14 +75,17 @@ export const noDeadAsync = defineDiagnostic({
   recommendation:
     "Drop the `async` keyword if the function never awaits. Keep it only when the body uses `await`/`for await` or genuinely returns a promise.",
   create: (ctx) => {
+    const isServerActionModule = hasDirective(ctx.program, "use server");
     const check = (node: AstNode): void => {
-      if (!node.async) return;
+      if (!node.async || node.generator || isServerActionModule) return;
       const body = node.body as AstNode | null;
       // Only block-bodied functions "have statements"; expression-bodied arrows return directly.
       if (!body || body.type !== "BlockStatement") return;
       const stmts = body.body as AstNode[];
       if (stmts.length === 0) return; // empty body — nothing to advise
       if (containsOwnAwait(node)) return;
+      if (fillsForeignContract(node) || hasDirective(body, "use server")) return;
+      if (findDescendant(body, (n) => n.type === "ThrowStatement", isFunctionLike) !== null) return;
 
       // If any own-body return could forward a promise, stay silent.
       const returns = collectDescendants(body, (n) => n.type === "ReturnStatement", isFunctionLike);

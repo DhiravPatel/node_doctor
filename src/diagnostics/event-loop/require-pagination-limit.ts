@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName } from "../../core/ast.ts";
+import { getMethodName, getObjectProperty, getReceiverName } from "../../core/ast.ts";
 import { DB_RECEIVER_HINTS } from "../../core/signals.ts";
 import { findDescendant } from "../../core/walk.ts";
 
@@ -42,6 +42,26 @@ const isBoundProp = (n: AstNode): boolean => {
   return false;
 };
 
+const keyName = (p: AstNode): string | null =>
+  p.type !== "Property" || p.computed ? null : (p.key?.name ?? (typeof p.key?.value === "string" ? p.key.value : null));
+
+/**
+ * `where: { id }`, `where: { id: { in: ids } }` — a primary key matches at most one
+ * row per value supplied, so the caller's own list is already the limit.
+ */
+const selectsByPrimaryKey = (options: AstNode): boolean => {
+  const where = getObjectProperty(options, "where")?.value as AstNode | undefined;
+  if (where?.type !== "ObjectExpression") return false;
+  return (where.properties as AstNode[]).some((p) => {
+    const name = keyName(p);
+    if (name !== "id" && name !== "uuid") return false;
+    const value = p.value as AstNode;
+    // An operator object bounds the rows only when it is a list of ids.
+    if (value.type !== "ObjectExpression") return true;
+    return (value.properties as AstNode[]).some((op) => ["in", "equals"].includes(keyName(op) ?? ""));
+  });
+};
+
 export const requirePaginationLimit = defineDiagnostic({
   id: "require-pagination-limit",
   title: "Unbounded findMany without a take/limit",
@@ -63,7 +83,7 @@ export const requirePaginationLimit = defineDiagnostic({
       if (!arg0 || arg0.type !== "ObjectExpression") return;
 
       // A `take`/`limit` anywhere in the options means it is already bounded.
-      if (findDescendant(arg0, isBoundProp) !== null) return;
+      if (findDescendant(arg0, isBoundProp) !== null || selectsByPrimaryKey(arg0)) return;
 
       ctx.report(
         node,

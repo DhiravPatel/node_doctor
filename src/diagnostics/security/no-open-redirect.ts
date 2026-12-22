@@ -7,6 +7,7 @@ import {
   looksCallerControlled,
 } from "../../core/ast.ts";
 import { getCalleeName } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -116,11 +117,8 @@ const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops
   if (n.type === "LogicalExpression") return isSteerable(n.left, ctx, hops) || isSteerable(n.right, ctx, hops);
   if (n.type === "ConditionalExpression") return isSteerable(n.consequent, ctx, hops) || isSteerable(n.alternate, ctx, hops);
   if (n.type === "Identifier" && hops > 0) {
-    const binding = ctx.scope.getBinding(n.name, n);
-    const decl = binding?.declNode;
-    if (binding?.kind === "const" && binding.initNode && decl?.parent?.type === "VariableDeclarator" && decl.parent.id === decl) {
-      return isSteerable(binding.initNode, ctx, hops - 1);
-    }
+    const init = constInitializer(ctx.scope.getBinding(n.name, n));
+    if (init) return isSteerable(init, ctx, hops - 1);
   }
   return looksCallerControlled(n, ctx.taintedBindings);
 };
