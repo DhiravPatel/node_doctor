@@ -1,6 +1,10 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { staticMemberPath } from "../../core/ast.ts";
+import { getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { fixedText } from "../../core/fixed-text.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
+import { envSecretFallback, isWorkingFallback } from "./secret-in-env-fallback.ts";
 import {
   SECRET_NAME_RE,
   KEY_PREFIX_RE,
@@ -43,6 +47,13 @@ import { classifyFileContext } from "../../core/file-context.ts";
  *    `'fake-access-token-12345'`). A generated-looking value in a test still
  *    fires: a real key pasted into a spec is a leak like any other.
  * The provider-prefix branch is unaffected by all of the above.
+ *
+ * A key handed to `jsonwebtoken`'s `sign`/`verify`, to `createCipheriv`/
+ * `createDecipheriv` or to `createHmac` is judged by its USE instead:
+ * `jwt.sign(claims, "secret")` really is signed with `secret`, so none of the
+ * placeholder and entropy exemptions apply. That includes a key joined from
+ * constants, one wrapped in `Buffer.from`, a hash or a KDF, and
+ * `process.env.JWT_SECRET || "secret"`.
  */
 
 /** Characters of key material required after a provider prefix before it is a credential. */
@@ -87,6 +98,119 @@ const assignedName = (node: AstNode): string | null => {
   return null;
 };
 
+/** What is wrong with this string literal, or null. */
+const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
+  if (node.type !== "Literal" || typeof node.value !== "string") return null;
+  const value = node.value;
+  if (value.length < 8) return null;
+
+  // A known provider key shape is unambiguous — fire regardless of name, but
+  // only when actual key material follows the prefix. A bare `"sk_live_"`
+  // constant is what a *detector* is built from, not a credential.
+  if (looksLikeStandIn(value)) return null;
+  const prefix = KEY_PREFIX_RE.exec(value);
+  if (prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) {
+    if (isTestFile && announcesFakeKey(value)) return null;
+    return "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.";
+  }
+
+  if (PLACEHOLDER_RE.test(value)) return null;
+  // A real credential token is a single contiguous string — interior whitespace
+  // means natural-language prose (a UI label, a help message, a description)
+  // that merely sits in a secret-shaped field, not a secret. `credentials =
+  // "See the wiki for setup"` is not a leak. (Provider-key shapes, handled
+  // above, never contain spaces, so this cannot mask them.)
+  if (/\s/.test(value.trim())) return null;
+  if (!looksSecretLike(value)) return null;
+  if (looksLikeIdentifier(value) || looksLikeKeyPath(value)) return null;
+
+  const name = assignedName(node);
+  if (!name || !SECRET_NAME_RE.test(name)) return null;
+  if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value))) return null;
+  if (isReferenceName(name) || valueNamesItsBinding(name, value)) return null;
+  // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
+  // credential TYPE. Only a password binding holds a word as its value.
+  if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return null;
+  if (isTestFile && !looksGeneratedCredential(value)) return null;
+  return `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`;
+};
+
+/** Is this `jsonwebtoken`'s `sign` or `verify`, under whatever name it was imported? */
+const jsonwebtokenCall = (node: AstNode, scope: ScopeResolver): "sign" | "verify" | null => {
+  const callee = unwrapChain(node.callee as AstNode);
+  const object = callee?.type === "MemberExpression" && !callee.computed ? unwrapChain(callee.object) : callee;
+  if (object?.type !== "Identifier") return null;
+  const binding = scope.resolveIdentifier(object);
+  const decl = binding?.declNode;
+  if (!binding || !decl) return null;
+
+  let imported: string | null = null; // null: the whole module
+  if (binding.kind === "import") {
+    if (decl.parent?.source?.value !== "jsonwebtoken") return null;
+    if (decl.type === "ImportSpecifier") imported = decl.imported?.name ?? null;
+    if (imported === "default") imported = null;
+  } else {
+    const init = binding.initNode;
+    if (init?.type !== "CallExpression" || init.callee?.name !== "require" || init.arguments[0]?.value !== "jsonwebtoken") return null;
+    if (decl.parent?.type === "Property") imported = decl.parent.key?.name ?? null;
+  }
+  const method = object === callee ? imported : imported === null ? callee?.property?.name : null;
+  return method === "sign" || method === "verify" ? method : null;
+};
+
+const PUBLIC_PEM_RE = /^\s*-----BEGIN (?:[A-Z]+ )*(?:PUBLIC KEY|CERTIFICATE)-----/;
+
+/** HMAC keys a public protocol fixes; the secret is what they are applied to. */
+const PROTOCOL_HMAC_KEYS = new Set(["WebAppData", "Bitcoin seed", "ed25519 seed", "Nist256p1 seed"]);
+
+interface KeyUse {
+  key: AstNode;
+  does: string;
+  lets: string;
+  /** Report a key shared by several calls once. */
+  once: boolean;
+}
+
+/** The argument this call uses as a signing or encryption key. */
+const keyUse = (node: AstNode, scope: ScopeResolver): KeyUse | null => {
+  const key = (node.arguments as AstNode[])[1];
+  if (!key) return null;
+  const method = getMethodName(node);
+  if (method === "createCipheriv" || method === "createDecipheriv") {
+    return { key, does: method === "createCipheriv" ? "encrypts" : "decrypts", lets: "decrypt everything it protects", once: true };
+  }
+  if (method === "createHmac") return { key, does: "signs or checks an HMAC", lets: "forge a valid signature", once: true };
+  const call = jsonwebtokenCall(node, scope);
+  return call && { key, does: call === "sign" ? "signs a JWT" : "verifies a JWT", lets: "mint a token for any user", once: false };
+};
+
+const KDF_CALLS = new Set(["scryptSync", "pbkdf2Sync"]);
+/** Methods that hand back (part of) what they were called on. */
+const PASSES_THROUGH = new Set(["slice", "subarray", "substring", "digest", "toString"]);
+
+/**
+ * Where a key's text comes from, through the steps that only change its form:
+ * a `const`, `Buffer.from(…)`, a hash, or a KDF. None of them adds a secret.
+ */
+const keyMaterial = (key: AstNode, scope: ScopeResolver): AstNode => {
+  let node = unwrapChain(key) ?? key;
+  for (let hops = 0; hops < 8; hops++) {
+    let next: AstNode | null | undefined = null;
+    if (node.type === "Identifier") next = constInitializer(scope.resolveIdentifier(node));
+    else if (node.type === "CallExpression") {
+      const method = getMethodName(node) ?? "";
+      const receiver = node.callee?.type === "MemberExpression" ? (node.callee.object as AstNode) : null;
+      const first = (node.arguments as AstNode[])[0];
+      if (staticMemberPath(node.callee) === "Buffer.from" || KDF_CALLS.has(method)) next = first;
+      else if (method === "update" && receiver && getMethodName(receiver) === "createHash") next = first;
+      else if (PASSES_THROUGH.has(method)) next = receiver;
+    }
+    if (!next) break;
+    node = unwrapChain(next) ?? next;
+  }
+  return node;
+};
+
 export const noHardcodedSecretLiteral = defineDiagnostic({
   id: "no-hardcoded-secret-literal",
   title: "Hardcoded credential literal",
@@ -97,43 +221,36 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
     "Load secrets from the environment (`process.env.X`) or a secret manager (AWS Secrets Manager, Vault). Never commit a credential — it lives forever in git history and cannot be rotated without a code change.",
   create: (ctx) => {
     const isTestFile = classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test";
+    const judged = new Set<AstNode>();
     return {
       Literal: (node) => {
-        if (typeof node.value !== "string") return;
-        const value = node.value;
-        if (value.length < 8) return;
+        const message = literalProblem(node, isTestFile);
+        if (message) ctx.report(node, message);
+      },
 
-        // A known provider key shape is unambiguous — fire regardless of name, but
-        // only when actual key material follows the prefix. A bare `"sk_live_"`
-        // constant is what a *detector* is built from, not a credential.
-        if (looksLikeStandIn(value)) return;
-        const prefix = KEY_PREFIX_RE.exec(value);
-        if (prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) {
-        if (isTestFile && announcesFakeKey(value)) return;
-          ctx.report(node, "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.");
+      // A spec signs with a made-up key on purpose, so only shipped code is judged.
+      CallExpression: (node) => {
+        if (isTestFile) return;
+        const use = keyUse(node, ctx.scope);
+        if (!use) return;
+        const source = keyMaterial(use.key, ctx.scope);
+        // `encrypt` and `decrypt` share one key: one thing to fix, one finding.
+        if (use.once && judged.has(source)) return;
+        judged.add(source);
+
+        const fallback = envSecretFallback(source);
+        if (fallback && fallback.value !== "") {
+          // `secret-in-env-fallback` already reports the ones that look like real keys.
+          if (isWorkingFallback(fallback.value)) return;
+          ctx.report(use.key, `This ${use.does} with \`process.env.${fallback.name}\`, falling back to a key written in source. When the variable is missing nothing fails, and anyone who reads the repository can ${use.lets}. Fail at startup instead.`);
           return;
         }
 
-        if (PLACEHOLDER_RE.test(value)) return;
-        // A real credential token is a single contiguous string — interior whitespace
-        // means natural-language prose (a UI label, a help message, a description)
-        // that merely sits in a secret-shaped field, not a secret. `credentials =
-        // "See the wiki for setup"` is not a leak. (Provider-key shapes, handled
-        // above, never contain spaces, so this cannot mask them.)
-        if (/\s/.test(value.trim())) return;
-        if (!looksSecretLike(value)) return;
-        if (looksLikeIdentifier(value) || looksLikeKeyPath(value) || looksLikeStandIn(value)) return;
-
-        const name = assignedName(node);
-        if (name && SECRET_NAME_RE.test(name)) {
-          if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value))) return;
-          if (isReferenceName(name) || valueNamesItsBinding(name, value)) return;
-          // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
-          // credential TYPE. Only a password binding holds a word as its value.
-          if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return;
-          if (isTestFile && !looksGeneratedCredential(value)) return;
-          ctx.report(node, `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`);
-        }
+        const text = fixedText(source, ctx.scope);
+        // A public key or certificate is meant to be read.
+        if (!text || PUBLIC_PEM_RE.test(text) || PROTOCOL_HMAC_KEYS.has(text)) return;
+        if (literalProblem(source, isTestFile)) return; // already reported where it is written
+        ctx.report(use.key, `This ${use.does} with a key written in source. Whoever can read the repository can ${use.lets}, however weak or placeholder-like the key looks. Load it from the environment and fail at startup when it is missing.`);
       },
     };
   },

@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { looksCallerControlled, isFunctionLike, findAncestor } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { Binding } from "../../core/scope.ts";
+import { looksCallerControlled, isFunctionLike, findAncestor, getMethodName, getStaticStringValue } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -312,6 +313,42 @@ const isNumericExpression = (node: AstNode | null | undefined, depth = 0): boole
   return false;
 };
 
+/** Every key that reaches a prototype when written through. */
+const DANGEROUS_KEYS = ["__proto__", "constructor", "prototype"];
+
+/**
+ * Is this key built so that it cannot SPELL a dangerous one? `row.id + "i"` never
+ * ends the way `__proto__` does, and no upper-cased text is `constructor`.
+ */
+const cannotSpellDangerousKey = (node: AstNode | null | undefined): boolean => {
+  if (!node) return false;
+  if (node.type === "CallExpression") return getMethodName(node) === "toUpperCase";
+  let first = "";
+  let last = "";
+  if (node.type === "TemplateLiteral") {
+    first = node.quasis[0].value.cooked ?? "";
+    last = node.quasis.at(-1).value.cooked ?? "";
+  } else if (node.type === "BinaryExpression" && node.operator === "+") {
+    let start = node.left as AstNode;
+    while (start.type === "BinaryExpression" && start.operator === "+") start = start.left as AstNode;
+    first = getStaticStringValue(start) ?? "";
+    last = getStaticStringValue(node.right) ?? "";
+  }
+  return DANGEROUS_KEYS.every((key) => !key.startsWith(first)) || DANGEROUS_KEYS.every((key) => !key.endsWith(last));
+};
+
+/** Does this plain variable keep its initial value for good? `initNode` says what it holds only then. */
+const isNeverReassigned = (binding: Binding, ctx: DiagnosticContext): boolean => {
+  if (binding.kind === "const") return binding.declNode.parent?.type === "VariableDeclarator";
+  if ((binding.kind !== "let" && binding.kind !== "var") || binding.declNode.parent?.type !== "VariableDeclarator") return false;
+  return (
+    findDescendant(ctx.program, (n) => {
+      const target = n.type === "AssignmentExpression" ? n.left : n.type === "UpdateExpression" ? n.argument : null;
+      return target?.type === "Identifier" && target.name === binding.name && ctx.scope.resolveIdentifier(target) === binding;
+    }) === null
+  );
+};
+
 export const noPrototypePollution = defineDiagnostic({
   id: "no-prototype-pollution",
   title: "Prototype pollution via caller-controlled object key",
@@ -376,10 +413,11 @@ export const noPrototypePollution = defineDiagnostic({
           // reach the prototype under any input. Note `+` is deliberately absent
           // from the numeric operators: string concatenation is exactly how a
           // `__proto__` key gets assembled.
-          if (isNumericExpression(property)) continue;
+          if (isNumericExpression(property) || cannotSpellDangerousKey(property)) continue;
           if (property.type === "Identifier") {
             const binding = ctx.scope.getBinding(String(property.name), property);
             if (binding && isNumericExpression(binding.initNode as AstNode | undefined)) continue;
+            if (binding && isNeverReassigned(binding, ctx) && cannotSpellDangerousKey(binding.initNode)) continue;
           }
 
           // CLAUSE 2 — a further member link follows this computed one, so the

@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, isFunctionLike, isResultDiscarded, unwrapChain } from "../../core/ast.ts";
+import { containsOwnAwait, getMethodName, isFunctionLike, isResultDiscarded, unwrapChain } from "../../core/ast.ts";
+import { findDescendant } from "../../core/walk.ts";
 
 /**
  * An `async` function passed to a synchronous array method. These methods do not
@@ -14,6 +15,10 @@ import { getMethodName, isFunctionLike, isResultDiscarded, unwrapChain } from ".
  * ❌ const active = users.filter(async (u) => await isActive(u));
  * ✅ for (const u of users) { await send(u); }
  * ✅ await Promise.all(users.map((u) => send(u)));
+ *
+ * A floating callback with no `await` in it (`forEach(async (t) => { test(…); })`)
+ * has done all its work by the time the method returns: `async` is only
+ * superfluous there. One that RETURNS a call hands back a promise and still fires.
  */
 
 const FLOATING = new Set(["forEach"]);
@@ -23,6 +28,13 @@ const MAPPING = new Set(["map", "flatMap"]);
 const isArrayMethodCall = (node: AstNode): boolean => {
   const callee = unwrapChain(node.callee);
   return !!callee && callee.type === "MemberExpression";
+};
+
+/** Does this callback leave anything unfinished when it returns? */
+const leavesWorkPending = (fn: AstNode): boolean => {
+  const body = fn.body as AstNode;
+  if (body.type !== "BlockStatement" || containsOwnAwait(fn)) return true;
+  return findDescendant(body, (n) => n.type === "ReturnStatement" && !!n.argument && n.argument.type !== "Literal", isFunctionLike) !== null;
 };
 
 export const noAsyncArrayCallback = defineDiagnostic({
@@ -41,6 +53,8 @@ export const noAsyncArrayCallback = defineDiagnostic({
 
       const callback = (node.arguments as AstNode[])[0];
       if (!isFunctionLike(callback) || !callback.async) return;
+
+      if (!COERCING.has(method) && !leavesWorkPending(callback)) return;
 
       if (FLOATING.has(method)) {
         ctx.report(

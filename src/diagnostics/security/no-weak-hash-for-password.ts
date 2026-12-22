@@ -7,7 +7,9 @@ import {
   getMethodName,
   getReceiverName,
   getStaticStringValue,
+  staticMemberPath,
 } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants } from "../../core/walk.ts";
 import type { DiagnosticContext } from "../../core/types.ts";
 
@@ -20,7 +22,10 @@ import type { DiagnosticContext } from "../../core/types.ts";
  * The context is WHAT IS HASHED, or what the result is called — not whether a
  * password is mentioned somewhere in the same function. An S3 client computes
  * `Content-MD5` next to its credentials, and a profile handler returns
- * `emailMd5` next to `passwordAdded`; neither hashes a password.
+ * `emailMd5` next to `passwordAdded`; neither hashes a password. Two more names
+ * mislead: `credentials.clientId` is a field of an object that happens to be called
+ * credentials, and `const password = Buffer.concat([encryptionKey, salt])` is the
+ * key-derivation step of OpenSSL's file format, whose parts say what it holds.
  *
  * ❌ function hashPassword(pw) { return crypto.createHash("md5").update(pw).digest("hex"); }
  * ✅ await argon2.hash(password);
@@ -47,6 +52,16 @@ const hashedInputs = (hash: AstNode, scope: AstNode): AstNode[] => {
 
 const isSerialization = (n: AstNode): boolean => n.type === "CallExpression" && getMethodName(n) === "stringify";
 
+/** `credentials` in `credentials.clientId`: the field says what is hashed, not its container. */
+const isContainerOfNamedField = (n: AstNode): boolean =>
+  /^\w*credentials?$/i.test(String(n.name)) && n.parent?.type === "MemberExpression" && n.parent.object === n && !n.parent.computed;
+
+/** The bytes a `const` was assembled from: `const password = Buffer.concat([key, salt])`. */
+const assembledFrom = (n: AstNode, ctx: DiagnosticContext): AstNode | null => {
+  const init = constInitializer(ctx.scope.resolveIdentifier(n));
+  return init?.type === "CallExpression" && staticMemberPath(init.callee) === "Buffer.concat" ? init : null;
+};
+
 /**
  * Does this expression carry a password? A name read directly, or through one
  * `const`. A serialized object (`JSON.stringify(sshConfig)`) is a cache key over
@@ -61,7 +76,15 @@ const carriesPassword = (expr: AstNode, ctx: DiagnosticContext, hops: number): b
     true,
   );
   if (names.some((n) => /realm/i.test(n.name))) return false;
-  if (names.some((n) => PASSWORD_RE.test(n.name))) return true;
+  if (
+    names.some((n) => {
+      if (!PASSWORD_RE.test(n.name) || isContainerOfNamedField(n)) return false;
+      const parts = hops > 0 ? assembledFrom(n, ctx) : null;
+      return parts === null || carriesPassword(parts, ctx, hops - 1);
+    })
+  ) {
+    return true;
+  }
   if (hops === 0) return false;
   return names.some((n) => {
     const binding = ctx.scope.resolveIdentifier(n);

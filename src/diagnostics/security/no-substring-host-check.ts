@@ -1,13 +1,15 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import {
   findAncestor,
   findEnclosingFunction,
   getMethodName,
   getStaticStringValue,
   isUrlOperand,
+  looksCallerControlled,
   namesConcreteHost,
   operandName,
+  staticMemberPath,
   unwrapChain,
 } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
@@ -79,6 +81,12 @@ import { findDescendant } from "../../core/walk.ts";
  *     reported its `normalizeRepoUrl`, which rewrites an SSH remote read out of
  *     the project's package.json, and the branch's EFFECT is what separates a
  *     rewrite from an allowlist.
+ *
+ *   - The branch does not merely LABEL it (`return "github"`), and the value is not
+ *     the server's own setting (`WEBAPP_URL`), which no caller chooses.
+ *   - A match does not THROW. `if (webhookUrl.includes("//localhost")) throw …` is a
+ *     refusal, and nothing is admitted by matching it. On a caller's URL it still
+ *     fires: there it is a blocklist that `127.0.0.1` walks past.
  *
  * And the receiver's shape decides which spellings are wrong, because the two
  * tiers are measured separately: on a raw URL string every one of the four is
@@ -198,6 +206,67 @@ const isNormalizingBranch = (node: AstNode, receiver: AstNode): boolean => {
   );
 };
 
+/** The one statement a branch runs, unwrapped from its braces. */
+const onlyStatement = (branch: AstNode | null | undefined): AstNode | null => {
+  if (branch?.type !== "BlockStatement") return branch ?? null;
+  return branch.body.length === 1 ? branch.body[0] : null;
+};
+
+const isText = (node: AstNode | null | undefined): boolean => getStaticStringValue(node) !== null;
+
+/** What the test decides, climbing out of `!`, `&&`, `||` and comparisons with their polarity. */
+const decisionOf = (node: AstNode): { owner: AstNode; child: AstNode; matched: boolean } | null => {
+  let child = node;
+  let matched = true;
+  for (let parent = node.parent as AstNode | undefined; parent; child = parent, parent = parent.parent as AstNode | undefined) {
+    if (parent.type === "UnaryExpression") matched = !matched;
+    else if (parent.type === "BinaryExpression") {
+      const other = parent.left === child ? parent.right : parent.left;
+      // Compared with -1 or `false`: equality means there was no match.
+      const absent = other?.type === "UnaryExpression" || (other?.type === "Literal" && other.value === false);
+      if (absent === !String(parent.operator).startsWith("!")) matched = !matched;
+    } else if (parent.type !== "LogicalExpression" || (parent.left === child && isText(parent.right))) return { owner: parent, child, matched };
+  }
+  return null;
+};
+
+/** Does a match only pick a NAME for what arrived: `return "github"`, `x && "address"`? */
+const onlyLabels = (node: AstNode): boolean => {
+  const decision = decisionOf(node);
+  if (!decision?.matched) return false;
+  const { owner, child } = decision;
+  if (owner.type === "LogicalExpression") return owner.operator === "&&" && owner.left === child;
+  if (owner.type === "ConditionalExpression") return isText(owner.consequent) && isText(owner.alternate);
+  if (owner.type !== "IfStatement") return false;
+  const statement = onlyStatement(owner.consequent);
+  if (statement?.type === "ReturnStatement") return isText(statement.argument);
+  const assignment = statement?.type === "ExpressionStatement" ? statement.expression : null;
+  return assignment?.type === "AssignmentExpression" && isText(assignment.right);
+};
+
+/** Does a match end in a `throw`, so that matching admits nothing? */
+const refusesMatch = (node: AstNode): boolean => {
+  const decision = decisionOf(node);
+  if (!decision?.matched || decision.owner.type !== "IfStatement") return false;
+  const consequent = decision.owner.consequent as AstNode;
+  const last = consequent.type === "BlockStatement" ? consequent.body.at(-1) : consequent;
+  return last?.type === "ThrowStatement";
+};
+
+/** `WEBAPP_URL`, `new URL(WEBAPP_URL).hostname`, `process.env.APP_URL`: set by whoever deploys. */
+const isOwnSetting = (receiver: AstNode, ctx: DiagnosticContext): boolean => {
+  const n = unwrapChain(receiver);
+  if (n?.type === "Identifier") {
+    if (!/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(n.name)) return false;
+    const binding = ctx.scope.resolveIdentifier(n);
+    return !binding || binding.scopeKind === "module";
+  }
+  if (n?.type === "NewExpression") return n.callee?.name === "URL" && n.arguments.length === 1 && isOwnSetting(n.arguments[0], ctx);
+  if (n?.type === "CallExpression") return HOST_NORMALIZERS.has(getMethodName(n) ?? "") && isOwnSetting(n.callee.object, ctx);
+  if (n?.type !== "MemberExpression") return false;
+  return staticMemberPath(n)?.startsWith("process.env.") === true || isOwnSetting(n.object, ctx);
+};
+
 /** `indexOf` only counts when compared with 0 or -1; the others always count. */
 const indexOfIsGate = (node: AstNode): boolean => {
   const parent = node.parent as AstNode | undefined;
@@ -247,7 +316,8 @@ export const noSubstringHostCheck = defineDiagnostic({
 
       if (method === "indexOf" ? !indexOfIsGate(node) : !isBooleanGate(node)) return;
       // A branch that rewrites the tested value is normalization, not admission.
-      if (isNormalizingBranch(node, receiver)) return;
+      if (isNormalizingBranch(node, receiver) || onlyLabels(node) || isOwnSetting(receiver, ctx)) return;
+      if (refusesMatch(node) && !looksCallerControlled(receiver, ctx.taintedBindings)) return;
 
       if (parsedHost) {
         // Measured: on a hostname, only `===` and a DOT-PREFIXED suffix hold.

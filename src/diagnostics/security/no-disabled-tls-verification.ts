@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { findAncestor, isFunctionLike, staticMemberPath } from "../../core/ast.ts";
+import { findAncestor, isFunctionLike, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 
 /**
  * TLS certificate verification turned off. `rejectUnauthorized: false` (on an
@@ -17,7 +17,10 @@ import { findAncestor, isFunctionLike, staticMemberPath } from "../../core/ast.t
  *
  * An assignment behind an `if` is an operator's opt-in (`if (credentials.allowUnauthorizedCerts)`),
  * the same choice as `rejectUnauthorized: !allowUnauthorizedCerts`, and is silent.
- * Every one of the six guarded assignments in the corpus was that.
+ * Every one of the six guarded assignments in the corpus was that. An options object
+ * (`ssl = { rejectUnauthorized: false }`) is silent only when the condition NAMES the
+ * opt-in, because `isCloudUrl ? { rejectUnauthorized: false } : {}` turns
+ * verification off for everyone in production.
  *
  * Fires when: verification is explicitly disabled. Stays silent otherwise.
  */
@@ -26,6 +29,49 @@ import { findAncestor, isFunctionLike, staticMemberPath } from "../../core/ast.t
 const isConditional = (node: AstNode): boolean => {
   const branch = findAncestor(node, (n) => isFunctionLike(n) || ["IfStatement", "ConditionalExpression", "LogicalExpression", "SwitchCase"].includes(n.type));
   return branch !== null && !isFunctionLike(branch);
+};
+
+/** A setting that asks for unverified certificates: `allowUnauthorizedCerts`, `ignoreSSLIssues`. */
+const ASKS_FOR_UNVERIFIED_RE =
+  /unauthori[sz]ed|insecure|self_?signed|(?:ignore|skip|disable|bypass)_?(?:ssl|tls|cert|verif|https)/i;
+/** A setting that asks for verification, so its negation is the opt-in. */
+const ASKS_FOR_VERIFIED_RE = /^reject_?unauthori[sz]ed$|(?:verify|strict|validate)_?(?:ssl|tls|cert)|(?:ssl|tls|cert\w*)_?verif/i;
+
+/** Is this reached only when an operator's setting asked for unverified certificates? */
+const isOperatorOptIn = (node: AstNode): boolean => {
+  let child = node;
+  for (let parent = node.parent as AstNode | undefined; parent && !isFunctionLike(parent); child = parent, parent = parent.parent as AstNode | undefined) {
+    const guarded =
+      ((parent.type === "IfStatement" || parent.type === "ConditionalExpression") && parent.consequent === child) ||
+      (parent.type === "LogicalExpression" && parent.operator === "&&" && parent.right === child);
+    if (!guarded) continue;
+    const test = (parent.type === "LogicalExpression" ? parent.left : parent.test) as AstNode;
+    if (asksForUnverified(test, false)) return true;
+  }
+  return false;
+};
+
+/** Does this condition being true (or false, when `negated`) mean the opt-in was chosen? */
+const asksForUnverified = (test: AstNode, negated: boolean): boolean => {
+  const n = unwrapChain(test);
+  if (!n) return false;
+  if (n.type === "UnaryExpression" && n.operator === "!") return asksForUnverified(n.argument, !negated);
+  if (n.type === "LogicalExpression") {
+    // Every way through `a || b` must be an opt-in; either side of `a && b` will do.
+    const either = (n.operator === "&&") !== negated;
+    const left = asksForUnverified(n.left, negated);
+    return either ? left || asksForUnverified(n.right, negated) : left && asksForUnverified(n.right, negated);
+  }
+  if (n.type === "BinaryExpression" && /^[!=]==?$/.test(n.operator)) {
+    const literal = n.right?.type === "Literal" ? n.right.value : undefined;
+    if (literal !== true && literal !== false && literal !== "true" && literal !== "false") return false;
+    const flips = (String(literal) === "false") !== n.operator.startsWith("!");
+    return asksForUnverified(n.left, negated !== flips);
+  }
+  const name = n.type === "Identifier" ? n.name : n.type === "MemberExpression" && !n.computed ? n.property?.name : null;
+  if (typeof name !== "string") return false;
+  if (ASKS_FOR_VERIFIED_RE.test(name)) return negated;
+  return !negated && ASKS_FOR_UNVERIFIED_RE.test(name);
 };
 
 export const noDisabledTlsVerification = defineDiagnostic({
@@ -42,7 +88,7 @@ export const noDisabledTlsVerification = defineDiagnostic({
       const key = node.key;
       const keyName = key?.type === "Identifier" ? key.name : key?.type === "Literal" ? key.value : null;
       if (keyName !== "rejectUnauthorized" && keyName !== "strictSSL") return;
-      if (node.value?.type === "Literal" && node.value.value === false) {
+      if (node.value?.type === "Literal" && node.value.value === false && !isOperatorOptIn(node)) {
         ctx.report(node, `\`${keyName}: false\` disables TLS certificate verification — the client will accept any certificate, enabling man-in-the-middle.`);
       }
     },

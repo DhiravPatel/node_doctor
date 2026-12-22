@@ -38,7 +38,12 @@ import {
  *    such as `(page - 1) * size`, which cannot produce anything else;
  *  - anything ASSEMBLED from literals: a `conditions` array of literal clauses
  *    and its `.join(" AND ")`, a column list, a ternary between two fragments, a
- *    module-level function of constants or returning only such text — provided every write to it is inert.
+ *    module-level function of constants or returning only such text — provided every write to it is inert;
+ *  - an element of a literal list (`for (const table of TABLES)`), and an imported
+ *    `UPPER_CASE` constant;
+ *  - the text half of a builder in ANOTHER file, when its other half is bound in the
+ *    same call: `const { sql, params } = buildSearch(q); db.query(`… ${sql}`, params)`.
+ *    A builder in this file is read instead of trusted.
  *
  * Also silent in a MIGRATION file unless request data reaches the query: a
  * migration interpolates table prefixes and column constants into DDL, and is
@@ -272,10 +277,14 @@ const isInert = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: nu
       return isNumeric(n) || isConstantMember(n);
     case "Identifier": {
       const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
+      if (isImportedConstant(n, binding)) return true;
       if (!binding || !["const", "let", "var"].includes(binding.kind)) return false;
       const writes = writesTo(binding, ctx);
       return writes.length > 0 && writes.every((w) => isInert(w, ctx, hops - 1));
     }
+    case "ForOfStatement":
+      // The marker of a loop variable: it holds an element of the list.
+      return n.left?.type === "VariableDeclaration" && n.left.declarations[0].id?.type === "Identifier" && isInert(n.right, ctx, hops - 1);
     case "Property": {
       // A destructured name: `const { where } = buildWhere(filters)`.
       const declarator = n.parent?.parent as AstNode | undefined;
@@ -286,6 +295,13 @@ const isInert = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: nu
     case "CallExpression": {
       if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
       if (getMethodName(n) === "join" && calleeObject(n)) return isInert(calleeObject(n), ctx, hops) && all(n.arguments);
+      // `cols.map((c) => `${quoteIdent(c.name)} ${quote(c.type)}`)`: the callback decides.
+      if (getMethodName(n) === "map" && isFunctionLike(n.arguments[0]) && !n.arguments[0].async) {
+        const body = n.arguments[0].body as AstNode;
+        if (body.type !== "BlockStatement") return isInert(body, ctx, hops);
+        const results = collectDescendants(body, (x) => x.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null);
+        return results.length > 0 && all(results);
+      }
       // `dtSelect(DATE_COLUMNS)`: a module-level function of constants is a constant.
       const values = returnedValues(n, null, ctx);
       if (values === null || hops === 0) return false;
@@ -294,6 +310,39 @@ const isInert = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: nu
     default:
       return isNumeric(n);
   }
+};
+
+/** `const { EXCEL_COUNT } = require("./limits")`, or the `import` form: a constant by name. */
+const isImportedConstant = (id: AstNode, binding: Binding | null): boolean => {
+  if (binding?.scopeKind !== "module" || !/^[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+$/.test(String(id.name))) return false;
+  if (binding.kind === "import") return true;
+  const init = binding.initNode;
+  return binding.kind === "const" && init?.type === "CallExpression" && init.callee?.name === "require";
+};
+
+/**
+ * Does this fragment arrive together with its bind values? Both names must come out
+ * of one destructured call, and the other one must reach this query's arguments.
+ */
+const travelsWithItsParams = (part: AstNode, bound: AstNode[], ctx: DiagnosticContext): boolean => {
+  if (part.type !== "Identifier") return false;
+  const declarator = ctx.scope.resolveIdentifier(part)?.declNode.parent?.parent?.parent as AstNode | undefined;
+  const init = declarator?.type === "VariableDeclarator" && declarator.id?.type === "ObjectPattern" ? declarator.init : null;
+  const call = init?.type === "AwaitExpression" ? init.argument : init;
+  if (call?.type !== "CallExpression" || !isDefinedElsewhere(call, ctx)) return false;
+  const siblings = new Set(
+    (declarator!.id.properties as AstNode[]).map((p) => p.value).filter((v) => v?.type === "Identifier" && v.name !== part.name).map((v) => ctx.scope.resolveIdentifier(v)),
+  );
+  const isSibling = (n: AstNode): boolean => n.type === "Identifier" && siblings.has(ctx.scope.resolveIdentifier(n));
+  return bound.some((arg) => isSibling(arg) || collectDescendants(arg, isSibling).length > 0);
+};
+
+/** Is the called function imported, so that its body is out of sight? */
+const isDefinedElsewhere = (call: AstNode, ctx: DiagnosticContext): boolean => {
+  if (call.callee?.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(call.callee);
+  if (binding?.kind === "import") return true;
+  return binding?.initNode?.type === "CallExpression" && binding.initNode.callee?.name === "require";
 };
 
 /** Enough for clause → clauses array → spread sub-array → column constant. */
@@ -329,12 +378,14 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
       // Inert pieces cannot carry data whatever their provenance: a placeholder
       // list built from a tainted array discards every element.
       const parts = interpolatedParts(arg0);
-      if (parts.length > 0 && parts.every((p) => isInert(p, ctx, MAX_HOPS))) return;
+      const bound = (node.arguments as AstNode[]).slice(1);
+      const isSafe = (p: AstNode): boolean => isInert(p, ctx, MAX_HOPS) || travelsWithItsParams(p, bound, ctx);
+      if (parts.length > 0 && parts.every(isSafe)) return;
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
       if (built) {
         // Judge only the pieces that can carry data: a tainted `ids` array that
         // became a placeholder list does not taint the query beside it.
-        const carriers = parts.filter((p) => !isInert(p, ctx, MAX_HOPS));
+        const carriers = parts.filter((p) => !isSafe(p));
         if (!carriers.some((p) => looksCallerControlled(p, ctx.taintedBindings))) return;
       }
       if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return;

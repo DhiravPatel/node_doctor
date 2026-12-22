@@ -24,6 +24,8 @@ import type { AstNode } from "../../core/types.ts";
  *   - TypeScript declaration forms (`interface`, `type`, overload signatures)
  *     are erased before anything runs.
  *   - `import` / re-export forms are hoisted module linkage, not statements.
+ *   - A second bare exit (`return x; break;` in a `case`, `throw e; return;`) does
+ *     nothing that could be missed. `return a; return b;` drops a value and fires.
  *
  * Only the FIRST live statement of the dead run is reported: one finding per
  * statement list, so a ten-line dead tail is one actionable message.
@@ -93,6 +95,10 @@ export const isHoistedOrErased = (stmt: AstNode | null | undefined): boolean => 
   }
 };
 
+/** `break`, `continue` or a valueless `return`: an exit after an exit loses nothing. */
+const isBareExit = (stmt: AstNode): boolean =>
+  stmt.type === "BreakStatement" || stmt.type === "ContinueStatement" || (stmt.type === "ReturnStatement" && !stmt.argument);
+
 export const noUnreachableCode = defineDiagnostic({
   id: "no-unreachable-code",
   title: "Unreachable code after a control-flow exit",
@@ -118,7 +124,7 @@ export const noUnreachableCode = defineDiagnostic({
         // statement in it that actually executes there.
         for (let j = i + 1; j < statements.length; j++) {
           const candidate = statements[j]!;
-          if (isHoistedOrErased(candidate)) continue;
+          if (isHoistedOrErased(candidate) || isBareExit(candidate)) continue;
           ctx.report(
             candidate,
             `Unreachable code — this statement can never run because the enclosing block already exits via \`${keyword}\` above it.`,

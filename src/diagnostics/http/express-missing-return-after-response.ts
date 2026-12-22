@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, rootObjectName } from "../../core/ast.ts";
+import { getMethodName, isFunctionLike, rootObjectName } from "../../core/ast.ts";
+import { findDescendant } from "../../core/walk.ts";
 
 /**
  * A guard clause sends a response but does not `return`, so execution falls
@@ -72,6 +73,13 @@ const isResponseTerminalCall = (expr: AstNode, adonis: boolean): boolean => {
   return !!root && RESPONSE_ROOTS.has(root);
 };
 
+/** `if (!res.headersSent) res.json(…)`: finishing a response that is still open, not refusing one. */
+const onlyIfStillOpen = (test: AstNode): boolean =>
+  test.type === "UnaryExpression" &&
+  test.operator === "!" &&
+  test.argument?.type === "MemberExpression" &&
+  test.argument.property?.name === "headersSent";
+
 const containingBody = (node: AstNode): AstNode[] | null => {
   const parent = node.parent;
   if (!parent) return null;
@@ -104,6 +112,12 @@ export const expressMissingReturnAfterResponse = defineDiagnostic({
       if (!body) return;
       const idx = body.indexOf(node);
       if (idx === -1 || idx === body.length - 1) return;
+
+      // Logging after the response is fine; answering twice is not.
+      if (onlyIfStillOpen(node.test)) {
+        const answers = (n: AstNode): boolean => isResponseTerminalCall(n, adonis);
+        if (!body.slice(idx + 1).some((s) => findDescendant(s, answers, isFunctionLike) !== null)) return;
+      }
 
       // The consequence differs by framework, and the message says the one that
       // actually happens rather than Express's for all three.

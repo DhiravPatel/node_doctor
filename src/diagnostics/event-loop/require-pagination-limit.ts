@@ -46,22 +46,29 @@ const isBoundProp = (n: AstNode): boolean => {
 const keyName = (p: AstNode): string | null =>
   p.type !== "Property" || p.computed ? null : (p.key?.name ?? (typeof p.key?.value === "string" ? p.key.value : null));
 
+/** Columns that identify one row, so a list of them limits the rows to its own length. */
+const PRIMARY_KEYS = new Set(["id", "uuid", "uid"]);
+const UNIQUE_KEYS = new Set([...PRIMARY_KEYS, "slug"]);
+/** `user.email` names one account; `attendee.email` recurs in every booking that person made. */
+const PERSON_KEYS = new Set(["email", "username"]);
+const PERSON_MODEL_RE = /(?:user|account|customer|admin|employee)s?$/i;
+
+/** The operators of `{ in: ids }`; a relation filter (`{ teamId }`) has none of them. */
+const hasOperator = (value: AstNode, names: string[]): boolean =>
+  value.type === "ObjectExpression" && (value.properties as AstNode[]).some((op) => names.includes(keyName(op) ?? ""));
+
 /**
- * `where: { id }`, `where: { id: { in: ids } }` — a primary key matches at most one
- * row per value supplied, so the caller's own list is already the limit.
+ * `where: { id }`, `where: { email: { in: emails } }` — a unique column matches at
+ * most one row per value supplied, so the caller's own list is already the limit.
  */
-const selectsByPrimaryKey = (options: AstNode): boolean => {
-  const where = getObjectProperty(options, "where")?.value as AstNode | undefined;
-  if (where?.type !== "ObjectExpression") return false;
-  return (where.properties as AstNode[]).some((p) => {
+const selectsByUniqueKey = (where: AstNode, model: string): boolean =>
+  (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
-    if (name !== "id" && name !== "uuid") return false;
-    const value = p.value as AstNode;
-    // An operator object bounds the rows only when it is a list of ids.
-    if (value.type !== "ObjectExpression") return true;
-    return (value.properties as AstNode[]).some((op) => ["in", "equals"].includes(keyName(op) ?? ""));
+    if (name === null || !(UNIQUE_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(model)))) return false;
+    const value = unwrap(p.value as AstNode);
+    // An operator object bounds the rows only when it is a list of keys.
+    return value.type === "ObjectExpression" ? hasOperator(value, ["in", "equals"]) : PRIMARY_KEYS.has(name);
   });
-};
 
 /** `userId`, `bookingUid`, `org_id` — a scalar foreign-key column name. */
 const FOREIGN_KEY_RE = /^(?:[a-z][A-Za-z0-9]*(?:Id|Uid|Uuid|UUID)|[a-z][a-z0-9]*_(?:id|uid))$/;
@@ -90,24 +97,54 @@ const isScalarValue = (n: AstNode): boolean => {
   return v.type === "MemberExpression" || v.type === "TemplateLiteral";
 };
 
+/** Relations to a shared category: `app: { id }` selects every row of that app. */
+const CATEGORY_RELATION_RE = /^(?:app|feature|role|permission|type|kind|category|plan|provider|country|region|locale|language|currency|status|tag)s?$/i;
+
 /**
  * `where: { userId }`, `where: { teamId: team.id, accepted: true }` — the rows
  * belong to one owner, so the result grows with that owner's data, not with the
  * table, and the caller almost always needs all of them (a `take` would silently
- * truncate a user's credentials or a booking's attendees).
+ * truncate a user's credentials or a booking's attendees). The owner may be reached
+ * through one relation: `team: { id }`, `members: { some: { userId } }`. Not through
+ * two: `eventType: { teamId }` selects every booking of every event type of a team,
+ * and those multiply.
  */
-const scopedToOneOwner = (options: AstNode): boolean => {
-  const where = getObjectProperty(options, "where")?.value as AstNode | undefined;
-  if (where?.type !== "ObjectExpression") return false;
-  return (where.properties as AstNode[]).some((p) => {
+const scopedToOneOwner = (where: AstNode): boolean =>
+  hasOwnerKey(where) ||
+  (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
-    return (
-      name !== null &&
-      FOREIGN_KEY_RE.test(name) &&
-      !CATEGORY_KEY_RE.test(name) &&
-      isScalarValue(p.value as AstNode)
-    );
+    if (name === null || CATEGORY_KEY_RE.test(name) || CATEGORY_RELATION_RE.test(name)) return false;
+    const value = unwrap(p.value as AstNode);
+    if (value.type !== "ObjectExpression" || /^(?:AND|OR|NOT)$/.test(name)) return false;
+    // `every` and `none` also match rows with no relation at all.
+    if (hasOperator(value, ["every", "none", "isNot", "not"])) return false;
+    const some = getObjectProperty(value, "some")?.value as AstNode | undefined;
+    if (some?.type === "ObjectExpression") return selectsOneRow(some) || hasOwnerKey(some);
+    const is = getObjectProperty(value, "is")?.value as AstNode | undefined;
+    return selectsOneRow(is?.type === "ObjectExpression" ? is : value);
   });
+
+/** `userId: user.id`: a foreign key to an owner, with a concrete value. */
+const hasOwnerKey = (where: AstNode): boolean =>
+  (where.properties as AstNode[]).some((p) => {
+    const name = keyName(p);
+    return name !== null && FOREIGN_KEY_RE.test(name) && !CATEGORY_KEY_RE.test(name) && isScalarValue(p.value as AstNode);
+  });
+
+/** `{ id: teamId }`: exactly one parent row, by a concrete value. */
+const selectsOneRow = (relation: AstNode): boolean =>
+  (relation.properties as AstNode[]).some((p) => PRIMARY_KEYS.has(keyName(p) ?? "") && isScalarValue(p.value as AstNode));
+
+/** Is this filter limited by its own terms? An `OR` is when every branch is, an `AND` when any is. */
+const isBoundedFilter = (filter: AstNode | null | undefined, model: string): boolean => {
+  if (filter?.type !== "ObjectExpression") return false;
+  if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter)) return true;
+  const branches = (key: string): AstNode[] => {
+    const value = getObjectProperty(filter, key)?.value as AstNode | undefined;
+    return value?.type === "ArrayExpression" ? (value.elements as AstNode[]) : value?.type === "ObjectExpression" ? [value] : [];
+  };
+  const either = branches("OR");
+  return (either.length > 0 && either.every((f) => isBoundedFilter(f, model))) || branches("AND").some((f) => isBoundedFilter(f, model));
 };
 
 export const requirePaginationLimit = defineDiagnostic({
@@ -131,8 +168,8 @@ export const requirePaginationLimit = defineDiagnostic({
       if (!arg0 || arg0.type !== "ObjectExpression") return;
 
       // A `take`/`limit` anywhere in the options means it is already bounded.
-      if (findDescendant(arg0, isBoundProp) !== null || selectsByPrimaryKey(arg0)) return;
-      if (scopedToOneOwner(arg0)) return;
+      if (findDescendant(arg0, isBoundProp) !== null) return;
+      if (isBoundedFilter(getObjectProperty(arg0, "where")?.value as AstNode | undefined, receiver)) return;
 
       ctx.report(
         node,

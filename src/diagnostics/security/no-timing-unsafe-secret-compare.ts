@@ -1,5 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { enclosingFunctionName, findEnclosingFunction, staticMemberPath } from "../../core/ast.ts";
 
 /**
@@ -155,6 +156,26 @@ const comparesTokenHashes = (left: AstNode, right: AstNode): boolean =>
     return /hash/i.test(name) && !/hmac|signature/i.test(name) && !PASSWORD_WORD_RE.test(name);
   });
 
+/**
+ * The double-submit CSRF check, `cookieToken !== csrfToken`. Both values come from
+ * the same browser, which can read its own cookie, so there is nothing to recover.
+ * One side must be named, or read, as a cookie; a token kept in a session is a
+ * stored secret and still fires.
+ */
+const isDoubleSubmitCsrf = (left: AstNode, right: AstNode, ctx: DiagnosticContext): boolean => {
+  const isCookie = (n: AstNode): boolean => {
+    if (/cookie/i.test(staticMemberPath(n) ?? "")) return true;
+    const init = n.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+    return init !== null && /\bcookie(?:s|Store)?\b/i.test(ctx.sourceText.slice(Number(init.start), Number(init.end)));
+  };
+  const isCsrf = (n: AstNode): boolean => {
+    if (/csrf|xsrf/i.test(operandName(n) ?? "")) return true;
+    const init = n.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+    return init !== null && /csrf|xsrf/i.test(ctx.sourceText.slice(Number(init.start), Number(init.end)));
+  };
+  return isCookie(left) !== isCookie(right) && (isCsrf(left) || isCsrf(right));
+};
+
 /** `this.config.secret !== this.cached.secret` — the process diffing its own two copies. */
 const comparesOwnState = (left: AstNode, right: AstNode): boolean =>
   [left, right].every((n) => staticMemberPath(n)?.startsWith("this.") ?? false) &&
@@ -239,6 +260,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
 
       // Two values the same submitter just supplied leak nothing to that submitter.
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r) || comparesOwnState(l, r)) return;
+      if (isDoubleSubmitCsrf(l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 
       ctx.report(

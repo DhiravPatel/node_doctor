@@ -49,10 +49,15 @@ import { collectDescendants } from "../../core/walk.ts";
  *     them exists in Node, so a file using one is compiled by Vite or webpack
  *     before it runs, and those compilers define `__dirname` in a Node-targeted
  *     build. The electron-vite main-process template is verbatim this shape.
+ *   - A `#!/usr/bin/env zx` script runs under Google's zx, which defines both names
+ *     as globals in every script it starts, `.mjs` included.
  *   - Only a REFERENCE counts. An interface member, a class field, a re-export
  *     specifier, an import alias and a TypeScript parameter property all merely
  *     spell the name; none of them reads a binding.
  */
+
+/** `#!/usr/bin/env zx`, `#!/usr/bin/env -S npx zx`. */
+const ZX_SHEBANG = /^#!.*\bzx\b/;
 
 const CJS_WRAPPER_NAMES = new Set(["__dirname", "__filename"]);
 
@@ -163,6 +168,7 @@ export const noDirnameInEsm = defineDiagnostic({
       !isCjsExtension(ctx.filePath) &&
       !isToolConfig(ctx.filePath) &&
       !hasBundlerMarker &&
+      !ZX_SHEBANG.test(ctx.sourceText) &&
       (isEsmExtension(ctx.filePath) ||
       hasImportMeta() ||
       // A `.js` file in a `"type": "module"` package IS an ES module. A `.ts`

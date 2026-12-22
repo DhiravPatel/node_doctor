@@ -11,6 +11,65 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: bound SQL fragments, and queries that limit themselves
+
+On the same corpus, 67 findings on correct code are gone: **3,940 to 3,873**.
+
+```
+require-pagination-limit              297 → 240
+no-sql-template-interpolation          63 →  55
+no-timing-unsafe-secret-compare       134 → 132
+```
+
+- **`require-pagination-limit`** is silent on a list of unique keys (`slug: { in: slugs }`, `email: { in: emails }` on a user-like model), on one owner reached through one relation (`team: { id }`, `members: { some: { userId } }`), and on an `OR` whose every branch is limited or an `AND` with one that is. A relation two steps away (`eventType: { teamId }`), a shared category, and `attendee.email` still fire.
+- **`no-sql-template-interpolation`** is silent on an imported `UPPER_CASE` constant, an element of a literal list, a column list whose callback escapes every piece, and the text of a builder in another file when its params are bound in the same call (`const { sql, params } = buildSearch(q)`). A builder in the same file is read, not trusted.
+- **`no-timing-unsafe-secret-compare`** is silent on the double-submit CSRF check, where both values come from the same browser. A CSRF token kept in a session still fires.
+
+### Accuracy: encryption keys in source, and callbacks that finish
+
+On the same corpus, 27 findings on correct code are gone and 3 copies of a
+hardcoded encryption key that was missed are now reported: **3,964 to 3,940** in
+total.
+
+```
+require-fetch-timeout                 410 → 397
+no-async-array-callback                34 →  29
+no-prototype-pollution                 27 →  26
+express-missing-return-after-response   8 →   6
+no-missing-catch-on-async-iife          7 →   5
+no-dirname-in-esm                       4 →   0
+no-hardcoded-secret-literal            88 →  91
+```
+
+- **`no-hardcoded-secret-literal`** also judges the key given to `createCipheriv`, `createDecipheriv` and `createHmac`. It follows the key through `Buffer.from`, a hash and a KDF, none of which adds a secret. A key shared by encrypt and decrypt is one finding. HMAC keys fixed by a public protocol (Telegram's `WebAppData`) and test files are silent.
+- **`require-fetch-timeout`** is silent when an opaque spread may bring the signal (`fetch(url, { ...init })`), as its documentation already said. A wrapper that is private to its file still fires when no caller there passes one.
+- **`no-async-array-callback`** is silent on a `forEach` callback that never awaits and returns nothing: its work is done when the method returns.
+- **`no-prototype-pollution`** is silent on a key whose fixed prefix, suffix or upper-casing means it cannot spell `__proto__`, `constructor` or `prototype`.
+- **`express-missing-return-after-response`** is silent on `if (!res.headersSent) res.json(…)` followed only by work such as logging. A second response still fires.
+- **`no-missing-catch-on-async-iife`** is silent at the top level of a script or build tool, where the rejection becomes the exit code.
+- **`no-dirname-in-esm`** is silent under a `#!/usr/bin/env zx` shebang, because zx defines both names.
+
+### Accuracy: JWT keys in source, and values nobody else chose
+
+On the same corpus, 49 findings on correct code are gone and 17 labelled JWT
+keys that were missed are now reported: **3,996 to 3,964** in total.
+
+```
+no-unreachable-code                    31 →  12
+no-exec-with-interpolation             29 →  17
+no-substring-host-check                18 →   8
+no-disabled-tls-verification           28 →  24
+no-weak-hash-for-password              10 →   6
+no-hardcoded-secret-literal            71 →  88
+```
+
+- **`no-hardcoded-secret-literal`** reports a key written in source and handed to `jsonwebtoken`'s `sign` or `verify`, however placeholder-like it looks, because the token really is signed with it. It follows constants, concatenation, templates and renamed imports, and covers `process.env.JWT_SECRET || "secret"`, which was too short for `secret-in-env-fallback`. Public keys, certificates and test files are silent.
+- **`no-exec-with-interpolation`** is silent when every inserted value is proven to be the program's own: a constant, an element of a literal list, a path built from `__dirname`, a process id, or a commit hash. A function parameter or a branch name still fires, in build scripts too.
+- **`no-substring-host-check`** is silent when a match throws, when it only labels the value (`return "github"`), and on the server's own setting (`WEBAPP_URL`). A throwing check on a caller's URL still fires, because it is a bypassable blocklist.
+- **`no-disabled-tls-verification`** is silent on an options object behind a condition that names the opt-in (`if (options.allowUnauthorizedCerts)`). `isCloudUrl ? { rejectUnauthorized: false } : {}` still fires.
+- **`no-weak-hash-for-password`** no longer mistakes `credentials.clientId` or a key-derivation buffer named `password` for a password.
+- **`no-unreachable-code`** ignores a bare `break`, `continue` or `return` after another exit. `return a; return b;` still fires.
+
 ### Accuracy: limited pages, local ciphers, and pasted-together paths
 
 On the same corpus, findings fell from **4,082 to 3,996**. The two new ones are

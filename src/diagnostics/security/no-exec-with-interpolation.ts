@@ -5,6 +5,7 @@ import {
   isStringConcatWithVariable,
   looksCallerControlled,
 } from "../../core/ast.ts";
+import { cannotCarryInput } from "../../core/fixed-text.ts";
 import { isShellExecCall } from "../../core/signals.ts";
 
 /**
@@ -15,6 +16,12 @@ import { isShellExecCall } from "../../core/signals.ts";
  *
  * ❌ exec(`tar -czf backup.tgz ${req.body.dir}`);
  * ✅ execFile("tar", ["-czf", "backup.tgz", dir]);
+ * ✅ exec(`taskkill /PID ${child.pid} /T`);          // a number the OS assigned
+ *
+ * Silent when every inserted value is proven to be the program's own: a literal
+ * constant, an element of a literal list, a path built from `__dirname`, a process
+ * id or a commit hash. A parameter proves nothing and still fires, in a build
+ * script too: a branch name reaches those from whoever opened the pull request.
  */
 
 export const noExecWithInterpolation = defineDiagnostic({
@@ -31,6 +38,7 @@ export const noExecWithInterpolation = defineDiagnostic({
       const arg0 = (node.arguments as AstNode[])[0];
       if (!arg0) return;
       if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return;
+      if (cannotCarryInput(arg0, ctx)) return;
 
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
       ctx.report(
