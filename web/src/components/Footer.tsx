@@ -1,31 +1,55 @@
 import { Link } from "../router.tsx";
 
 const GITHUB = "https://github.com/DhiravPatel/node_doctor";
+const NPM = "https://www.npmjs.com/package/@dhiravpatel/node-doctor";
+
+const COLUMNS = [
+  {
+    title: "Product",
+    links: [
+      { to: "/install", label: "Get started" },
+      { to: "/diagnostics", label: "Diagnostics" },
+      { to: "/ci", label: "CI integration" },
+      { to: "/agent", label: "Agent skill" },
+    ],
+  },
+  {
+    title: "Resources",
+    links: [
+      { to: GITHUB, label: "GitHub" },
+      { to: NPM, label: "npm" },
+      { to: `${GITHUB}/blob/main/CHANGELOG.md`, label: "Changelog" },
+      { to: `${GITHUB}/blob/main/SECURITY.md`, label: "Security" },
+    ],
+  },
+];
 
 export function Footer() {
   return (
     <footer>
       <div className="wrap">
         <div className="footer-grid">
-          <div>
+          <div className="footer-brand">
             <Link to="/" className="brand">
               <span className="brand-mark">+</span>
               node<span className="dot">.</span>doctor
             </Link>
-            <div style={{ marginTop: 10, maxWidth: "34ch", color: "var(--ink3)" }}>
-              Deterministic, offline-first static analysis for Node.js backends.
-            </div>
+            <p>Static analysis for Node.js backends. Offline and deterministic.</p>
           </div>
-          <div className="footer-links">
-            <Link to="/diagnostics">Diagnostics</Link>
-            <Link to="/ci">CI</Link>
-            <Link to="/agent">Agent skill</Link>
-            <Link to={GITHUB}>GitHub</Link>
+          <div className="footer-cols">
+            {COLUMNS.map((col) => (
+              <div key={col.title}>
+                <div className="footer-title">{col.title}</div>
+                {col.links.map((l) => (
+                  <Link key={l.label} to={l.to}>{l.label}</Link>
+                ))}
+              </div>
+            ))}
           </div>
         </div>
         <div className="footnote">
-          MIT licensed · no telemetry · no network calls during a scan · the package and CLI are{" "}
-          <span style={{ color: "var(--brand)" }}>node-doctor</span> (npm names cannot contain a dot).
+          <span>© {new Date().getFullYear()} node.doctor · MIT licensed</span>
+          <span>No telemetry. No network calls during a scan.</span>
         </div>
       </div>
     </footer>

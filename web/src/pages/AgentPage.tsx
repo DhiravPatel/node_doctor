@@ -1,5 +1,5 @@
 import { Reveal, CopyCommand } from "../components/ui.tsx";
-import { Link } from "../router.tsx";
+import "../pages.css";
 
 const CLIENTS = ["Claude Code", "Cursor", "Windsurf", "Codex", "Cline", "GitHub Copilot"];
 
@@ -44,143 +44,123 @@ const QUESTIONS = [
   ["Where does caller data land?", "Track input to every sink: shell (execFile, not exec), SQL (bound params), the filesystem (containment check), and any eval-family call."],
 ];
 
+/** The write, check, fix loop an agent runs with node.doctor attached. */
+function LoopGraphic() {
+  return (
+    <svg className="g-agent" viewBox="-90 0 500 270" role="img" aria-label="The agent writes code, node.doctor checks it, the agent fixes it">
+      <circle className="g-agent-ring" cx="160" cy="150" r="96" />
+      <g className="g-agent-orbit"><circle cx="160" cy="54" r="6" /></g>
+      <circle className="g-agent-node n1" cx="160" cy="54" r="9" />
+      <circle className="g-agent-node n2" cx="243" cy="198" r="9" />
+      <circle className="g-agent-node n3" cx="77" cy="198" r="9" />
+      <text x="160" y="28" textAnchor="middle">Agent writes</text>
+      <text x="262" y="203" textAnchor="start">node.doctor checks</text>
+      <text x="58" y="203" textAnchor="end">Agent fixes</text>
+      <text className="sub" x="160" y="146" textAnchor="middle">before the code</text>
+      <text className="sub" x="160" y="162" textAnchor="middle">reaches review</text>
+    </svg>
+  );
+}
+
 export function AgentPage() {
   return (
-    <div className="page-fade">
-      <header className="page-head">
-        <div className="aurora" />
-        <div className="wrap">
-          <Link to="/" className="back">
-            ← back
-          </Link>
-          <div className="eyebrow">Agent integration — the thesis</div>
-          <h1>Push the knowledge upstream, into the agent that writes the code.</h1>
-          <p>
-            A linter catches bad code after it's written. node.doctor also ships its knowledge into your
-            coding agent — as an installable skill and a native MCP tool — so the code is correct the first
-            time.
-          </p>
+    <div className="page-fade pg">
+      <header className="pg-head">
+        <div className="wrap pg-head-grid">
+          <div>
+            <p className="pg-kicker">Agent skill</p>
+            <h1 className="pg-title">Teach your agent the rules before it writes the code.</h1>
+            <p className="pg-lede">
+              A linter catches bad code after it is written. node.doctor also installs into your coding
+              agent, so the code is right the first time.
+            </p>
+          </div>
+          <LoopGraphic />
         </div>
       </header>
 
-      <section style={{ paddingTop: 24 }}>
+      <section className="pg-section">
         <div className="wrap">
-          <div className="split">
-            <Reveal>
-              <div className="card">
-                <div className="kicker">install the skill</div>
-                <CopyCommand text="npx @dhiravpatel/node-doctor@latest install" />
-                <p>
-                  Writes a thin, locally-bundled skill file into each client. No runtime remote fetch —
-                  offline-first.
-                </p>
-                <div style={{ display: "flex", flexWrap: "wrap", gap: 8, marginTop: 4 }}>
-                  {CLIENTS.map((c) => (
-                    <span className="chip" key={c}>
-                      {c}
-                    </span>
-                  ))}
-                </div>
-              </div>
+          <Reveal>
+            <p className="pg-kicker">Two ways in</p>
+            <h2 className="pg-h2">A skill file, or an MCP server.</h2>
+          </Reveal>
+          <div className="pg-cols">
+            <Reveal className="pg-col">
+              <h3>Install the skill</h3>
+              <p>Writes a small skill file into each client. It is bundled locally, with nothing fetched at runtime.</p>
+              <CopyCommand text="npx @dhiravpatel/node-doctor@latest install" />
+              <p className="ag-clients">{CLIENTS.join(" · ")}</p>
             </Reveal>
-            <Reveal delay={80}>
-              <div className="card">
-                <div className="kicker">or run as an MCP server</div>
-                <CopyCommand text="npx @dhiravpatel/node-doctor@latest mcp" />
-                <p>Register it once and any MCP client can call node.doctor as a native tool:</p>
-                <pre className="code">{MCP_CONFIG}</pre>
-              </div>
+            <Reveal className="pg-col" delay={80}>
+              <h3>Run as an MCP server</h3>
+              <p>Register it once and any MCP client can call node.doctor as a native tool.</p>
+              <CopyCommand text="npx @dhiravpatel/node-doctor@latest mcp" />
+              <pre className="pg-code">{MCP_CONFIG}</pre>
             </Reveal>
           </div>
-
           <Reveal>
-            <div className="tool-list">
+            <dl className="pg-dl">
               {TOOLS.map(([name, desc]) => (
-                <div className="tool" key={name}>
-                  <code>{name}</code>
-                  <span>{desc}</span>
+                <div key={name}>
+                  <dt>{name}</dt>
+                  <dd>{desc}</dd>
                 </div>
               ))}
-            </div>
+            </dl>
           </Reveal>
         </div>
       </section>
 
-      <section className="divider">
+      <section className="pg-section">
         <div className="wrap">
           <Reveal>
-            <div className="eyebrow">the other direction — fix, don't just find</div>
-            <h2 className="section-title">Found the bugs? Hand them straight to your agent.</h2>
-            <p className="section-lead">
-              <code>node-doctor fix</code> scans, then passes every finding to a coding agent — Claude Code,
-              Codex, or Cursor — with a root-cause-first prompt that names the exact fix for each and forbids
-              suppression. It only offers the agents actually installed on your machine.
+            <p className="pg-kicker">Fix, not just find</p>
+            <h2 className="pg-h2">Hand the findings straight to your agent.</h2>
+            <p className="pg-sub">
+              <code>node-doctor fix</code> scans, then passes every finding to Claude Code, Codex or Cursor
+              with the exact fix for each.
             </p>
           </Reveal>
-          <div className="split">
+          <div className="pg-cols">
             <Reveal>
-              <div className="card">
-                <div className="kicker">one command, then pick an agent</div>
-                <CopyCommand text="npx @dhiravpatel/node-doctor@latest fix ." />
-                <pre className="code">{FIX_MENU}</pre>
-                <p style={{ marginBottom: 0 }}>
-                  On a non-interactive shell — or with <code>--print</code> — it prints the prompt instead of
-                  launching anything. <code>--yes</code> skips the menu, <code>--agent</code> picks one,
-                  <code> --review</code> makes the agent ask before each edit.
-                </p>
-              </div>
+              <CopyCommand text="npx @dhiravpatel/node-doctor@latest fix ." />
+              <pre className="pg-code" style={{ marginTop: 16 }}>{FIX_MENU}</pre>
             </Reveal>
             <Reveal delay={80}>
-              <div className="card">
-                <div className="kicker">what the agent is told</div>
-                <ul className="check-list">
-                  <li>Findings grouped by root cause, ranked by severity — fix the cause once, in one place.</li>
-                  <li>The exact mechanism per finding: shell → <code>execFile</code>, SQL → bound params, a path → a containment check.</li>
-                  <li>
-                    <b style={{ color: "var(--ink)" }}>Never suppress to pass.</b> A false positive is a bug to
-                    report, not silence.
-                  </li>
-                  <li>Verify against the real tool — re-run <code>npx @dhiravpatel/node-doctor@latest .</code> and confirm the score rose.</li>
-                  <li>Explain each fix in plain language, so you learn why it mattered.</li>
-                </ul>
-              </div>
+              <ul className="pg-points">
+                <li><b>Root cause first</b>Findings are grouped by cause and ranked by severity, so each cause is fixed once.</li>
+                <li><b>The exact mechanism</b>Shell becomes <code>execFile</code>, SQL gets bound parameters, a path gets a containment check.</li>
+                <li><b>Never suppress to pass</b>A false positive is a bug to report, not something to silence.</li>
+                <li><b>Verified</b>The agent re-runs the scan and confirms the score rose.</li>
+              </ul>
             </Reveal>
           </div>
         </div>
       </section>
 
-      <section className="divider">
+      <section className="pg-section pg-end">
         <div className="wrap">
           <Reveal>
-            <div className="eyebrow">What the skill teaches</div>
-            <h2 className="section-title">Run the scanner. Then ask four questions of every handler.</h2>
-            <p className="section-lead">
-              A clean scan means "no detected defects", never "correct". The scanner is precise and largely
-              intra-file — so the skill teaches the reasoning it can't yet automate.
-            </p>
+            <p className="pg-kicker">What the skill teaches</p>
+            <h2 className="pg-h2">Four questions to ask of every handler.</h2>
+            <p className="pg-sub">A clean scan means no detected defects, not correct code. The skill teaches the reasoning the scanner cannot automate.</p>
           </Reveal>
-          <div className="grid-2">
+          <div className="pg-grid4">
             {QUESTIONS.map(([q, a], i) => (
-              <Reveal key={q} delay={i * 60}>
-                <div className="card">
-                  <div className="kicker">Question 0{i + 1}</div>
-                  <h3 style={{ fontSize: 17 }}>{q}</h3>
-                  <p style={{ marginBottom: 0 }}>{a}</p>
+              <Reveal key={q} delay={(i % 2) * 60}>
+                <div className="pg-item">
+                  <span className="pg-item-num">0{i + 1}</span>
+                  <h3>{q}</h3>
+                  <p>{a}</p>
                 </div>
               </Reveal>
             ))}
           </div>
-
           <Reveal>
-            <div className="card" style={{ marginTop: 20, borderColor: "var(--brand2)" }}>
-              <div className="kicker">the stance on the escape hatch</div>
-              <p style={{ marginBottom: 0, fontSize: 15 }}>
-                Do <b style={{ color: "var(--ink)" }}>not</b> suppress a diagnostic to make a scan pass. If a
-                finding is wrong, say so and explain why — a false positive is a bug in the diagnostic and should
-                be reported, not silenced. Every inline suppression must carry a reason; one without a
-                reason is itself reported.
-              </p>
-            </div>
+            <p className="pg-note">
+              Every inline suppression must carry a reason. One without a reason is itself reported.
+            </p>
           </Reveal>
         </div>
       </section>

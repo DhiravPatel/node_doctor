@@ -3,10 +3,10 @@ import { Link } from "../router.tsx";
 const GITHUB = "https://github.com/DhiravPatel/node_doctor";
 
 const NAV = [
-  { to: "/install", label: "Install" },
   { to: "/diagnostics", label: "Diagnostics" },
   { to: "/ci", label: "CI" },
   { to: "/agent", label: "Agent skill" },
+  { to: "/install", label: "Docs" },
 ];
 
 export function Nav({ route }: { route: string }) {
@@ -23,9 +23,10 @@ export function Nav({ route }: { route: string }) {
               {n.label}
             </Link>
           ))}
-          <Link to={GITHUB} className="nav-cta always">
-            GitHub ↗
-          </Link>
+        </div>
+        <div className="nav-actions">
+          <Link to={GITHUB} className="nav-github always">GitHub</Link>
+          <Link to="/install" className="btn btn-primary btn-sm always">Get started</Link>
         </div>
       </div>
     </nav>

@@ -1,5 +1,6 @@
+import { useState } from "react";
 import { Reveal } from "../components/ui.tsx";
-import { Link } from "../router.tsx";
+import "../pages.css";
 
 const WORKFLOW = `name: node-doctor
 on: pull_request
@@ -42,98 +43,120 @@ const GITLAB = `node-doctor:
   diagnostics:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"`;
 
-export function CiPage() {
-  return (
-    <div className="page-fade">
-      <header className="page-head">
-        <div className="aurora" />
-        <div className="wrap">
-          <Link to="/" className="back">
-            ← back
-          </Link>
-          <div className="eyebrow">Continuous integration</div>
-          <h1>Adoptable on a legacy codebase from day one.</h1>
-          <p>
-            Point any analyzer at a large existing codebase and it finds thousands of pre-existing issues.
-            The <b style={{ color: "var(--ink)" }}>baseline delta</b> reports only the findings your PR
-            introduced — so the first PR after adoption isn't buried, and the check never gets disabled.
-          </p>
-        </div>
-      </header>
-
-      <section style={{ paddingTop: 24 }}>
-        <div className="wrap">
-          <Reveal>
-            <div className="eyebrow">How it works</div>
-            <h2 className="section-title">Scan base, scan head, report the difference.</h2>
-          </Reveal>
-          <div className="steps">
-            {[
-              ["Scan the base branch", "Informational only — runs with --blocking none and writes a JSON baseline. It never fails the job."],
-              ["Scan the head branch", "The same scan on your PR's commit, written to a second JSON report."],
-              ["Diff by stable id", "node-doctor delta reports only findings the PR introduced (and, for context, those it resolved). Pre-existing issues are ignored."],
-              ["Enforce policy on the delta", "Only the delta step blocks — on the introduced set alone, at the severity you choose."],
-            ].map(([h, p]) => (
-              <div className="step" key={h}>
-                <span className="num" />
-                <div>
-                  <h4>{h}</h4>
-                  <p>{p}</p>
-                </div>
-              </div>
-            ))}
-          </div>
-
-          <div className="split">
-            <Reveal>
-              <div className="card">
-                <div className="kicker">.github/workflows/node-doctor.yml</div>
-                <pre className="code">{WORKFLOW}</pre>
-              </div>
-            </Reveal>
-            <Reveal delay={80}>
-              <div className="card">
-                <div className="kicker">example delta output</div>
-                <pre className="code">{DELTA_OUT}</pre>
-                <p style={{ marginTop: 14, marginBottom: 0, color: "var(--ink3)", fontSize: 13 }}>
-                  Findings carry a deterministic id (hash of location + diagnostic + message), so an unchanged
-                  finding matches across the two scans and never re-reports.
-                </p>
-              </div>
-            </Reveal>
-          </div>
-        </div>
-      </section>
-
-      <section className="divider">
-        <div className="wrap">
-          <Reveal>
-            <div className="eyebrow">Other setups</div>
-            <h2 className="section-title">GitLab, pre-commit, or a plain script.</h2>
-          </Reveal>
-          <div className="split">
-            <Reveal>
-              <div className="card">
-                <div className="kicker">.gitlab-ci.yml</div>
-                <pre className="code">{GITLAB}</pre>
-              </div>
-            </Reveal>
-            <Reveal delay={80}>
-              <div className="card">
-                <div className="kicker">package.json + husky</div>
-                <pre className="code">{`{
+const HUSKY = `{
   "scripts": {
     "precommit:node-doctor": "node-doctor . --blocking error"
   }
 }
 
 # .husky/pre-commit
-npm run precommit:node-doctor`}</pre>
-                <p style={{ marginTop: 14, marginBottom: 0, color: "var(--ink3)", fontSize: 13 }}>
-                  Exit codes: 0 = no blocking findings, 1 = blocking findings, 2 = tool error.
-                </p>
+npm run precommit:node-doctor`;
+
+const SETUPS = [
+  { label: "GitHub Actions", file: ".github/workflows/node-doctor.yml", code: WORKFLOW },
+  { label: "GitLab CI", file: ".gitlab-ci.yml", code: GITLAB },
+  { label: "Pre-commit", file: "package.json + husky", code: HUSKY },
+];
+
+const STEPS = [
+  ["Scan the base branch", "Writes a JSON baseline. It never fails the job."],
+  ["Scan your PR", "The same scan on your commit, written to a second report."],
+  ["Compare the two", "Every finding has a stable id, so unchanged ones match and drop out."],
+  ["Block on what is new", "Only introduced findings can fail the check, at the severity you choose."],
+];
+
+const FINDINGS: { name: string; kind: "old" | "fixed" | "new"; tag: string }[] = [
+  { name: "orders/repo.ts:88  SQL interpolation", kind: "old", tag: "already there" },
+  { name: "auth/session.ts:41  weak hash", kind: "old", tag: "already there" },
+  { name: "jobs/sync.ts:17  unbounded fan-out", kind: "old", tag: "already there" },
+  { name: "users/routes.ts:63  sync I/O", kind: "fixed", tag: "✓ fixed" },
+  { name: "invoices/routes.ts:94  no error path", kind: "new", tag: "new" },
+];
+
+/** A PR's findings being sorted into old, fixed and new. */
+function DeltaGraphic() {
+  return (
+    <div className="g-delta" role="img" aria-label="Five findings: three already existed, one was fixed, one is new and blocks the pull request">
+      <div className="g-delta-head">
+        <span>base → your PR</span>
+        <span>5 findings</span>
+      </div>
+      {FINDINGS.map((f) => (
+        <div className={`g-delta-row ${f.kind}`} key={f.name}>
+          <span>{f.name}</span>
+          <span className="g-delta-tag">{f.tag}</span>
+        </div>
+      ))}
+      <div className="g-delta-foot">1 new finding blocks this PR. 3 old ones do not.</div>
+    </div>
+  );
+}
+
+export function CiPage() {
+  const [tab, setTab] = useState(0);
+  const setup = SETUPS[tab]!;
+  return (
+    <div className="page-fade pg">
+      <header className="pg-head">
+        <div className="wrap pg-head-grid">
+          <div>
+            <p className="pg-kicker">Continuous integration</p>
+            <h1 className="pg-title">Fail a pull request only on what it introduced.</h1>
+            <p className="pg-lede">
+              Point any analyzer at an existing codebase and it reports thousands of old issues. node.doctor
+              compares your PR with its base branch and blocks on the difference.
+            </p>
+          </div>
+          <DeltaGraphic />
+        </div>
+      </header>
+
+      <section className="pg-section">
+        <div className="wrap">
+          <Reveal>
+            <p className="pg-kicker">How it works</p>
+            <h2 className="pg-h2">Scan base, scan head, report the difference.</h2>
+          </Reveal>
+          <Reveal>
+            <div className="ci-steps">
+              {STEPS.map(([h, p]) => (
+                <div className="ci-step" key={h}>
+                  <h3>{h}</h3>
+                  <p>{p}</p>
+                </div>
+              ))}
+            </div>
+          </Reveal>
+        </div>
+      </section>
+
+      <section className="pg-section pg-end">
+        <div className="wrap">
+          <Reveal>
+            <p className="pg-kicker">Set it up</p>
+            <h2 className="pg-h2">Copy one file.</h2>
+          </Reveal>
+          <div className="ci-setup">
+            <div>
+              <div className="pg-tabs" role="tablist">
+                {SETUPS.map((s, i) => (
+                  <button key={s.label} role="tab" aria-selected={tab === i} className={tab === i ? "on" : ""} onClick={() => setTab(i)}>
+                    {s.label}
+                  </button>
+                ))}
               </div>
-            </Reveal>
+              <span className="pg-label">{setup.file}</span>
+              <pre className="pg-code">{setup.code}</pre>
+            </div>
+            <div>
+              <span className="pg-label">what the check prints</span>
+              <pre className="pg-code">{DELTA_OUT}</pre>
+              <ul className="pg-points" style={{ marginTop: 28 }}>
+                <li><b>Exit 0</b>No blocking findings.</li>
+                <li><b>Exit 1</b>Blocking findings were introduced.</li>
+                <li><b>Exit 2</b>The tool itself failed.</li>
+              </ul>
+            </div>
           </div>
         </div>
       </section>
