@@ -27,7 +27,8 @@ import { collectRequestHandlers } from "./request-path.ts";
 import { createLocator, type Locator } from "./location.ts";
 import { discoverProject, shouldEnableDiagnostic, capabilitiesSatisfied } from "./project.ts";
 import { loadConfig, BUILTIN_IGNORES, effectiveSetting, settingsForFile, type NodeDoctorConfig, looksVendoredLibrary } from "./config.ts";
-import { classifyFileContext, isRelaxedInContext } from "./file-context.ts";
+import { classifyFileContext, isRelaxedInContext, type FileContext } from "./file-context.ts";
+import { createImportResolver, extractImportSpecifiers, findClientOnlyModules, type ModuleRecord } from "./client-modules.ts";
 import { createBrowserPackageLookup } from "./browser-package.ts";
 import { runTextScan, selectTextDiagnostics } from "./text-scan.ts";
 import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
@@ -629,22 +630,21 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   // produced `[]`, fell through to the glob below, and gated the pull request on
   // pre-existing findings it never touched. `undefined` means "no selector was
   // given", which is the only case a full scan is correct for.
-  let files: string[];
-  if (options.only !== undefined) {
-    files = options.only.slice().sort();
-  } else {
-    const found = await fg([SOURCE_GLOB], {
-      cwd: rootDirectory,
-      ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? [])],
-      absolute: true,
-      dot: false,
-      followSymbolicLinks: false,
-      suppressErrors: true,
-    });
-    files = found.sort();
-  }
+  const globSourceFiles = async (): Promise<string[]> =>
+    (
+      await fg([SOURCE_GLOB], {
+        cwd: rootDirectory,
+        ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? [])],
+        absolute: true,
+        dot: false,
+        followSymbolicLinks: false,
+        suppressErrors: true,
+      })
+    ).sort();
+  const files: string[] = options.only !== undefined ? options.only.slice().sort() : await globSourceFiles();
 
   const pending: PendingFinding[] = [];
+  const moduleRecords = new Map<string, ModuleRecord>();
   const parseFailures: ParseFailure[] = [];
   const moduleFactsList: ModuleFacts[] = [];
   let totalLines = 0;
@@ -682,6 +682,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     parseFailureMessage?: string;
     totalLines: number;
     cacheEntry?: CacheStore["files"][string];
+    /** The file's own context and runtime imports, for the client-only-module pass. */
+    module?: ModuleRecord;
   }
 
   const inBrowserPackage = createBrowserPackageLookup(rootDirectory);
@@ -715,6 +717,11 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     }
 
     const browserPackage = await inBrowserPackage(filePath);
+    const module: ModuleRecord = {
+      filePath,
+      context: classifyFileContext(normalizedFilePath, sourceText, browserPackage),
+      specifiers: extractImportSpecifiers(sourceText),
+    };
     // The nearest manifest is an input that neither the content hash nor the
     // project capabilities cover, so it is part of what must match.
     const hash = cacheEnabled ? hashContent(browserPackage ? `browser\n${sourceText}` : sourceText) : "";
@@ -731,6 +738,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         totalLines: hit!.totalLines,
         parseFailureMessage: hit!.parseFailed ? (hit!.errors[0] ?? "parse error") : undefined,
         cacheEntry: hit!,
+        module,
       };
     }
 
@@ -759,6 +767,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       moduleFacts: result.moduleFacts,
       totalLines: result.totalLines,
       parseFailureMessage: result.parseFailed ? (result.errors[0] ?? "parse error") : undefined,
+      module,
       cacheEntry: cacheEnabled
         ? {
             hash,
@@ -798,6 +807,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     totalLines += r.totalLines;
     fileLines.push({ normalizedFilePath: r.normalizedFilePath, lines: r.totalLines });
     pending.push(...r.pending);
+    if (r.module) moduleRecords.set(r.filePath, r.module);
     for (const key of r.suppressedKeys) suppressedKeys.add(key);
     if (r.moduleFacts) moduleFactsList.push(r.moduleFacts);
     if (r.parseFailureMessage !== undefined) {
@@ -837,6 +847,47 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         respectInlineDisables: options.respectInlineDisables,
       });
       pending.push(...result.pending);
+    }
+  }
+
+  // A plain module that only browser code imports runs in the browser, so the
+  // rules about a long-lived server process do not apply to it (client-modules.ts).
+  // The importers have to come from the whole package, not the scanned subset: a
+  // diff-scoped run that saw only the client importers would promote a module a
+  // server file also imports. Skipped entirely when no finding could be affected.
+  const candidates = pending.filter(
+    (p) => isRelaxedInContext(p.ruleId, "browser") && moduleRecords.get(p.filePath)?.context === "source",
+  );
+  if (candidates.length > 0) {
+    const allFiles = options.only !== undefined ? await globSourceFiles() : files;
+    const records: ModuleRecord[] = [];
+    for (const filePath of allFiles) {
+      let record = moduleRecords.get(filePath);
+      if (!record) {
+        let sourceText: string;
+        try {
+          sourceText = await readFile(filePath, "utf8");
+        } catch {
+          continue;
+        }
+        const context: FileContext = classifyFileContext(
+          normalizePath(rootDirectory, filePath),
+          sourceText,
+          await inBrowserPackage(filePath),
+        );
+        record = { filePath, context, specifiers: extractImportSpecifiers(sourceText) };
+      }
+      // A test imports the module to exercise it; it ships nowhere.
+      if (record.context !== "test") records.push(record);
+    }
+    const clientOnly = findClientOnlyModules(records, createImportResolver(rootDirectory, new Set(allFiles)));
+    if (clientOnly.size > 0) {
+      const drop = new Set(candidates.filter((p) => clientOnly.has(p.filePath)));
+      if (drop.size > 0) {
+        const kept = pending.filter((p) => !drop.has(p));
+        pending.length = 0;
+        pending.push(...kept);
+      }
     }
   }
 

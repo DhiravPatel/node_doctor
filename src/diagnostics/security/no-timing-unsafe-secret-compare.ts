@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { staticMemberPath } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, staticMemberPath } from "../../core/ast.ts";
 
 /**
  * A secret compared with `===` instead of a constant-time comparison. `===`
@@ -160,6 +160,56 @@ const comparesOwnState = (left: AstNode, right: AstNode): boolean =>
   [left, right].every((n) => staticMemberPath(n)?.startsWith("this.") ?? false) &&
   operandName(left) === operandName(right);
 
+/**
+ * A constant named as a stand-in for a secret: `OIDC_CLIENT_SECRET_REDACTED_VALUE`.
+ * The API returns the placeholder instead of the real secret, and the server
+ * checks whether the client sent it back unchanged. The placeholder is public by
+ * design; there is nothing to recover. Same reasoning as the literal check above.
+ */
+const PLACEHOLDER_NAME_RE = /(?:REDACTED|PLACEHOLDER|MASKED|SENTINEL|DUMMY)/i;
+
+/** Every secret word except `signature`/`sig`, which also names a content fingerprint. */
+const SECRET_BUT_NOT_SIGNATURE_RE = /(secret|token|hmac|apikey|api[_-]?key|seckey|password|passwd|pwd|otp|nonce|digest|pass)/i;
+
+const namesOnlyASignature = (node: AstNode): boolean => {
+  const name = operandName(node);
+  return name !== null && !SECRET_BUT_NOT_SIGNATURE_RE.test(name.replace(/[-_]/g, ""));
+};
+
+/**
+ * Text that ties a comparison to cryptography or to the request: a hash or HMAC
+ * being computed, a signature being verified, or a value read off the request.
+ */
+const CRYPTO_OR_REQUEST_RE =
+  /\b(?:createHmac|createHash|createSign|createVerify|timingSafeEqual|hmac|digest|crypto|subtle|verify|headers?|getHeader|req|request|ctx|body|query|params)\b/i;
+
+/**
+ * `signature` is also the word for a content fingerprint: the shape of a form
+ * field definition, the state of the network, the key a runaway-write detector
+ * buckets by. Comparing two fingerprints the process computed itself leaks
+ * nothing to anyone. Measured: ten corpus findings were exactly this
+ * (`p.signature === sig` in a definition lookup copied into six backends,
+ * `lastNetworkSignature === currentSignature`, `r.sig === sig`), and in none of
+ * their functions does any hashing, verifying, or request reading happen.
+ *
+ * So when `signature` is the ONLY word that makes either side look secret, the
+ * outermost enclosing function must show the comparison is a verification: it
+ * computes the HMAC or reads the header there, or its name says it checks one
+ * (`checkSignature(signature, expected)`, where the hashing is the caller's).
+ */
+const VERIFIER_NAME_RE = /verif|valid|check|auth|webhook|signature|sig(?:[^a-z]|$)|hmac|compare|match/i;
+
+const isFingerprintComparison = (node: AstNode, left: AstNode, right: AstNode, sourceText: string): boolean => {
+  if (!namesOnlyASignature(left) || !namesOnlyASignature(right)) return false;
+  let outer: AstNode | null = null;
+  for (let fn = findEnclosingFunction(node); fn !== null; fn = findEnclosingFunction(fn.parent)) outer = fn;
+  if (outer === null) return false; // module scope: no function to read, so keep judging
+  if (VERIFIER_NAME_RE.test(enclosingFunctionName(outer) ?? "")) return false;
+  const start = Number(outer.start ?? 0);
+  const end = Number(outer.end ?? start);
+  return !CRYPTO_OR_REQUEST_RE.test(sourceText.slice(start, Math.min(end, start + 20_000)));
+};
+
 export const noTimingUnsafeSecretCompare = defineDiagnostic({
   id: "no-timing-unsafe-secret-compare",
   title: "Secret compared with a non-constant-time operator",
@@ -174,6 +224,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
       const l = node.left as AstNode;
       const r = node.right as AstNode;
       if (l.type === "Literal" || r.type === "Literal") return; // sentinel check, not a secret compare
+      if ([l, r].some((n) => PLACEHOLDER_NAME_RE.test(operandName(n) ?? ""))) return;
 
       const leftSecret = isSecretShaped(l);
       const rightSecret = isSecretShaped(r);
@@ -188,6 +239,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
 
       // Two values the same submitter just supplied leak nothing to that submitter.
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r) || comparesOwnState(l, r)) return;
+      if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 
       ctx.report(
         node,

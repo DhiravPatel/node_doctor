@@ -36,7 +36,18 @@ const TOOL_CONFIG =
  * server that renders HTML containing inline script.
  */
 const NODE_EVIDENCE =
-  /(?:from\s*|require\(\s*|import\(\s*|import\s+)["'](?:node:|(?:fs|fs\/promises|path|os|http|https|net|crypto|child_process|stream|url|util|zlib)["'])|\b(?:puppeteer|playwright|jsdom|cheerio)\b|typeof (?:window|document)\b|<script|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b|REACT_APP_|VITE_|EXPO_PUBLIC_|PUBLIC_)/;
+  /(?:from\s*|require\(\s*|import\(\s*|import\s+)["'](?:node:|(?:fs|fs\/promises|path|os|http|https|net|crypto|child_process|stream|url|util|zlib)["'])|\b(?:puppeteer|playwright|jsdom|cheerio)\b|<script|process\.env\.(?!NEXT_PUBLIC_|NODE_ENV\b|REACT_APP_|VITE_|EXPO_PUBLIC_|PUBLIC_)/;
+
+/**
+ * A guard for the server half of an isomorphic module: `typeof window ===
+ * "undefined"`. It outweighs a hook or a `localStorage` read, which isomorphic
+ * code also contains, but not a `"use client"` directive. Next.js pre-renders a
+ * client component on the server, so a client module guards its browser globals
+ * for that one pass; the directive still decides where its handlers and effects
+ * run. Measured: both `"use client"` files flagged by `require-fetch-timeout`
+ * were API clients that read `localStorage` behind exactly this guard.
+ */
+const ISOMORPHIC_GUARD = /typeof (?:window|document)\b/;
 
 // `"use client"`, a stateful React hook, or a DOM/storage global.
 // The block-comment branch must not be able to swallow `*/`: a lazy `[^]*?` there
@@ -52,10 +63,11 @@ const STATIC_ASSET_PATH = /(^|\/)(public|webroot|wwwroot)\/.*\.m?js$/i;
 
 const runsInBrowser = (normalizedPath: string, sourceText: string, browserPackage: boolean): boolean => {
   if (NODE_EVIDENCE.test(sourceText)) return false;
+  if (USE_CLIENT.test(sourceText)) return true;
+  if (ISOMORPHIC_GUARD.test(sourceText)) return false;
   return (
     browserPackage ||
     STATIC_ASSET_PATH.test(normalizedPath) ||
-    USE_CLIENT.test(sourceText) ||
     REACT_HOOK_IMPORT.test(sourceText) ||
     DOM_GLOBAL.test(sourceText)
   );

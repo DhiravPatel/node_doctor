@@ -11,6 +11,21 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: browser-only modules, content fingerprints, and fetch's real timeout
+
+On the same corpus, findings fell from **4,605 to 4,538**, with no new ones.
+
+```
+require-fetch-timeout                 463 → 410
+no-timing-unsafe-secret-compare       147 → 134
+no-unbounded-module-cache             107 → 106
+```
+
+- **Modules only browser code imports.** A Next.js API client (`lib/api.ts`) often has nothing in its own text that says it runs in the browser. Its importers say it. When every module that imports it is a `"use client"` file, or another module already known to run in the browser, the server-process rules (`require-fetch-timeout`, `no-unbounded-promise-all`, `no-unbounded-module-cache`, and the others already relaxed for browser files) no longer apply to it. One server importer is enough to keep it judged as server code: a NextAuth config importing the same client keeps HirePilot's finding. Test files do not count as importers. Imports resolve relative paths and `tsconfig`/`jsconfig` `paths` aliases such as `@/*`. A diff-scoped run reads the whole package's imports, so a server importer outside the diff still counts.
+- **`"use client"` outweighs a `typeof window` guard.** A client module guards `localStorage` for Next.js pre-rendering, and that guard was read as proof the file runs on Node. Without the directive, the guard still marks a file as isomorphic.
+- **`require-fetch-timeout`** no longer says a fetch "can hang forever". Node 22's `fetch` rejected after 301 s against a server that accepts the socket and never answers (`UND_ERR_HEADERS_TIMEOUT`). The message now says five minutes.
+- **`no-timing-unsafe-secret-compare`** reads `signature` as a possible content fingerprint. When it is the only secret word on either side, the outermost function must hash, verify, read the request, or be named for a check (`checkSignature`). A definition lookup (`p.signature === sig`), a network-change detector and a runaway-write guard are silent. A comparison against a constant named as a placeholder (`OIDC_CLIENT_SECRET_REDACTED_VALUE`) is silent like a literal.
+
 ### Accuracy: fixed-size loops, closed key spaces, and placeholder secrets
 
 On the same corpus, findings fell from **4,736 to 4,605**, and error-severity

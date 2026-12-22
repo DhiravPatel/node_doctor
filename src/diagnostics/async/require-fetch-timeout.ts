@@ -3,9 +3,12 @@ import type { AstNode } from "../../core/types.ts";
 import { getCalleeName, getObjectProperty, getStaticStringValue } from "../../core/ast.ts";
 
 /**
- * An outbound `fetch` with no `signal` / timeout. A `fetch` without a signal
- * waits effectively forever for a server that accepts the socket then stalls.
- * One hung upstream pins a request slot, then a connection, then the pool.
+ * An outbound `fetch` with no `signal` / timeout. Node's built-in `fetch` waits
+ * five minutes for a server that accepts the socket and then never answers.
+ * Measured on Node 22.21 against a TCP server that reads and never writes: the
+ * call rejected after 301 s with `UND_ERR_HEADERS_TIMEOUT`, undici's default.
+ * Each stalled call holds its request slot, its pooled connection, and whatever
+ * the caller is waiting on for that long, so one slow upstream backs up the pool.
  *
  * ❌ const res = await fetch("https://partner.api/sync");
  * ✅ const res = await fetch(url, { signal: AbortSignal.timeout(5_000) });
@@ -42,7 +45,10 @@ export const requireFetchTimeout = defineDiagnostic({
 
       const opts = (node.arguments as AstNode[])[1];
       if (!opts) {
-        ctx.report(node, "This `fetch` has no options and therefore no timeout — it can hang forever.");
+        ctx.report(
+          node,
+          "This `fetch` has no options and so no timeout. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+        );
         return;
       }
       // Only reason about an object literal; spread/variable options are opaque.
@@ -51,7 +57,10 @@ export const requireFetchTimeout = defineDiagnostic({
       const hasSignal = getObjectProperty(opts, "signal") || getObjectProperty(opts, "timeout");
       if (hasSignal) return;
 
-      ctx.report(node, "This `fetch` passes options but no `signal`/timeout — it can hang forever on a stalled upstream.");
+      ctx.report(
+        node,
+        "This `fetch` passes options but no `signal`. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+      );
     },
   }),
 });

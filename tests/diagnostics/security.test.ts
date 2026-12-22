@@ -68,6 +68,45 @@ describe("secret-in-env-fallback", () => {
 });
 
 describe("no-timing-unsafe-secret-compare", () => {
+  // Phase 5: `signature` also names a content fingerprint.
+  test("silent: two fingerprints the process computed itself", () => {
+    expectSilent(
+      "no-timing-unsafe-secret-compare",
+      `function pick(existing, variants) { for (const [sig, bucket] of variants) { const match = existing.find((p) => p.signature === sig); if (match) return bucket; } }`,
+    );
+    expectSilent(
+      "no-timing-unsafe-secret-compare",
+      `function onTick() { const currentSignature = networkSignature(); if (lastNetworkSignature === currentSignature) return; restart(); }`,
+    );
+  });
+  test("fires: a signature checked where the HMAC is computed", () => {
+    expectFires(
+      "no-timing-unsafe-secret-compare",
+      `function verify(payload, signature) { const expectedSignature = crypto.createHmac("sha256", key).update(payload).digest("hex"); return signature === expectedSignature; }`,
+    );
+  });
+  test("fires: a signature read off the request", () => {
+    expectFires(
+      "no-timing-unsafe-secret-compare",
+      `function handle(req) { const signature = req.get("x-signature"); if (signature !== expectedSignature) throw new Error("bad"); }`,
+    );
+  });
+  test("fires: a helper named for the check, with the hashing done by its caller", () => {
+    expectFires(
+      "no-timing-unsafe-secret-compare",
+      `export function checkSignature(signature, expectedSignature) { return signature === expectedSignature; }`,
+    );
+  });
+  test("fires: a token compared in a function with no crypto at all", () => {
+    expectFires("no-timing-unsafe-secret-compare", `function check(token) { return token === storedToken; }`);
+  });
+  test("silent: the client sent back the redaction placeholder", () => {
+    expectSilent(
+      "no-timing-unsafe-secret-compare",
+      `function update(newConfig) { if (newConfig.clientSecret === OIDC_CLIENT_SECRET_REDACTED_VALUE) newConfig.clientSecret = current.clientSecret; }`,
+    );
+  });
+
   test("silent: comparing against a literal (sentinel)", () => {
     expectSilent("no-timing-unsafe-secret-compare", `if (token === "") return;`);
   });
