@@ -211,6 +211,16 @@ const keyMaterial = (key: AstNode, scope: ScopeResolver): AstNode => {
   return node;
 };
 
+/** `@ApiProperty({ example: { clientSecret: "…" } })`: text shown in the API docs. */
+const isApiDocExample = (node: AstNode): boolean => {
+  let inExample = false;
+  for (let n = node.parent as AstNode | undefined; n; n = n.parent as AstNode | undefined) {
+    if (n.type === "Property" && !n.computed && /^examples?$/.test(String(n.key?.name ?? n.key?.value))) inExample = true;
+    if (n.type === "Decorator") return inExample;
+  }
+  return false;
+};
+
 export const noHardcodedSecretLiteral = defineDiagnostic({
   id: "no-hardcoded-secret-literal",
   title: "Hardcoded credential literal",
@@ -225,7 +235,7 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
     return {
       Literal: (node) => {
         const message = literalProblem(node, isTestFile);
-        if (message) ctx.report(node, message);
+        if (message && !isApiDocExample(node)) ctx.report(node, message);
       },
 
       // A spec signs with a made-up key on purpose, so only shipped code is judged.

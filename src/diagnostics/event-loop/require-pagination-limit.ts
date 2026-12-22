@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getObjectProperty, getReceiverName } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { getMethodName, getObjectProperty, getReceiverName, unwrapChain } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { DB_RECEIVER_HINTS } from "../../core/signals.ts";
 import { findDescendant } from "../../core/walk.ts";
 
@@ -14,6 +15,7 @@ import { findDescendant } from "../../core/walk.ts";
  * ❌ const users = await prisma.user.findMany({ where: { active: true } });
  * ✅ const users = await prisma.user.findMany({ where: { active: true }, take: 50 });
  * ✅ const rows = items.findMany();   // non-db receiver → not our concern
+ * ✅ const rows = await optionRepository.findMany({ orgId });  // the project's own method
  * ✅ const keys = await prisma.apiKey.findMany({ where: { teamId } });  // one owner's rows
  */
 
@@ -83,7 +85,8 @@ const CATEGORY_KEY_RE =
 const unwrap = (n: AstNode): AstNode =>
   n.type === "TSNonNullExpression" || n.type === "TSAsExpression" || n.type === "TSSatisfiesExpression"
     ? unwrap(n.expression as AstNode)
-    : n;
+    : // `req.session?.user.id` is one value, as `req.session.user.id` is.
+      (unwrapChain(n) ?? n);
 
 /**
  * A single concrete value: `userId`, `ctx.user.id`, `42`. Not `{ in: [...] }`,
@@ -121,7 +124,7 @@ const scopedToOneOwner = (where: AstNode): boolean =>
     const some = getObjectProperty(value, "some")?.value as AstNode | undefined;
     if (some?.type === "ObjectExpression") return selectsOneRow(some) || hasOwnerKey(some);
     const is = getObjectProperty(value, "is")?.value as AstNode | undefined;
-    return selectsOneRow(is?.type === "ObjectExpression" ? is : value);
+    return selectsOneRow(is?.type === "ObjectExpression" ? is : value, name);
   });
 
 /** `userId: user.id`: a foreign key to an owner, with a concrete value. */
@@ -132,19 +135,45 @@ const hasOwnerKey = (where: AstNode): boolean =>
   });
 
 /** `{ id: teamId }`: exactly one parent row, by a concrete value. */
-const selectsOneRow = (relation: AstNode): boolean =>
-  (relation.properties as AstNode[]).some((p) => PRIMARY_KEYS.has(keyName(p) ?? "") && isScalarValue(p.value as AstNode));
+const selectsOneRow = (relation: AstNode, relationName = ""): boolean =>
+  (relation.properties as AstNode[]).some((p) => {
+    const name = keyName(p) ?? "";
+    // `user: { email }` names one account; `attendees: { email }` does not.
+    return (PRIMARY_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(relationName))) && isScalarValue(p.value as AstNode);
+  });
 
 /** Is this filter limited by its own terms? An `OR` is when every branch is, an `AND` when any is. */
 const isBoundedFilter = (filter: AstNode | null | undefined, model: string): boolean => {
   if (filter?.type !== "ObjectExpression") return false;
   if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter)) return true;
+  // `...(id ? { id } : { userId })`: whichever is spread in, it limits the rows.
+  const spreads = (filter.properties as AstNode[]).filter((p) => p.type === "SpreadElement").map((p) => unwrap(p.argument as AstNode));
+  if (spreads.some((s) => s.type === "ConditionalExpression" && isBoundedFilter(unwrap(s.consequent), model) && isBoundedFilter(unwrap(s.alternate), model))) return true;
   const branches = (key: string): AstNode[] => {
     const value = getObjectProperty(filter, key)?.value as AstNode | undefined;
     return value?.type === "ArrayExpression" ? (value.elements as AstNode[]) : value?.type === "ObjectExpression" ? [value] : [];
   };
   const either = branches("OR");
   return (either.length > 0 && either.every((f) => isBoundedFilter(f, model))) || branches("AND").some((f) => isBoundedFilter(f, model));
+};
+
+const PRISMA_OPTIONS = new Set(["where", "select", "include", "omit", "orderBy", "cursor", "skip", "take", "distinct", "relationLoadStrategy"]);
+
+/**
+ * `attributeOptionRepository.findMany({ orgId })`: no option here is Prisma's, so
+ * this calls the project's own method. The query is inside it, and is checked there.
+ */
+const isOwnMethod = (options: AstNode): boolean => {
+  const props = options.properties as AstNode[];
+  return props.length > 0 && props.every((p) => p.type === "Property" && !p.computed && !PRISMA_OPTIONS.has(keyName(p) ?? "where"));
+};
+
+/** The filter itself, or the object a `const where = { … }` holds. */
+const resolveFilter = (raw: AstNode | null | undefined, ctx: DiagnosticContext): AstNode | null => {
+  if (!raw) return null;
+  const node = unwrap(raw);
+  const init = node.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(node)) : null;
+  return init ? unwrap(init) : node;
 };
 
 export const requirePaginationLimit = defineDiagnostic({
@@ -169,7 +198,8 @@ export const requirePaginationLimit = defineDiagnostic({
 
       // A `take`/`limit` anywhere in the options means it is already bounded.
       if (findDescendant(arg0, isBoundProp) !== null) return;
-      if (isBoundedFilter(getObjectProperty(arg0, "where")?.value as AstNode | undefined, receiver)) return;
+      if (isOwnMethod(arg0)) return;
+      if (isBoundedFilter(resolveFilter(getObjectProperty(arg0, "where")?.value as AstNode | undefined, ctx), receiver)) return;
 
       ctx.report(
         node,

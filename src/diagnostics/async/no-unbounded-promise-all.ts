@@ -17,6 +17,7 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ for (const batch of chunk(ids, 50)) await Promise.all(batch.map(load));
  * ✅ const page = await db.order.findMany({ take: 50 }); await Promise.all(page.map(load));
  * ✅ await Promise.all(ids.map((id) => decryptToken(id)));  // in-process, opens nothing
+ * ✅ await Promise.all(keys.map((key) => getSignedUrl(s3, get(key))));  // signing is local too
  */
 
 const COMBINATORS = new Set(["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]);
@@ -131,15 +132,32 @@ const isLocalCipherCall = (raw: AstNode | null | undefined): boolean => {
   return LOCAL_CIPHER_RE.test(name) && !REMOTE_CIPHER_RE.test(`${getReceiverName(call) ?? ""} ${name}`);
 };
 
+/**
+ * `getSignedUrl(client, command)`, `s3.generatePresignedGetUrl(key)`: the AWS SDK
+ * signs a URL with HMAC in this process; the request happens when somebody opens
+ * it. Only the bare SDK function and "presigned" names: `createSignedUrl` is an
+ * HTTP call in Supabase, and `file.getSignedUrl()` can be one in Google Cloud.
+ */
+const PRESIGN_RE = /^(?:get|generate|create|build|make)[A-Za-z]*Presigned[A-Za-z]*Url$/;
+
+const isLocalPresign = (raw: AstNode | null | undefined): boolean => {
+  const call = unwrapChain(raw);
+  if (call?.type !== "CallExpression") return false;
+  if (call.callee?.type === "Identifier" && call.callee.name === "getSignedUrl") return true;
+  return PRESIGN_RE.test(getMethodName(call) ?? getCalleeName(call) ?? "");
+};
+
+const isLocalWork = (raw: AstNode | null | undefined): boolean => isLocalCipherCall(raw) || isLocalPresign(raw);
+
 /** Could this expression be a promise — a call, a construction, or a choice between them? */
 const mayBePromise = (raw: AstNode | null | undefined): boolean => {
   const node = unwrapChain(raw);
   if (!node) return false;
   switch (node.type) {
     case "CallExpression":
-      return !isLocalCipherCall(node);
+      return !isLocalWork(node);
     case "AwaitExpression":
-      return !isLocalCipherCall(node.argument);
+      return !isLocalWork(node.argument);
     case "NewExpression":
       return true;
     case "ParenthesizedExpression":
@@ -164,7 +182,7 @@ const mayBePromise = (raw: AstNode | null | undefined): boolean => {
 const producesWork = (mapper: AstNode): boolean => {
   const body = (mapper.body ?? mapper) as AstNode;
   const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
-  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocalCipherCall(n.argument))) return true;
+  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocalWork(n.argument))) return true;
   if (body.type !== "BlockStatement") return mayBePromise(body);
   // A call made as a statement is started and not waited for — \`sendWebhook(s);\`
   // still opens one request per element, so it counts as work too.

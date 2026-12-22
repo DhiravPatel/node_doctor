@@ -774,7 +774,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Break the cycle: extract the shared symbols into a third module both import, use a type-only import (`import type`) if it's only for types, or defer the import to call time. Cyclic value imports evaluate to `undefined` at load and cause TDZ errors under ESM."
+      "recommendation": "Break the cycle: extract the shared symbols into a third module both import, use a type-only import (`import type`) if it's only for types, or defer the import to call time. A cyclic import read while the module loads throws under ESM and is `undefined` under CommonJS."
     },
     {
       "id": "no-committed-env-secret",
@@ -3264,7 +3264,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Always pass an explicit allowlist, e.g. `jwt.verify(token, key, { algorithms: ['RS256'] })`. Without it, an RS256 verifier can be confused into accepting an HS256 token signed with the public key."
+      "recommendation": "Always pass an explicit allowlist, e.g. `jwt.verify(token, key, { algorithms: ['RS256'] })`. Without it the library guesses from the key, and a public key it does not recognise is used as an HMAC secret that anyone can sign with."
     },
     {
       "id": "require-llm-token-limit",

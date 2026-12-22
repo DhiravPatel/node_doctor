@@ -350,6 +350,18 @@ interface Literal {
   text: string;
 }
 
+/**
+ * `"${prefix}user"` arrives with the interpolation blanked, as `"         user"`,
+ * and every rule then reads the name as a lone quote. Move the blanks past the
+ * closing quote so the part that is written down is readable: `"user"         `.
+ * Quotes are paired left to right, so the gap between two names is never touched.
+ */
+const closeUpNames = (text: string): string =>
+  text.replace(/"([^"\n]*)"/g, (whole: string, inner: string) => {
+    const name = inner.trim();
+    return name === inner || !/^\w+$/.test(name) ? whole : `"${name}"${" ".repeat(inner.length - name.length)}`;
+  });
+
 const extractLiterals = (src: string): Literal[] => {
   const found: Literal[] = [];
   const n = src.length;
@@ -393,14 +405,17 @@ const extractLiterals = (src: string): Literal[] => {
       chars.push(d);
       j++;
     }
-    if (closed) found.push({ start, end: j, text: chars.join("") });
+    if (closed) found.push({ start, end: j, text: closeUpNames(chars.join("")) });
     i = j + 1;
   }
   return found;
 };
 
-/** Does this literal read as SQL DDL rather than a message or a path? */
-const SQL_DDL_RE = /\b(?:ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b/i;
+/**
+ * Does this literal read as migration SQL rather than a message or a path? The two
+ * data-moving forms count, since they decide whether a later DROP loses anything.
+ */
+const SQL_DDL_RE = /\b(?:INSERT\s+INTO\b[\s\S]*\bSELECT|UPDATE\b[\s\S]*\bSET\b[\s\S]*=|ALTER\s+TABLE|CREATE\s+(?:UNIQUE\s+)?INDEX|CREATE\s+TABLE|DROP\s+TABLE|TRUNCATE)\b/i;
 
 /** Destructive schema-builder methods (knex, objection). */
 const BUILDER_CALL_RE =

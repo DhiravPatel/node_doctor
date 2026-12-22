@@ -17,6 +17,7 @@ import type { AstNode } from "./types.ts";
 import type { ScopeResolver } from "./scope.ts";
 import { walk, collectDescendants } from "./walk.ts";
 import { getMethodName, isFunctionLike } from "./ast.ts";
+import { importUses } from "./import-use.ts";
 import { summarizeEffects, type EffectSummary } from "./effects.ts";
 import { SYNC_IO_METHODS } from "./signals.ts";
 import { computeInterproceduralTaint, collectTaintedSinkSites } from "./interprocedural-taint.ts";
@@ -35,6 +36,8 @@ export interface ModuleFacts {
   exportedFunctions: Map<string, AstNode>;
   /** import local name → { source specifier, imported name ("default"/"*"/name) }. */
   imports: Map<string, { source: string; imported: string }>;
+  /** Imports TypeScript erases: every name is used only as a type, or not at all. */
+  erasedImports: Set<string>;
 }
 
 export interface ReachableEffect {
@@ -126,6 +129,10 @@ export const collectModuleFacts = (
     }
   }
 
+  // JavaScript keeps every import; only TypeScript drops the unused ones.
+  const uses = /\.[cm]?tsx?$/i.test(filePath) ? importUses(program, new Set(imports.keys())) : null;
+  const erasedImports = new Set(uses ? [...imports.keys()].filter((name) => (uses.get(name) ?? "type") === "type") : []);
+
   return {
     filePath,
     normalizedFilePath,
@@ -135,6 +142,7 @@ export const collectModuleFacts = (
     localFunctions,
     exportedFunctions,
     imports,
+    erasedImports,
   };
 };
 
@@ -325,10 +333,25 @@ export const buildProjectGraph = (
     return edges;
   };
 
+  /** The imports that still exist when the program runs — only these can form a cycle. */
+  const runtimeEdges = (): Map<string, Set<string>> => {
+    const edges = new Map<string, Set<string>>();
+    for (const facts of modules.values()) {
+      const targets = new Set<string>();
+      for (const [name, { source }] of facts.imports) {
+        if (facts.erasedImports.has(name)) continue;
+        const t = resolveModule(source, facts.filePath, modules, workspacePackages);
+        if (t && t.filePath !== facts.filePath) targets.add(t.filePath);
+      }
+      edges.set(facts.filePath, targets);
+    }
+    return edges;
+  };
+
   let cycleEdgesCache: Map<string, Set<string>> | null = null;
   const cycleEdges = (): Map<string, Set<string>> => {
     if (cycleEdgesCache) return cycleEdgesCache;
-    const edges = importEdges();
+    const edges = runtimeEdges();
     const reachableFrom = (start: string): Set<string> => {
       const seen = new Set<string>();
       const stack = [...(edges.get(start) ?? [])];

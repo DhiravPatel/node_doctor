@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { containsOwnAwait, isFunctionLike } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { containsOwnAwait, isFunctionLike, staticMemberPath } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -20,7 +20,9 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * Also silent where `async` is not the author's to drop: a callback, object
  * member or typed binding fills a signature someone else wrote (Next's
  * `async headers()`, an awaited `beforeEach`), a `"use server"` action must be
- * async, and a body that throws would start throwing synchronously.
+ * async, a function handed over by name (`return { closeFunction }`,
+ * `onClick={handleNext}`) or exported to Next as a page or route fills one too, and
+ * a body that throws would start throwing synchronously.
  *
  * Silent, too, under an explicit `Promise<T>` return type: the author declared a
  * promise-returning API, and dropping `async` would not compile without also
@@ -97,6 +99,46 @@ const fillsForeignContract = (fn: AstNode): boolean => {
   }
 };
 
+/** Functions Next.js calls and awaits by name. */
+const NEXT_DATA_FUNCTIONS = /^(?:getServerSideProps|getStaticProps|getStaticPaths|getInitialProps|generateMetadata|generateStaticParams)$/;
+const NEXT_ENTRY_PATH = /(?:^|\/)(?:pages|app)\/.*\.[jt]sx?$/;
+
+/** The name this function is declared under, when it has one of its own. */
+const declaredId = (fn: AstNode): AstNode | null => {
+  if (fn.type === "FunctionDeclaration") return (fn.id as AstNode | null) ?? null;
+  const parent = fn.parent as AstNode | undefined;
+  return parent?.type === "VariableDeclarator" && parent.id?.type === "Identifier" ? (parent.id as AstNode) : null;
+};
+
+/** `module.exports = { fn }` publishes the function; it fills nobody's signature. */
+const isOwnExports = (object: AstNode): boolean => {
+  const parent = object.parent as AstNode | undefined;
+  return parent?.type === "AssignmentExpression" && staticMemberPath(parent.left as AstNode) === "module.exports";
+};
+
+/** Is the function passed somewhere as a value, to be called by code we cannot see? */
+const isHandedOver = (fn: AstNode, ctx: DiagnosticContext): boolean => {
+  const id = declaredId(fn);
+  if (!id) return false;
+  const binding = ctx.scope.getBinding(String(id.name), id);
+  return (
+    findDescendant(ctx.program, (n) => {
+      if (n.type !== "Identifier" || n === id || n.name !== id.name) return false;
+      const parent = n.parent as AstNode | undefined;
+      const handed =
+        (parent?.type === "Property" && parent.value === n && parent.parent?.type === "ObjectExpression" && !isOwnExports(parent.parent)) ||
+        parent?.type === "JSXExpressionContainer" ||
+        ((parent?.type === "CallExpression" || parent?.type === "NewExpression") && parent.callee !== n);
+      return handed && ctx.scope.getBinding(String(n.name), n) === binding;
+    }) !== null
+  );
+};
+
+const isNextEntry = (fn: AstNode, ctx: DiagnosticContext): boolean => {
+  if (NEXT_DATA_FUNCTIONS.test(String(declaredId(fn)?.name ?? ""))) return true;
+  return fn.parent?.type === "ExportDefaultDeclaration" && NEXT_ENTRY_PATH.test(ctx.normalizedFilePath);
+};
+
 export const noDeadAsync = defineDiagnostic({
   id: "no-dead-async",
   title: "async function with no await",
@@ -124,6 +166,8 @@ export const noDeadAsync = defineDiagnostic({
         const arg = ret.argument as AstNode | null;
         if (arg && !SYNC_RETURN_TYPES.has(arg.type)) return;
       }
+
+      if (isNextEntry(node, ctx) || isHandedOver(node, ctx)) return;
 
       ctx.report(node, "`async` function never awaits — the keyword only wraps the result in an extra promise and misleads readers.");
     };

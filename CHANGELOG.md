@@ -11,6 +11,50 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: SQL injection through a project's own query helper
+
+`no-sql-template-interpolation` knew four method names (`query`, `execute`, `raw`,
+`unsafe`) and did not follow SQL built up with `+=`. One corpus app with well over
+a thousand lines of concatenated SQL had **no** findings. The rule now finds 625
+more sites, in 4 projects.
+
+- **Query wrappers** are covered: `common.execQuery(sql)`, `runQuery(sql)`, `getClickhouseData({ rawQuery })`, `db.prepare(sql)`, sqlite's `all`/`get`/`run`.
+- **SQL held in a variable** is followed through `+=`, `sql = sql + …` and branches. A variable reused for a second query does not blame the first query's input.
+- **The bar is higher than for a driver's own method.** The text must start as a SQL statement, and a piece must be the caller's own text by a path with no gap. A value that went through an unknown function, a number cast, an allowlist, a pattern check or a schema is not reported. `typeof x === "string"` does not count as a check.
+- The message names the value: `` `data["id"]` comes straight from the request and is joined into the SQL that `execQuery` runs ``.
+
+### Accuracy: JWT, pagination and import cycles
+
+On the same corpus, 62 findings on correct code are gone: **3,692 to 3,630**.
+
+```
+require-jwt-algorithms-allowlist   22 →   0
+require-pagination-limit          240 → 214
+no-unbounded-promise-all          796 → 786
+no-circular-imports               256 → 252
+```
+
+- **`require-jwt-algorithms-allowlist`** is silent when the key is plainly a shared secret. Forged tokens were run against jsonwebtoken 8.5.1 and 9.0.2: with a secret, `none` and `RS256` tokens are both rejected, so there is nothing to confuse. The attack that does work, a public key without its PEM header, still fires, and the message now describes it.
+- **`no-circular-imports`** ignores imports TypeScript erases (used only as types, or not at all) and says when a cycle is dangerous. An import read while the module loads can stop the app from starting; one used only inside functions loads fine today. It used to claim the first for both. Types in a decorated class count as read, because `emitDecoratorMetadata` emits them.
+- **`require-pagination-limit`** recognises an owner reached with `?.` (`userId: req.session?.user.id`), a filter held in a constant, `...(id ? { id } : { userId })`, and one account's rows (`user: { email }`). It is silent on a project's own `findMany({ orgId })` method.
+- **`no-unbounded-promise-all`** is silent on signing AWS URLs, which happens in the process. Supabase's `createSignedUrl` and Google Cloud's `file.getSignedUrl()` still fire.
+
+### Accuracy: migrations that keep their data
+
+On the same corpus, 108 findings on correct code are gone and 2 missed drops are
+found: **3,798 to 3,692**.
+
+```
+no-dead-async                        251 → 175
+migration-destructive-without-guard   96 →  68
+no-hardcoded-secret-literal           71 →  69
+```
+
+- **`migration-destructive-without-guard`** is silent when an earlier statement copied the data: a table rebuild (`INSERT INTO new SELECT … FROM old`, then `DROP TABLE old`) or a value moved to another column. A copy with a filter, after the drop, or of something else still fires. A table that only the rollback creates is no longer mistaken for a temporary one.
+- **Every migration rule** can now read a name with an interpolated prefix (`"${prefix}user"`). It used to come out empty.
+- **`no-dead-async`** is silent on a function handed to other code by name (`return { closeFunction }`, `onClick={handleNext}`, `consume(queue, onMessage)`) and on the functions, pages and routes Next.js calls.
+- **`no-hardcoded-secret-literal`** is silent on an `example` inside an API-documentation decorator.
+
 ### Accuracy: claims checked against the real thing
 
 Two rules stated something about MySQL and Express that is not true. Both were

@@ -262,7 +262,7 @@ const AUTH_SECTIONS: readonly GatedSection[] = [
     heading: "Auth — jsonwebtoken",
     bullets: (caps) => [
       `\`jwt.verify(token, secret, { algorithms: ["HS256"] })\` for **any** authorization decision. \`jwt.decode\` only base64-decodes — it checks no signature, so a caller can mint whatever payload it likes.${cite(caps, "no-jwt-decode-as-verify")}`,
-      `Always pass an explicit \`algorithms\` allowlist to \`verify\`; without it the token's own \`alg\` header picks the verifier. Never accept \`"none"\`.${cite(caps, "require-jwt-algorithms-allowlist", "no-jwt-none-algorithm")}`,
+      `Always pass an explicit \`algorithms\` allowlist to \`verify\`; without it the library guesses from the key, and an unrecognised public key becomes an HMAC secret. Never accept \`"none"\`.${cite(caps, "require-jwt-algorithms-allowlist", "no-jwt-none-algorithm")}`,
       `Always \`jwt.sign(payload, secret, { expiresIn: "15m" })\`. A token with no expiry is a permanent credential that no logout can revoke.${cite(caps, "jwt-missing-expiration")}`,
       `Read the secret from an env var validated at boot and fail fast if it is missing. \`process.env.JWT_SECRET || "dev-secret"\` ships the fallback to production.${cite(caps, "secret-in-env-fallback", "no-hardcoded-secret-literal")}`,
       `A JWT is signed, not encrypted — nothing secret goes in the payload.`,

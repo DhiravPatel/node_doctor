@@ -2,6 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { Binding } from "../../core/scope.ts";
 import { constInitializer } from "../../core/scope.ts";
+import { isRawRequestData } from "../../core/request-data.ts";
 import { collectDescendants, walk } from "../../core/walk.ts";
 import {
   getMethodName,
@@ -52,6 +53,18 @@ import {
  *
  * A query built into a `const` first (`const sql = "… " + req.body.email`) is
  * followed one step, and reported only when caller-controlled input reaches it.
+ *
+ * ## Query wrappers and SQL built up with `+=`
+ *
+ * Most codebases run SQL through a helper of their own: `common.execQuery(sql)`,
+ * `runQuery(sql)`, `getClickhouseData({ rawQuery })`, `db.prepare(sql)`. A method
+ * name proves little there, so three things must hold together: the text starts as
+ * a SQL statement, the call is named like one that runs SQL, and a piece is the
+ * caller's own text by a path with no gap in it (`isRawRequestData`). A value that
+ * went through an unknown function, a number cast or a check is not reported.
+ *
+ * ❌ let sql = "UPDATE t SET a = 1"; sql += " WHERE id = '" + req.body.id + "'"; common.execQuery(sql);
+ * ✅ common.execQuery("SELECT * FROM t WHERE id = '" + common.escape(req.body.id) + "'");
  *
  * ✅ db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
  * ✅ db.query(`ALTER TABLE ${quoteIdent(name)} OWNER TO app`);
@@ -348,6 +361,71 @@ const isDefinedElsewhere = (call: AstNode, ctx: DiagnosticContext): boolean => {
 /** Enough for clause → clauses array → spread sub-array → column constant. */
 const MAX_HOPS = 5;
 
+/** Calls that run SQL: sqlite's `all/get/run/each/prepare`, and any wrapper named for a query. */
+const RUNS_SQL_RE = /^(?:all|get|run|each|prepare|exec|execute|unsafe|raw|\w*(?:query|sql)|(?:exec|execute|run|raw|query|get)\w*)$/i;
+const ONLY_TEXT_RE = /^(?:log|print|debug|trace|format|build|parse|explain|highlight|escape|normali[sz]e|validate|prepareRange)/i;
+const STATEMENT_RE = /^\s*(?:select\s[\s\S]*\bfrom\b|insert\s+(?:or\s+\w+\s+)?into\s|replace\s+into\s|update\s+\S+[\s\S]*\bset\b|delete\s+from\s|with\s+\w+\s+as\s*\()/i;
+const SQL_OPTION_KEYS = ["query", "sql", "text", "rawQuery"];
+
+/** The nearest list of statements around a node. */
+const blockOf = (n: AstNode): AstNode | null => {
+  let at = n.parent as AstNode | null | undefined;
+  while (at && at.type !== "BlockStatement" && at.type !== "Program" && at.type !== "SwitchCase") at = at.parent as AstNode | null | undefined;
+  return at ?? null;
+};
+
+const isInside = (n: AstNode, ancestor: AstNode | null): boolean => {
+  for (let at: AstNode | null | undefined = n; at; at = at.parent as AstNode | null | undefined) if (at === ancestor) return true;
+  return false;
+};
+
+/**
+ * The values that make up a SQL variable when `use` runs: `let sql = "…"` plus each
+ * `sql += …`. A plain `sql = …` that always runs before `use` discards what came
+ * before it, so one reused variable does not blame an earlier query's input.
+ */
+const sqlPieces = (raw: AstNode, use: AstNode, ctx: DiagnosticContext): AstNode[] => {
+  if (raw.type !== "Identifier") return [raw];
+  const binding = ctx.scope.resolveIdentifier(raw);
+  if (!binding || !["const", "let", "var"].includes(binding.kind)) return [];
+  let pieces: AstNode[] = [];
+  for (const value of writesTo(binding, ctx).filter((w) => w.start < use.start).sort((a, b) => a.start - b.start)) {
+    const write = value.parent as AstNode | undefined;
+    const replaces = write?.type === "VariableDeclarator" || (write?.type === "AssignmentExpression" && write.operator === "=");
+    // `sql = sql + "…"` extends it.
+    const extendsItself = value.type === "BinaryExpression" && interpolatedParts(value).some((p) => p.type === "Identifier" && p.name === raw.name);
+    if (replaces && !extendsItself && isInside(use, blockOf(value))) pieces = [];
+    pieces.push(value);
+  }
+  return pieces;
+};
+
+/** The SQL a wrapper is given: its first argument, or `{ rawQuery: sql }`. */
+const sqlArgument = (call: AstNode): AstNode | null => {
+  const first = (call.arguments as AstNode[])[0];
+  if (first?.type !== "ObjectExpression") return first ?? null;
+  for (const key of SQL_OPTION_KEYS) {
+    const value = getPropertyValue(first, key);
+    if (value) return value;
+  }
+  return null;
+};
+
+/** The caller's own text, joined into a statement that this call runs. */
+const injectedPart = (call: AstNode, name: string, ctx: DiagnosticContext): AstNode | null => {
+  if (!RUNS_SQL_RE.test(name) || ONLY_TEXT_RE.test(name)) return null;
+  const sql = sqlArgument(call);
+  if (!sql) return null;
+  const pieces = sqlPieces(sql, call, ctx);
+  if (pieces.length === 0 || !STATEMENT_RE.test(pieces.map(staticText).join(" "))) return null;
+  for (const piece of pieces) {
+    if (!hasInterpolation(piece) && piece.type !== "BinaryExpression") continue;
+    const found = interpolatedParts(piece).find((p) => !isInert(p, ctx, MAX_HOPS) && isRawRequestData(p, ctx, writesTo));
+    if (found) return found;
+  }
+  return null;
+};
+
 const MIGRATION_PATH_RE = /(^|\/)migrations?\//i;
 
 export const noSqlTemplateInterpolation = defineDiagnostic({
@@ -358,43 +436,58 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
   tags: ["db", "injection"],
   recommendation:
     "Use parameter binding: `db.query('SELECT ... WHERE id = $1', [id])`, Prisma's tagged `$queryRaw` template, or the query builder. Interpolation loses the data/grammar boundary before the driver sees it.",
-  create: (ctx) => ({
-    CallExpression: (node) => {
-      const method = getMethodName(node);
-      if (!method) return;
+  create: (ctx) => {
+    /** A driver's own method, given the interpolated string directly. True when reported. */
+    const checkDriverCall = (node: AstNode, method: string): boolean => {
       const isRaw = RAW_SINKS.has(method);
       const isAmbiguous = AMBIGUOUS_SINKS.has(method);
-      if (!isRaw && !isAmbiguous) return;
+      if (!isRaw && !isAmbiguous) return false;
 
       const passed = (node.arguments as AstNode[])[0];
-      if (!passed) return;
+      if (!passed) return false;
       const built = passed.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(passed)) : null;
       const arg0 = built ?? passed;
-      if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return;
+      if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return false;
 
       // For ambiguous sinks, require the string to actually look like SQL.
-      if (isAmbiguous && !SQL_KEYWORD_RE.test(staticText(arg0))) return;
+      if (isAmbiguous && !SQL_KEYWORD_RE.test(staticText(arg0))) return false;
 
       // Inert pieces cannot carry data whatever their provenance: a placeholder
       // list built from a tainted array discards every element.
       const parts = interpolatedParts(arg0);
       const bound = (node.arguments as AstNode[]).slice(1);
       const isSafe = (p: AstNode): boolean => isInert(p, ctx, MAX_HOPS) || travelsWithItsParams(p, bound, ctx);
-      if (parts.length > 0 && parts.every(isSafe)) return;
+      if (parts.length > 0 && parts.every(isSafe)) return false;
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
       if (built) {
         // Judge only the pieces that can carry data: a tainted `ids` array that
         // became a placeholder list does not taint the query beside it.
         const carriers = parts.filter((p) => !isSafe(p));
-        if (!carriers.some((p) => looksCallerControlled(p, ctx.taintedBindings))) return;
+        if (!carriers.some((p) => looksCallerControlled(p, ctx.taintedBindings))) return false;
       }
-      if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return;
+      if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return false;
       ctx.report(
         passed,
         tainted
           ? "SQL is built from caller-controlled input via interpolation — this is SQL injection."
           : "SQL built by string interpolation instead of parameter binding — the data/grammar boundary is lost before the driver sees it.",
       );
-    },
-  }),
+      return true;
+    };
+
+    return {
+      CallExpression: (node) => {
+        const method = getMethodName(node);
+        if (method && checkDriverCall(node, method)) return;
+        const name = method ?? (node.callee?.type === "Identifier" ? String(node.callee.name) : null);
+        const part = name ? injectedPart(node, name, ctx) : null;
+        if (!part) return;
+        const text = ctx.sourceText.slice(part.start, part.end).replace(/\s+/g, " ");
+        ctx.report(
+          (node.arguments as AstNode[])[0]!,
+          `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes straight from the request and is joined into the SQL that \`${name}\` runs — this is SQL injection.`,
+        );
+      },
+    };
+  },
 });
