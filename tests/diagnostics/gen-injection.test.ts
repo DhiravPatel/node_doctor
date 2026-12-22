@@ -193,3 +193,74 @@ describe("no-ssrf-unvalidated-url", () => {
     );
   });
 });
+
+/**
+ * Corpus-measured precision (945 findings before, in 6 projects). Each silent
+ * case is a shape that was reported as "SQL injection" at error severity while
+ * being the correct, parameterized or escaped form; each firing case is the
+ * genuinely unsafe neighbour that must keep firing.
+ */
+describe("no-sql-template-interpolation: interpolation that cannot carry data", () => {
+  const R = "no-sql-template-interpolation";
+  const H = (b: string): string =>
+    `app.post("/x", async (req, res) => { const ids = req.body.ids; const kotIds = req.body.kots; ${b} });`;
+
+  test("silent: a placeholder list parameterizes a variable-length IN — even from a tainted array", () => {
+    expectSilent(R, H("await M.query('DELETE FROM h WHERE k IN (' + kotIds.map(() => '?').join(',') + ') AND r = ?', [...kotIds, 1]);"));
+    expectSilent(R, H("const placeholders = ids.map(() => '?').join(','); await pool.execute(`SELECT id FROM r WHERE id IN (${placeholders})`, ids);"));
+    expectSilent(R, H("await db.query(`SELECT * FROM t WHERE id IN (${ids.map((_, i) => `$${i + 1}`).join(', ')})`, ids);"));
+    expectSilent(R, H("await db.query(`SELECT * FROM t WHERE id IN (${Array(ids.length).fill('?').join(',')})`, ids);"));
+  });
+
+  test("fires: joining the VALUES, or a map that emits them, is still injection", () => {
+    expectFires(R, H("await db.query(`SELECT * FROM t WHERE id IN (${ids.join(',')})`);"));
+    expectFires(R, H("await db.query(`SELECT * FROM t WHERE id IN (${ids.map((x) => `'${x}'`).join(',')})`);"));
+  });
+
+  test("silent: escaped/quoted identifiers and values, numeric coercions, literal constants", () => {
+    expectSilent(R, `async function f(n, r) { await client.unsafe(\`ALTER TABLE public.\${quoteIdent(n)} OWNER TO \${quoteIdent(r)}\`); }`);
+    expectSilent(R, `async function f(file) { await conn.query(\`CREATE VIEW "\${file.table.replace(/"/g, '""')}" AS SELECT 1 FROM x\`); }`);
+    expectSilent(R, `async function f(v) { await pool.query("SELECT * FROM t WHERE name = " + mysql.escape(v)); }`);
+    expectSilent(R, H("await db.query(`SELECT * FROM t LIMIT ${Number(req.query.n)} OFFSET ${parseInt(req.query.o, 10)}`);"));
+    expectSilent(R, `const TABLE = "orders"; async function f() { await db.query(\`SELECT * FROM \${TABLE} WHERE 1=1\`); }`);
+  });
+
+  test("fires: a mutable binding, a parameter, or caller data is not inert", () => {
+    expectFires(R, `let T = "orders"; async function f() { await db.query(\`SELECT * FROM \${T}\`); }`);
+    expectFires(R, `async function f(t) { await connection.query(\`DELETE FROM \${t}\`); }`);
+    expectFires(R, `async function f(email) { await conn.query(\`SELECT Id FROM User WHERE Email = '\${email}'\`); }`);
+  });
+
+  test("migrations: developer-run DDL is silent, but caller data in one still fires", () => {
+    const mig = { filePath: "packages/db/src/migrations/postgresdb/1690-Migrate.ts" };
+    expectSilent(R, `async function up(q, tablePrefix) { await q.query(\`CREATE TABLE \${tablePrefix}role_scope (id int)\`); }`, mig);
+    expectFires(R, H("await db.query(`DELETE FROM t WHERE id = ${req.params.id}`);"), mig);
+  });
+});
+
+/**
+ * Corpus-measured: cal.com routes every OAuth callback's `returnTo` through
+ * `getSafeRedirectUrl(…) ?? <config path>`, and a payment-admin controller
+ * redirects to a `const back = \`/admin/…/${id}\``. All were error findings.
+ */
+describe("no-open-redirect: validated and fixed destinations reached through a binding", () => {
+  const R = "no-open-redirect";
+  const caps = { capabilities: ["node", "express"] };
+
+  test("silent: a validator call, alone or with a non-caller fallback", () => {
+    expectSilent(R, `app.get('/cb', (req, res) => { const state = decode(req.query.state); const r = getSafeRedirectUrl(state?.returnTo) ?? getInstalledAppPath({ slug: "x" }); res.redirect(r); });`, caps);
+    expectSilent(R, `app.get('/cb', (req, res) => { const state = decode(req.query.state); res.redirect(getSafeRedirectUrl(state?.onErrorReturnTo) ?? "/apps/installed"); });`, caps);
+    expectSilent(R, `app.get('/cb', (req, res) => { const next = req.query.next; res.redirect(sanitizeRedirect(next)); });`, caps);
+  });
+
+  test("silent: a fixed site path held in a const", () => {
+    expectSilent(R, `app.post('/g/:gateway/:env', (req, res) => { const { gateway, env } = req.params; const back = \`/admin/gateway-credentials/\${gateway}/\${env}\`; return res.redirect(back); });`, caps);
+  });
+
+  test("fires: raw caller data through a binding, a raw fallback, or a dynamic host", () => {
+    expectFires(R, `app.get('/cb', (req, res) => { const next = req.query.next; res.redirect(next); });`, caps);
+    expectFires(R, `app.get('/cb', (req, res) => { const to = req.query.next || "/home"; res.redirect(to); });`, caps);
+    expectFires(R, `app.get('/cb', (req, res) => { const u = getSafeRedirectUrl(req.query.a) ?? req.query.b; res.redirect(u); });`, caps);
+    expectFires(R, `app.get('/cb', (req, res) => { res.redirect(\`\${req.query.host}/x\`); });`, caps);
+  });
+});

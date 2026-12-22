@@ -426,7 +426,33 @@ const hasMachineLengthLine = (sourceText: string): boolean => {
   return head.split("\n").some((line) => line.length >= MINIFIED_LINE_LENGTH);
 };
 
+/**
+ * Compiler or bundler output that is NOT minified.
+ *
+ * A source-map reference (`//# sourceMappingURL=…`) at the end of a file is
+ * written by tsc, esbuild, rollup, rolldown, webpack and vite, and by nothing a
+ * person types. Unminified output escapes both the banner/UMD signals and the
+ * long-line test, and the directory it lands in is unpredictable (`dist-test/`,
+ * `out/main/`, `apps/extension/out/`), so path ignores cannot catch it.
+ *
+ * Measured on the 64k-file corpus: 79 files carry it and all 79 are generated —
+ * a 74,762-line esbuild test harness, electron-vite chunks, tsc output beside
+ * the `.ts` it was compiled from (every finding there a duplicate), the Prisma
+ * runtime, and copies of tinymce, jQuery and toastr. Not one is hand-written.
+ * Together they were ~203k lines of machine output inflating line counts and
+ * findings. The legacy `//@` spelling and inline `data:` maps are matched too.
+ */
+const SOURCE_MAP_TRAILER = /(?:^|\n)\/\/[#@] sourceMappingURL=\S+\s*$/;
+const SOURCE_MAP_PROBE_BYTES = 512;
+
+const hasSourceMapTrailer = (sourceText: string): boolean =>
+  SOURCE_MAP_TRAILER.test(sourceText.slice(-SOURCE_MAP_PROBE_BYTES));
+
 export const looksVendoredLibrary = (sourceText: string): boolean => {
   const head = sourceText.slice(0, VENDORED_PROBE_BYTES);
-  return VENDORED_SIGNALS.some((signal) => signal.test(head)) || hasMachineLengthLine(sourceText);
+  return (
+    VENDORED_SIGNALS.some((signal) => signal.test(head)) ||
+    hasMachineLengthLine(sourceText) ||
+    hasSourceMapTrailer(sourceText)
+  );
 };

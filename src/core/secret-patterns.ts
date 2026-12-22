@@ -20,6 +20,149 @@ export const PLACEHOLDER_RE =
 export const looksSecretLike = (v: string): boolean =>
   /[0-9]/.test(v) || /[^A-Za-z0-9]/.test(v) || v.length >= 20 || (/[a-z]/.test(v) && /[A-Z]/.test(v));
 
+/**
+ * A value that is an IDENTIFIER, not key material: words of letters only, each
+ * word single-case (or Capitalized), joined by `_ . - : /`, optionally led by a
+ * `#`/`.` (a CSS selector) or ending in `/` (a path prefix).
+ *
+ * `looksSecretLike` counts any non-alphanumeric character as entropy, so a
+ * separator alone made `'crm_integrations'`, `'SUBSCRIPTION_ACTIVATED'`,
+ * `'aiml.access_token'`, `'#cancel_password'` and `'same-origin'` look like
+ * secrets. Measured on the 64k-file corpus: 355 of 736 findings were this
+ * shape and not one of them was a credential — they were event names, header
+ * names, storage keys, permission maps, fetch options and test fixtures.
+ *
+ * A digit, a symbol outside the separators, or a mixed-case word (`myPassWord`)
+ * all disqualify, so `'Password123$'`, `'Billing@Petpooja'` and every
+ * random-looking token still reach the name check.
+ */
+export const looksLikeIdentifier = (v: string): boolean => {
+  // Written without a nested quantifier (letters and separators, no two
+  // separators adjacent, ending in a letter or `/`), so it is linear by
+  // construction rather than by argument.
+  if (!/^[#.]?[A-Za-z][A-Za-z._:/-]*$/.test(v) || /[._:/-]{2}/.test(v) || /[._:-]$/.test(v)) return false;
+  return v
+    .split(/[._\-:/#]/)
+    .filter(Boolean)
+    .every((w) => w === w.toLowerCase() || w === w.toUpperCase() || /^[A-Z][a-z]+$/.test(w));
+};
+
+/**
+ * A dotted KEY PATH — an i18n key or config path such as
+ * `'creditCards.errors.contains_secret'` or
+ * `'integrations.errorCode.token_unreadable'`: at least three segments, each
+ * letters/underscores with no digit. `looksLikeIdentifier` rejects these
+ * because a segment is camelCase; a credential never has this shape.
+ */
+export const looksLikeKeyPath = (v: string): boolean => {
+  const segments = v.split(".");
+  return segments.length >= 3 && segments.every((seg) => /^[A-Za-z][A-Za-z_]*$/.test(seg));
+};
+
+/**
+ * A letters-only value that contains the secret word its own binding is named
+ * for — `password: 'newPassword'`, `current_password: 'currentPassword'`,
+ * `apiToken: 'apiTokenField'`. That is a field naming itself (a form-field or
+ * column map), not a credential. A value with a digit or symbol never matches,
+ * so `'Password123$'` still fires.
+ */
+export const valueNamesItsBinding = (name: string, value: string): boolean => {
+  if (!/^[A-Za-z]+$/.test(value)) return false;
+  const lowered = value.toLowerCase();
+  return nameWords(name).some((w) => SECRET_WORDS.has(w) && w !== "key" && lowered.includes(w));
+};
+
+/**
+ * A provider-shaped key that announces it is fake — the shape a scanner's or
+ * redactor's own test suite is full of: `ghp_FAKEtoken…`, AWS's documented
+ * `AKIAIOSFODNN7EXAMPLE`, `xoxb-aaaaaaaaaa_`, `ghp_0123456789abcdef…`. Applied
+ * in TEST files only: in source, an "example" key is still a key-shaped string
+ * someone may later replace with a real one in place.
+ */
+export const announcesFakeKey = (v: string): boolean =>
+  /fake|example|dummy|sample|mock|test|x{4,}|(.)\1{5,}|0123456789|abcdefgh/i.test(v);
+
+/**
+ * A value that stands in for a secret rather than being one: a redaction marker
+ * (`[REDACTED]`) or a template reference resolved elsewhere
+ * (`$account.access_token`). A bcrypt hash (`$2b$10$…`) starts with a digit
+ * after the `$` and is deliberately not matched.
+ */
+export const looksLikeStandIn = (v: string): boolean =>
+  /^\[[^\]]*\]$/.test(v) ||
+  /^\$[A-Za-z_][\w.]*$/.test(v) ||
+  // A template expression resolved at runtime — n8n's `={{$credentials.password}}`,
+  // Handlebars/Mustache `{{ secrets.token }}` — names where the value comes from.
+  /^=?\{\{[^{}]*\}\}$/.test(v.trim());
+
+const nameWords = (name: string): string[] =>
+  name
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .split(/[\s._\-]+/)
+    .filter(Boolean)
+    .map((w) => w.toLowerCase());
+
+/** A trailing word that says the binding NAMES or LOCATES a credential. */
+const REFERENCE_SUFFIXES: ReadonlySet<string> = new Set([
+  "id", "ids", "name", "names", "field", "fields", "header", "headers", "label", "selector",
+  "path", "url", "uri", "param", "params", "event", "type", "column", "prefix", "suffix",
+  "storage", "cookie", "regex", "pattern", "length", "policy", "hint", "placeholder", "input",
+  "route", "endpoint", "query", "attr", "attribute", "file", "filename", "dir", "env", "var",
+  "variable", "mode", "format", "schema", "table", "collection",
+]);
+
+const SECRET_WORDS: ReadonlySet<string> = new Set([
+  "secret", "password", "passwd", "pwd", "token", "credential", "credentials", "key", "apikey",
+]);
+
+/** Words before `_KEY` that make it a storage-key NAME: `TOKEN_KEY`, `PASSWORD_KEY`. */
+const STORED_UNDER_KEY: ReadonlySet<string> = new Set(["token", "password", "passwd", "pwd", "credential", "credentials"]);
+
+/**
+ * Does this secret-shaped NAME refer to where a credential lives rather than to
+ * the credential itself? `OAUTH_TOKEN_URL`, `CRON_SECRET_HEADER`,
+ * `GMAIL_CLIENT_SECRET_ENV`, `DIALER_CALL_TOKEN_PREFIX`, `cancel_password_id`,
+ * `ACCESS_TOKEN_KEY`.
+ *
+ * `_KEY` is only a reference after token/password/credential: `SECRET_KEY`,
+ * `PRIVATE_KEY`, `API_KEY` and `ACCESS_KEY` ARE secrets and keep firing.
+ */
+export const isReferenceName = (name: string): boolean => {
+  const words = nameWords(name);
+  if (words.length < 2) return false;
+  const last = words[words.length - 1]!;
+  const head = words.slice(0, -1);
+  if (REFERENCE_SUFFIXES.has(last) && head.some((w) => SECRET_WORDS.has(w))) return true;
+  return last === "key" && STORED_UNDER_KEY.has(words[words.length - 2]!);
+};
+
+/** Markers a hand-written test fixture carries and a generated credential does not. */
+const FIXTURE_MARKER_RE =
+  /test|fake|dummy|mock|stub|example|sample|secret|token|passw|key|redact|invalid|wrong|abcd|bcde|wxyz|0123|1234|2345|9876|(.)\1{3}/i;
+
+const shannonBitsPerChar = (v: string): number => {
+  const counts = new Map<string, number>();
+  for (const ch of v) counts.set(ch, (counts.get(ch) ?? 0) + 1);
+  let bits = 0;
+  for (const n of counts.values()) {
+    const p = n / v.length;
+    bits -= p * Math.log2(p);
+  }
+  return bits;
+};
+
+/**
+ * A value that looks GENERATED — the only kind worth reporting in a test file.
+ *
+ * Test fixtures are overwhelmingly hand-written fakes (`'sk-first-1111'`,
+ * `'ACEFONE-TEST-TOKEN-0000000000wxyz'`, `'s3cr3t-value'`): 317 of the corpus
+ * findings were in test files and nearly all were this. But a real key copied
+ * into a spec is still a leak — the corpus has a 64-hex internal API key pasted
+ * into three functional specs — so tests are narrowed, not exempted.
+ */
+export const looksGeneratedCredential = (v: string): boolean =>
+  v.length >= 20 && !FIXTURE_MARKER_RE.test(v) && shannonBitsPerChar(v) >= 3.5;
+
 // Provider-shaped tokens that can appear anywhere in a line of text (with length
 // bounds so a short prefix alone doesn't match). Used for whole-file text scans.
 export const PROVIDER_KEY_INLINE_RE =

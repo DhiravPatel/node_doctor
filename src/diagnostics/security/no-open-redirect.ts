@@ -1,5 +1,5 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import {
   getMethodName,
   rootObjectName,
@@ -88,6 +88,43 @@ const destinationIsFixed = (node: AstNode | null | undefined): boolean => {
   return REDIRECT_DESTINATION_FIXED.some((re) => re.test(raw));
 };
 
+/**
+ * A call whose name says it VALIDATES the destination — `getSafeRedirectUrl`,
+ * `sanitizeRedirect`, `validateReturnTo`, `toAllowlistedUrl`. Measured: cal.com
+ * routes every OAuth callback's `returnTo` through `getSafeRedirectUrl(…)`, and
+ * each one was reported at error severity as an open redirect.
+ */
+const SANITIZER_RE = /safe|saniti[sz]|validat|allow(?:ed|list)|whitelist|trusted/i;
+
+const isSanitizerCall = (n: AstNode): boolean => {
+  if (n.type !== "CallExpression") return false;
+  const name = getMethodName(n) ?? getCalleeName(n);
+  return !!name && SANITIZER_RE.test(name.split(".").pop()!);
+};
+
+/**
+ * Can the caller steer this destination? Branches of `??`/`||`/`?:` are judged
+ * separately, and a `const` is followed to its initializer, so
+ * `getSafeRedirectUrl(state.returnTo) ?? getInstalledAppPath(config)` and
+ * `const back = \`/admin/credentials/${id}\`` are both recognized as safe.
+ */
+const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
+  if (!n) return false;
+  if (n.type === "ParenthesizedExpression") return isSteerable(n.expression, ctx, hops);
+  if (destinationIsFixed(n) || isSanitizerCall(n)) return false;
+  if (n.type === "Literal") return false;
+  if (n.type === "LogicalExpression") return isSteerable(n.left, ctx, hops) || isSteerable(n.right, ctx, hops);
+  if (n.type === "ConditionalExpression") return isSteerable(n.consequent, ctx, hops) || isSteerable(n.alternate, ctx, hops);
+  if (n.type === "Identifier" && hops > 0) {
+    const binding = ctx.scope.getBinding(n.name, n);
+    const decl = binding?.declNode;
+    if (binding?.kind === "const" && binding.initNode && decl?.parent?.type === "VariableDeclarator" && decl.parent.id === decl) {
+      return isSteerable(binding.initNode, ctx, hops - 1);
+    }
+  }
+  return looksCallerControlled(n, ctx.taintedBindings);
+};
+
 export const noOpenRedirect = defineDiagnostic({
   id: "no-open-redirect",
   title: "Redirect to a caller-controlled URL",
@@ -108,8 +145,7 @@ export const noOpenRedirect = defineDiagnostic({
       const url = args[args.length - 1];
       // A destination the caller cannot move is not a redirect vulnerability,
       // whatever the taint set says about the values interpolated after it.
-      if (destinationIsFixed(url)) return;
-      if (!looksCallerControlled(url, ctx.taintedBindings)) return;
+      if (!isSteerable(url, ctx, 3)) return;
 
       const fn = findEnclosingFunction(node);
       if (fn && hasValidationGuard(fn)) return; // dev is validating — back off

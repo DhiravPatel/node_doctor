@@ -6,3 +6,8 @@ coverage/
 .node-doctor-cache/
 *.tsbuildinfo
 /tmp/
+
+# local scratch output
+/scratch-probe/
+/current*.json
+/baseline.json

@@ -7,7 +7,7 @@ const MCP_CONFIG = `{
   "mcpServers": {
     "node-doctor": {
       "command": "npx",
-      "args": ["node-doctor", "mcp"]
+      "args": ["--yes", "@dhiravpatel/node-doctor@latest", "mcp"]
     }
   }
 }`;
@@ -17,6 +17,8 @@ const TOOLS = [
   ["node_doctor_diagnostics", "List every diagnostic with category, severity, and gating."],
   ["node_doctor_explain", "Explain one diagnostic: what it catches and the exact fix."],
   ["node_doctor_deslop", "Find unused files, exports, and dependencies."],
+  ["node_doctor_check_snippet", "Lint a code fragment before it is written to disk."],
+  ["node_doctor_scan_diff", "Report only the findings a change introduced against a baseline."],
 ];
 
 const FIX_MENU = `$ npx @dhiravpatel/node-doctor@latest fix .

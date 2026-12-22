@@ -4,7 +4,7 @@
  * capture per-directory failures instead of throwing, and aggregate a worst-of
  * health score.
  *
- *   import { diagnose } from "node-doctor";
+ *   import { diagnose } from "@dhiravpatel/node-doctor";
  *
  *   const report = await diagnose("./service");                 // single
  *   const batch  = await diagnose({ directories: ["a", "b"] }); // many

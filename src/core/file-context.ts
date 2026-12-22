@@ -6,8 +6,18 @@
 
 export type FileContext = "test" | "script" | "source";
 
+/**
+ * Test locations. Beyond `*.test.*`/`*.spec.*` and `test(s)/`, this covers the
+ * end-to-end conventions the corpus actually uses — NestJS `*.e2e-spec.ts`,
+ * `e2e/`, `playwright/`, `cypress/`, and `*.integration-test.ts`. Measured: 813
+ * findings sat in files of exactly those shapes (cal.com's e2e suite alone is
+ * hundreds of files) and were being judged as production code.
+ *
+ * Hyphenated suffixes (`-test.ts`) are deliberately NOT matched: `ab-test.ts`
+ * and `speed-test.ts` are plausible production modules.
+ */
 const TEST_PATH =
-  /(^|\/)(__tests__|__mocks__)(\/|$)|\.(test|spec)\.[cm]?[jt]sx?$|(^|\/)tests?\//i;
+  /(^|\/)(__tests__|__mocks__|__specs__|e2e|playwright|cypress)(\/|$)|\.(test|spec|e2e|e2e-spec|integration-test)\.[cm]?[jt]sx?$|(^|\/)tests?\//i;
 const SCRIPT_PATH = /(^|\/)(bin|cli|scripts?)\//i;
 const CLI_FILE = /(^|\/)cli\.[cm]?[jt]s$/i;
 
@@ -25,7 +35,14 @@ export const classifyFileContext = (normalizedPath: string, sourceText: string):
  * explicit — only diagnostics that are genuinely noise-not-defect in that role.
  */
 const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
-  test: new Set(["no-console-log-in-committed-code"]),
+  test: new Set([
+    "no-console-log-in-committed-code",
+    // A fixture mints a unique idempotency/cache key per test ON PURPOSE, so
+    // runs do not collide. Measured: 486 of 534 corpus findings were exactly this.
+    "no-nondeterministic-stable-key",
+    // Fixture setup creates rows one by one; there is no request to slow down.
+    "no-query-in-loop",
+  ]),
   script: new Set(["no-console-log-in-committed-code"]),
   source: new Set<string>(),
 };

@@ -7,7 +7,7 @@
  * transport Claude Desktop, Cursor, and other MCP clients speak. Register it once:
  *
  *   { "mcpServers": { "node-doctor": { "command": "npx",
- *       "args": ["node-doctor", "mcp"] } } }
+ *       "args": ["--yes", "@dhiravpatel/node-doctor@latest", "mcp"] } } }
  *
  * The dispatch (`handleMessage`) is pure and unit-tested; `startMcpServer` wires
  * it to stdin/stdout (newline-delimited JSON-RPC). Nothing but protocol messages

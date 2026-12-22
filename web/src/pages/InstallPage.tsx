@@ -227,7 +227,7 @@ const digest = createHash("md5").update(input).digest("hex");`}</code>
             <dl className="faq">
               <dt>“command not found: node-doctor”</dt>
               <dd>
-                You installed it locally rather than globally. Use <code>npx node-doctor .</code>{" "}
+                You installed it locally rather than globally. Use <code>npx @dhiravpatel/node-doctor .</code>{" "}
                 inside the project, or add it as an npm script (step&nbsp;2).
               </dd>
               <dt>It found nothing on a project I know has problems</dt>

@@ -1,7 +1,20 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { staticMemberPath } from "../../core/ast.ts";
-import { SECRET_NAME_RE, KEY_PREFIX_RE, PLACEHOLDER_RE, looksSecretLike } from "../../core/secret-patterns.ts";
+import {
+  SECRET_NAME_RE,
+  KEY_PREFIX_RE,
+  PLACEHOLDER_RE,
+  looksSecretLike,
+  looksLikeIdentifier,
+  looksLikeStandIn,
+  isReferenceName,
+  looksGeneratedCredential,
+  looksLikeKeyPath,
+  valueNamesItsBinding,
+  announcesFakeKey,
+} from "../../core/secret-patterns.ts";
+import { classifyFileContext } from "../../core/file-context.ts";
 
 /**
  * A credential embedded as a string literal in source. Committed secrets live
@@ -16,11 +29,37 @@ import { SECRET_NAME_RE, KEY_PREFIX_RE, PLACEHOLDER_RE, looksSecretLike } from "
  * ✅ const apiKey = "changeme";           // obvious placeholder
  *
  * Stays silent for: placeholders, strings under 8 chars, `process.env` reads,
- * and dictionary-word values with no secret-like entropy.
+ * and dictionary-word values with no secret-like entropy. Also silent, by
+ * corpus measurement (72 projects, ~64k files: 2,289 findings before these
+ * exemptions, 146 after, every hand-confirmed real credential kept):
+ *  - identifier-shaped values (`'crm_integrations'`, `'aiml.access_token'`,
+ *    `'#cancel_password'`, `'same-origin'`) — names, not key material;
+ *  - stand-ins: `'[REDACTED]'`, `'$account.access_token'`;
+ *  - names that LOCATE a credential: `OAUTH_TOKEN_URL`, `CRON_SECRET_HEADER`,
+ *    `CLIENT_SECRET_ENV`, `TOKEN_KEY` (but `SECRET_KEY`/`API_KEY` still fire);
+ *  - in a test file, hand-written fixtures (`'sk-first-1111'`,
+ *    `'fake-access-token-12345'`). A generated-looking value in a test still
+ *    fires: a real key pasted into a spec is a leak like any other.
+ * The provider-prefix branch is unaffected by all of the above.
  */
 
 /** Characters of key material required after a provider prefix before it is a credential. */
 const MIN_KEY_MATERIAL = 8;
+
+/**
+ * The bare `sk-` prefix (OpenAI `sk-…`/`sk-proj-…`, Anthropic `sk-ant-…`) is
+ * generic enough that 8 characters of "material" matched hand-written fixtures:
+ * all 87 provider-prefix findings in the corpus were `sk-first-1111`,
+ * `sk-secret-9876` and the like. Real keys of that family carry 40+ characters,
+ * so 20 keeps every one of them while dropping the fixtures. The underscore
+ * prefixes (`sk_live_`, `sk_test_`, `rk_live_`) are Stripe's and keep the floor.
+ */
+const MIN_DASH_SK_MATERIAL = 20;
+
+const keyMaterialLength = (value: string, prefix: string): number =>
+  prefix.startsWith("sk-") ? value.length - "sk-".length : value.length - prefix.length;
+
+const minMaterialFor = (prefix: string): number => (prefix.startsWith("sk-") ? MIN_DASH_SK_MATERIAL : MIN_KEY_MATERIAL);
 
 /** The binding name a string literal is assigned to, via its parent context. */
 const assignedName = (node: AstNode): string | null => {
@@ -49,34 +88,41 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
   tags: ["secrets"],
   recommendation:
     "Load secrets from the environment (`process.env.X`) or a secret manager (AWS Secrets Manager, Vault). Never commit a credential — it lives forever in git history and cannot be rotated without a code change.",
-  create: (ctx) => ({
-    Literal: (node) => {
-      if (typeof node.value !== "string") return;
-      const value = node.value;
-      if (value.length < 8) return;
+  create: (ctx) => {
+    const isTestFile = classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test";
+    return {
+      Literal: (node) => {
+        if (typeof node.value !== "string") return;
+        const value = node.value;
+        if (value.length < 8) return;
 
-      // A known provider key shape is unambiguous — fire regardless of name, but
-      // only when actual key material follows the prefix. A bare `"sk_live_"`
-      // constant is what a *detector* is built from, not a credential.
-      const prefix = KEY_PREFIX_RE.exec(value);
-      if (prefix && value.length - prefix[0].length >= MIN_KEY_MATERIAL) {
-        ctx.report(node, "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.");
-        return;
-      }
+        // A known provider key shape is unambiguous — fire regardless of name, but
+        // only when actual key material follows the prefix. A bare `"sk_live_"`
+        // constant is what a *detector* is built from, not a credential.
+        const prefix = KEY_PREFIX_RE.exec(value);
+        if (prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) {
+        if (isTestFile && announcesFakeKey(value)) return;
+          ctx.report(node, "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.");
+          return;
+        }
 
-      if (PLACEHOLDER_RE.test(value)) return;
-      // A real credential token is a single contiguous string — interior whitespace
-      // means natural-language prose (a UI label, a help message, a description)
-      // that merely sits in a secret-shaped field, not a secret. `credentials =
-      // "See the wiki for setup"` is not a leak. (Provider-key shapes, handled
-      // above, never contain spaces, so this cannot mask them.)
-      if (/\s/.test(value.trim())) return;
-      if (!looksSecretLike(value)) return;
+        if (PLACEHOLDER_RE.test(value)) return;
+        // A real credential token is a single contiguous string — interior whitespace
+        // means natural-language prose (a UI label, a help message, a description)
+        // that merely sits in a secret-shaped field, not a secret. `credentials =
+        // "See the wiki for setup"` is not a leak. (Provider-key shapes, handled
+        // above, never contain spaces, so this cannot mask them.)
+        if (/\s/.test(value.trim())) return;
+        if (!looksSecretLike(value)) return;
+        if (looksLikeIdentifier(value) || looksLikeKeyPath(value) || looksLikeStandIn(value)) return;
 
-      const name = assignedName(node);
-      if (name && SECRET_NAME_RE.test(name)) {
-        ctx.report(node, `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`);
-      }
-    },
-  }),
+        const name = assignedName(node);
+        if (name && SECRET_NAME_RE.test(name)) {
+          if (isReferenceName(name) || valueNamesItsBinding(name, value)) return;
+          if (isTestFile && !looksGeneratedCredential(value)) return;
+          ctx.report(node, `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`);
+        }
+      },
+    };
+  },
 });

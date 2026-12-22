@@ -48,8 +48,8 @@ npx @dhiravpatel/node-doctor@latest . --json       # machine-readable report
 Typical output on a codebase that needs help:
 
 ```
-  node.doctor v0.1.0  checkout-service
-  148 files · 21,904 lines · 50/62 diagnostics active
+  node.doctor v1.0.1  checkout-service
+  148 files · 21,904 lines · 122/200 diagnostics active
   detected: typescript esm express prisma jsonwebtoken
 
   ██████░░░░░░░░░░░░░░░░░░░░░░░░  21/100  critical
@@ -200,11 +200,11 @@ Typical output on a codebase that needs help:
 
 | Category | Focus | Score weight | Count |
 | --- | --- | --- | --- |
-| **Security** | Injection, secrets, auth, deserialization, GraphQL/gRPC + AI-feature security, committed-secret + IaC/container/CI scan | 2.0 | 54 |
-| **Reliability** | Crashes, hangs, lifecycle, runtime portability, deploy config, migrations, env drift | 1.5 | 28 |
-| **Bugs** | Logic errors, wrong results, dead routes | 1.5 | 10 |
-| **Performance** | Event-loop stalls, N+1, AI cost | 1.0 | 11 |
-| **Maintainability** | Structure, hygiene, dead code, complexity, deprecated APIs | 0.5 | 10 |
+| **Security** | Injection, secrets, auth, deserialization, GraphQL/gRPC + AI-feature security, committed-secret + IaC/container/CI scan | 2.0 | 75 |
+| **Reliability** | Crashes, hangs, lifecycle, runtime portability, deploy config, migrations, env drift | 1.5 | 49 |
+| **Bugs** | Logic errors, wrong results, dead routes | 1.5 | 47 |
+| **Performance** | Event-loop stalls, N+1, AI cost | 1.0 | 13 |
+| **Maintainability** | Structure, hygiene, dead code, complexity, deprecated APIs | 0.5 | 16 |
 
 Run `node-doctor diagnostics` for the full catalog with gating.
 
@@ -364,7 +364,7 @@ npx @dhiravpatel/node-doctor@latest mcp             # …or run as an MCP server
 ```
 
 ```json
-{ "mcpServers": { "node-doctor": { "command": "npx", "args": ["node-doctor", "mcp"] } } }
+{ "mcpServers": { "node-doctor": { "command": "npx", "args": ["--yes", "@dhiravpatel/node-doctor@latest", "mcp"] } } }
 ```
 
 Six MCP tools: `scan`, `scan_diff`, `diagnostics`, `explain`, `deslop`, and **`check_snippet`** —
@@ -377,7 +377,7 @@ ruleset hash, config hash) so a CI result is reproducible and explainable.
 ## Programmatic API
 
 ```js
-import { diagnose } from "node-doctor";
+import { diagnose } from "@dhiravpatel/node-doctor";
 
 const report = await diagnose("./service");                  // one project
 console.log(report.score.score, report.score.label, report.findings.length);
@@ -389,8 +389,8 @@ console.log(batch.ok, batch.score.score);                    // worst-of aggrega
 Exports include `diagnose`, `scanProject`, `scanWorkspaces`, `lintSource`,
 `computeDelta`, `calculateScore`, `renderReport`/`renderReportMarkdown`,
 `runDeslop`, `runTextScan`, `DIAGNOSTICS`, and `DIAGNOSTICS_BY_ID`. node.doctor
-also ships as an **ESLint plugin** (`node-doctor/eslint`) and an **oxlint plugin**
-(`node-doctor/oxlint`) — both re-run the same engine over file-scope diagnostics.
+also ships as an **ESLint plugin** (`@dhiravpatel/node-doctor/eslint`) and an **oxlint plugin**
+(`@dhiravpatel/node-doctor/oxlint`) — both re-run the same engine over file-scope diagnostics.
 
 ## Requirements
 

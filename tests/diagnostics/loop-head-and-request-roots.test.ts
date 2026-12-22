@@ -19,6 +19,7 @@ import { lintSource } from "../../src/core/scan.ts";
 import { aiCallInLoop } from "../../src/diagnostics/ai/ai-call-in-loop.ts";
 import { noQueryInLoop } from "../../src/diagnostics/db/no-query-in-loop.ts";
 import { noPromptInjection } from "../../src/diagnostics/ai/no-prompt-injection.ts";
+import { noSqlTemplateInterpolation } from "../../src/diagnostics/security/no-sql-template-interpolation.ts";
 
 const CAPS = new Set(["node", "esm", "typescript", "ai", "prisma"]);
 const findings = (source: string, rules: unknown[]) =>
@@ -103,6 +104,44 @@ describe("a locally-declared request-root NAME is not caller data", () => {
     fires(`${SDK}export async function f(context: string) { return generateText({ model, prompt: \`Summarize: \${context}\` }); }`, [
       noPromptInjection,
     ]);
+  });
+});
+
+describe("a `context` parameter TYPED as a migration context is not a request", () => {
+  // n8n's migrations are `async up(context: MigrationContext)`; every
+  // `tablePrefix` destructured from it read as caller data, so dozens of DDL
+  // statements were reported as SQL injection.
+  const SQL = [noSqlTemplateInterpolation];
+  const tainted = (source: string): number =>
+    findings(source, SQL).filter((f) => /caller-controlled/.test(f.message)).length;
+
+  test("migration- and seeder-typed parameters do not taint", () => {
+    assert.equal(
+      tainted(
+        `export class M { async up(context: MigrationContext) { const { queryRunner, tablePrefix } = context; await queryRunner.query(\`DROP TABLE "\${tablePrefix}webhook"\`); } }`,
+      ),
+      0,
+    );
+    assert.equal(
+      tainted(
+        `export async function up(ctx: Knex.MigrationContext) { await ctx.db.query(\`DELETE FROM \${ctx.prefix}t\`); }`,
+      ),
+      0,
+    );
+    assert.equal(
+      tainted(`export async function run(ctx: SeederContext) { await ctx.db.query(\`DELETE FROM \${ctx.prefix}t\`); }`),
+      0,
+    );
+  });
+
+  test("request-carrying context types, and untyped parameters, still taint", () => {
+    for (const type of ["Context", "HttpContext", "ExecutionContext", "Koa.Context", ""]) {
+      const param = type ? `ctx: ${type}` : "ctx";
+      assert.ok(
+        tainted(`export async function h(${param}) { await db.query(\`SELECT * FROM t WHERE id = \${ctx.query.id}\`); }`) > 0,
+        `expected taint through (${param})`,
+      );
+    }
   });
 });
 
@@ -254,6 +293,28 @@ describe("looksVendoredLibrary", () => {
     ]) {
       assert.equal(looksVendoredLibrary(source), false, source.slice(0, 40));
     }
+  });
+
+  test("a trailing source-map reference marks unminified compiler or bundler output", async () => {
+    const { looksVendoredLibrary } = await import("../../src/core/config.ts");
+    // esbuild test harness (no banner, no UMD, no long line — 74k lines in the corpus).
+    assert.ok(looksVendoredLibrary(`var __create = Object.create;\nvar x = 1;\n//# sourceMappingURL=harness.js.map\n`));
+    // tsc output beside its .ts source, comments preserved.
+    assert.ok(looksVendoredLibrary(`"use strict";\n// Talks to the CLI.\nexports.run = run;\n//# sourceMappingURL=client.js.map`));
+    // Inline and legacy spellings.
+    assert.ok(looksVendoredLibrary(`var a=1;\n//# sourceMappingURL=data:application/json;base64,eyJ2IjozfQ==`));
+    assert.ok(looksVendoredLibrary(`var a=1;\n//@ sourceMappingURL=a.js.map`));
+  });
+
+  test("a source-map mention that is not the trailer does not exclude a file", async () => {
+    const { looksVendoredLibrary } = await import("../../src/core/config.ts");
+    // A tool that WRITES source maps mentions the directive in its own code.
+    const source = `const trailer = "//# sourceMappingURL=" + name;\nexport const emit = () => trailer;\n`;
+    assert.equal(looksVendoredLibrary(source), false);
+    const deep = `// see //# sourceMappingURL=x.map\n${"const y = 2;\n".repeat(200)}`;
+    assert.equal(looksVendoredLibrary(deep), false);
+    // The directive inside a string on the LAST line is still not a trailer.
+    assert.equal(looksVendoredLibrary(`export const TRAILER = "//# sourceMappingURL=out.js.map"`), false);
   });
 
   test("only the head of the file is inspected", async () => {

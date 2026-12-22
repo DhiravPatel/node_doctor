@@ -20,6 +20,18 @@ describe("classifyFileContext", () => {
     assert.equal(classifyFileContext("src/user.test.ts", "x"), "test");
     assert.equal(classifyFileContext("src/__tests__/user.ts", "x"), "test");
     assert.equal(classifyFileContext("tests/user.ts", "x"), "test");
+    // End-to-end conventions measured in the corpus.
+    assert.equal(classifyFileContext("apps/api/src/bookings.controller.e2e-spec.ts", "x"), "test");
+    assert.equal(classifyFileContext("apps/web/playwright/fixtures/users.ts", "x"), "test");
+    assert.equal(classifyFileContext("apps/web/playwright/login.e2e.ts", "x"), "test");
+    assert.equal(classifyFileContext("src/e2e/checkout.ts", "x"), "test");
+    assert.equal(classifyFileContext("cypress/support/commands.js", "x"), "test");
+    assert.equal(classifyFileContext("src/insights/service.integration-test.ts", "x"), "test");
+    // Hyphenated look-alikes are production modules, not tests.
+    assert.equal(classifyFileContext("src/features/ab-test.ts", "x"), "source");
+    assert.equal(classifyFileContext("src/net/speed-test.ts", "x"), "source");
+    assert.equal(classifyFileContext("src/payments/stripe.integration.ts", "x"), "source");
+    assert.equal(classifyFileContext("src/e2ee/crypto.ts", "x"), "source");
     assert.equal(classifyFileContext("bin/cli.ts", "x"), "script");
     assert.equal(classifyFileContext("scripts/build.ts", "x"), "script");
     assert.equal(classifyFileContext("deploy.ts", "#!/usr/bin/env node\n"), "script");

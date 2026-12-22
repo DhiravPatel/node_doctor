@@ -6,7 +6,7 @@
  *
  * Usage (.oxlintrc.json → plugins, or the JS plugin loader):
  *
- *   import nodeDoctor from "node-doctor/oxlint";
+ *   import nodeDoctor from "@dhiravpatel/node-doctor/oxlint";
  *   // plugin object: { meta: { name: "node-doctor" }, rules }
  *
  * Constraint: project-scope (Phase B, cross-file) and text-scan (secrets)

@@ -11,6 +11,52 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: false positives cut by a quarter, measured on 72 real projects
+
+Every default-on rule was run over a local corpus of 72 Node.js backends and
+open-source projects (~64k files, 13.6M analyzed lines). The noisiest rules were
+then sampled and hand-classified. Each fix below came from that classification
+and has valid and invalid tests. Findings fell from **15,224 to about 11,330**
+(a rescan of n8n after the last two fixes removed another 125). Every real
+credential, injection and N+1 confirmed by hand still fires.
+
+```
+no-hardcoded-secret-literal          2289 → 146   (then 61 fewer in n8n)
+no-sql-template-interpolation         945 → 200   (then 64 fewer in n8n)
+no-nondeterministic-stable-key        712 →  40
+no-query-in-loop                      510 → 421
+migration-destructive-without-guard   126 →  96
+no-open-redirect                       94 →  33
+```
+
+- **`no-hardcoded-secret-literal`** stays silent on:
+  - identifier-shaped values (`'crm_integrations'`, `'#cancel_password'`) and dotted key paths;
+  - stand-ins: `[REDACTED]`, `$account.token`, n8n `={{$credentials.password}}`, `{{ secrets.x }}`;
+  - names that locate a credential rather than hold one (`OAUTH_TOKEN_URL`, `CRON_SECRET_HEADER`, `TOKEN_KEY`). `SECRET_KEY` and `API_KEY` still fire;
+  - values that just spell the binding's name.
+
+  In test files, hand-written fixtures are silent, but a high-entropy generated key still fires. A bare `sk-` prefix now needs at least 20 characters of key material.
+- **`no-sql-template-interpolation`** is silent when every interpolation is inert:
+  - a placeholder list (`ids.map(() => "?").join()`);
+  - an escape call;
+  - a numeric value (`Number(x)`, `.length`, `Math.*`);
+  - a `const` bound to one of those.
+
+  An untainted query under `migrations/` is also silent.
+- **Taint roots:** a `ctx`/`context` parameter typed as a migration or seeder context (`up(context: MigrationContext)`) is no longer request data. `Context`, `HttpContext` and `ExecutionContext` still are. This change affects every injection rule. On n8n it removed only migration findings.
+- **`no-nondeterministic-stable-key`** ignores random ids in the record passed to `new Model({...})`, `new app.Model({...})` or `.create/.insert/.save(...)`. Those ids are stored once, not re-derived. The rule is also relaxed in test files.
+- **`no-query-in-loop`** stays silent when:
+  - the query runs at most once (followed by `return`, `throw` or `break`);
+  - the loop is a stride or batch loop;
+  - the query is paginated (`limit`/`offset`/`skip`/`take`, cursors, SQL `LIMIT … OFFSET`);
+  - a `for` loop's query never reads the counter.
+
+  A query in a loop's test or update expression still fires. The rule is also relaxed in test files.
+- **`no-open-redirect`** treats sanitizer calls (`safeRedirect`, `validateUrl`, allowlists) and literal fallbacks as safe. It judges each branch of `??`, `||` and `?:` separately.
+- **`migration-destructive-without-guard`** allows `DROP COLUMN` of a column added, renamed or changed earlier in the same migration, or with a scratch name.
+- **File classification:** `e2e/`, `playwright/`, `cypress/`, `__specs__/`, `.e2e.`, `.e2e-spec.` and `.integration-test.` count as tests. A generated file ending in a `sourceMappingURL` trailer counts as vendored (79 of 79 such corpus files were build output).
+- **Docs:** the README, website and adapter docs now use the scoped package name `@dhiravpatel/node-doctor`. A new drift test keeps README counts and package references in sync with the registry.
+
 ### Code review: the scoped scan failed open, in every direction
 
 An audit built one real repository per scenario and ran the review path against

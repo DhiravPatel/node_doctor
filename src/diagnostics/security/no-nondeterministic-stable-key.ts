@@ -48,6 +48,10 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ hmac.update(userId + ":" + amount);           // stable payload
  * ✅ cache.set(`m:${Math.floor(Date.now()/6e4)}`, v); // time bucket — silent
  * ✅ const token = crypto.randomUUID();             // a token SHOULD be random
+ * ✅ await Contact.create({ idempotencyKey: randomUUID() }) // unique-index sentinel on a row
+ *
+ * Relaxed in test files (see `core/file-context.ts`): 486 of the 534 corpus
+ * findings were fixtures minting deliberately unique keys per test.
  */
 
 // Nondeterministic (random) call sources, matched by fully-static callee path.
@@ -138,6 +142,66 @@ const isHashObject = (receiver: AstNode | null | undefined, ctx: DiagnosticConte
   return false;
 };
 
+/**
+ * Methods that PERSIST the object passed as their first argument — an ORM/ODM
+ * create, an insert, a save.
+ */
+const PERSIST_METHODS = new Set([
+  "create",
+  "createMany",
+  "insert",
+  "insertMany",
+  "insertOne",
+  "save",
+  "upsert",
+  "firstOrCreate",
+  "updateOrCreate",
+  "createOrUpdate",
+]);
+
+/**
+ * Is `obj` (an ObjectExpression) the RECORD being persisted — the first argument
+ * of `new Model({...})` or `.create/.insert/...({...})`, directly or as an
+ * element of the array a bulk method takes?
+ *
+ * A random value in a record's idempotency column is the documented way to
+ * satisfy a unique index on rows that have no natural dedupe key. Measured: every
+ * non-test corpus site of this shape carried that intent, one in so many words
+ * ("idempotencyKey has a sparse-unique index … every contact needs a genuinely
+ * unique value here"). The defect this rule exists for — a key that must
+ * reproduce across RETRIES of one request — lives in request options
+ * (`stripe.charges.create(params, { idempotencyKey })`, the SECOND argument)
+ * or a header, and both keep firing.
+ */
+const isPersistedRecord = (obj: AstNode | null | undefined): boolean => {
+  if (!obj || obj.type !== "ObjectExpression") return false;
+  let holder: AstNode | null | undefined = obj.parent;
+  let arg: AstNode = obj;
+  if (holder?.type === "ArrayExpression") {
+    arg = holder;
+    holder = holder.parent;
+  }
+  if (!holder) return false;
+  const first = ((holder.arguments as AstNode[] | undefined) ?? [])[0];
+  if (first !== arg) return false;
+  if (holder.type === "NewExpression") {
+    // `new CrmContact({…})` or through a namespace, `new app.CrmContact({…})`.
+    const callee = holder.callee as AstNode | undefined;
+    const ctorName =
+      callee?.type === "Identifier"
+        ? callee.name
+        : callee?.type === "MemberExpression" && !callee.computed && callee.property?.type === "Identifier"
+          ? callee.property.name
+          : null;
+    return !!ctorName && /^[A-Z]/.test(ctorName);
+  }
+  if (holder.type === "CallExpression") {
+    const method = getMethodName(holder);
+    return !!method && PERSIST_METHODS.has(method);
+  }
+  return false;
+};
+
 /** The receiver object of a member call, or null. */
 const callReceiverNode = (node: AstNode): AstNode | null => {
   const callee = unwrapChain(node.callee);
@@ -197,6 +261,7 @@ export const noNondeterministicStableKey = defineDiagnostic({
         if (!name || !STABLE_KEY_PROPS.has(name)) return;
         const value = node.value as AstNode | undefined;
         if (!value) return;
+        if (isPersistedRecord(node.parent)) return;
         const src = findNondet(value, ctx);
         if (src) report(src, `the \`${name}\` value`);
       },

@@ -21,8 +21,11 @@ import {
  * silent everywhere the intent is already explicit.
  *
  * Silent on: anything inside a down/rollback section (that is a down migration's
- * whole purpose), DROP INDEX (rebuildable from the schema), and temp/scratch
- * tables the same migration created.
+ * whole purpose), DROP INDEX (rebuildable from the schema), temp/scratch
+ * tables the same migration created, and columns it introduced EARLIER in the
+ * same migration (the rename-copy-drop swap) or that are named as scratch
+ * (`tmp_*`, `*_tmp`). A drop that precedes a re-add of the same name is a
+ * replacement and still fires.
  *
  * ❌ ALTER TABLE users DROP COLUMN legacy_email;
  * ✅ -- Down
@@ -39,6 +42,19 @@ const TRUNCATE_RE = /\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([^\s;(,]*)/gi;
 const CREATE_TABLE_RE =
   /\bCREATE\s+(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP\s+|TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(;]+)/gi;
 const ALTER_TABLE_RE = /^\s*ALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?([^\s(;]+)/i;
+
+/**
+ * Statements that INTRODUCE a column. A column this migration added, or renamed
+ * an existing column to, holds nothing the migration did not just put there —
+ * the classic swap is `RENAME COLUMN type TO type_old; ADD COLUMN type …;
+ * UPDATE … SET type = type_old; DROP COLUMN type_old`, and n8n's key migration
+ * is `CHANGE tagId tmp_tagId int; … DROP COLUMN tmp_tagId`. Both were reported
+ * as unrecoverable data loss. `ADD CONSTRAINT/INDEX/KEY/…` are not columns.
+ */
+const ADD_COLUMN_RE =
+  /\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!(?:CONSTRAINT|INDEX|KEY|UNIQUE|PRIMARY|FOREIGN|CHECK|FULLTEXT|SPATIAL|PARTITION)\b)([^\s;(,]+)/gi;
+const RENAME_COLUMN_RE = /\bRENAME\s+COLUMN\s+[^\s;]+\s+TO\s+([^\s;,]+)/gi;
+const CHANGE_COLUMN_RE = /\bCHANGE\s+(?:COLUMN\s+)?[^\s;]+\s+([^\s;,]+)/gi;
 
 /** Names that read as scratch storage rather than a durable table. */
 const SCRATCH_NAME_RE = /^(?:tmp|temp)[_.]|_(?:tmp|temp)$|^pg_temp\b/i;
@@ -86,6 +102,33 @@ export const migrationDestructiveWithoutGuard = defineTextDiagnostic({
     const isScratch = (name: string): boolean =>
       name.length === 0 ? false : SCRATCH_NAME_RE.test(name) || createdHere.has(name);
 
+    // Columns this migration introduces, keyed `table.column` (or `.column` when
+    // the table is not statically known), with the offset they appear at — a
+    // column dropped BEFORE it is re-added is a replacement and loses data.
+    const introduced = new Map<string, number>();
+    for (const unit of file.units) {
+      for (const stmt of splitStatements(unit.text)) {
+        const alter = ALTER_TABLE_RE.exec(stmt.text);
+        const table = alter ? normalizeIdentifier(alter[1]!) : "";
+        for (const source of [ADD_COLUMN_RE, RENAME_COLUMN_RE, CHANGE_COLUMN_RE]) {
+          const re = new RegExp(source.source, source.flags);
+          let m: RegExpExecArray | null;
+          while ((m = re.exec(stmt.text)) !== null) {
+            const column = normalizeIdentifier(m[1] ?? "");
+            if (!column) continue;
+            const offset = unit.base + stmt.start + m.index;
+            for (const key of [`${table}.${column}`, `.${column}`]) {
+              if (!introduced.has(key)) introduced.set(key, offset);
+            }
+          }
+        }
+      }
+    }
+    const introducedBefore = (table: string, column: string, offset: number): boolean => {
+      const at = introduced.get(table ? `${table}.${column}` : `.${column}`);
+      return at !== undefined && at < offset;
+    };
+
     for (const unit of file.units) {
       for (const stmt of splitStatements(unit.text)) {
         const at = (index: number): number => unit.base + stmt.start + index;
@@ -120,6 +163,7 @@ export const migrationDestructiveWithoutGuard = defineTextDiagnostic({
         const dropColumn = new RegExp(DROP_COLUMN_RE.source, DROP_COLUMN_RE.flags);
         while ((m = dropColumn.exec(stmt.text)) !== null) {
           const name = normalizeIdentifier(m[1] ?? "");
+          if (name && (SCRATCH_NAME_RE.test(name) || introducedBefore(target, name, at(m.index)))) continue;
           const label = target && name ? `\`${target}.${name}\`` : name ? `\`${name}\`` : "(name not statically known)";
           report(
             at(m.index),

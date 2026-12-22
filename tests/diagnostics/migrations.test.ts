@@ -28,6 +28,45 @@ const NOT_NULL = "migration-add-not-null-without-default";
 const FK = "migration-missing-index-on-foreign-key";
 
 describe("migration-destructive-without-guard", () => {
+  // Corpus-measured: the rename-copy-drop swap and temp-column migrations were
+  // reported as unrecoverable data loss (cal.com, n8n).
+  test("SILENT on the rename-copy-drop swap: the dropped column was renamed to earlier", async () => {
+    const sql = [
+      'ALTER TABLE "EventTypeCustomInput" RENAME COLUMN "type" TO "type_old";',
+      'ALTER TABLE "EventTypeCustomInput" ADD COLUMN "type" "Kind";',
+      'UPDATE "EventTypeCustomInput" SET "type" = CAST("type_old"::text AS "Kind");',
+      'ALTER TABLE "EventTypeCustomInput" DROP COLUMN "type_old";',
+      "",
+    ].join("\n");
+    assert.deepEqual(await scan("prisma/migrations/2021_enum/migration.sql", sql), []);
+  });
+
+  test("SILENT on a column introduced by MySQL CHANGE or ADD earlier in the migration", async () => {
+    const sql = [
+      "ALTER TABLE workflows_tags CHANGE tagId tmp_tagId int NOT NULL;",
+      "ALTER TABLE workflows_tags ADD COLUMN backfill_marker int;",
+      "ALTER TABLE workflows_tags DROP COLUMN tmp_tagId;",
+      "ALTER TABLE workflows_tags DROP COLUMN backfill_marker;",
+      "",
+    ].join("\n");
+    assert.deepEqual(await scan("migrations/001_x.sql", sql), []);
+  });
+
+  test("still fires when the drop PRECEDES a re-add of the same name — a replacement loses data", async () => {
+    const sql = "ALTER TABLE users DROP COLUMN status;\nALTER TABLE users ADD COLUMN status text;\n";
+    assert.deepEqual(await scan("migrations/001_x.sql", sql), [DESTRUCTIVE]);
+  });
+
+  test("still fires when a same-named column was introduced on a DIFFERENT table", async () => {
+    const sql = "ALTER TABLE a ADD COLUMN legacy int;\nALTER TABLE b DROP COLUMN legacy;\n";
+    assert.deepEqual(await scan("migrations/001_x.sql", sql), [DESTRUCTIVE]);
+  });
+
+  test("ADD CONSTRAINT / ADD INDEX do not introduce a column", async () => {
+    const sql = "ALTER TABLE users ADD CONSTRAINT legacy_email UNIQUE (email);\nALTER TABLE users DROP COLUMN legacy_email;\n";
+    assert.deepEqual(await scan("migrations/001_x.sql", sql), [DESTRUCTIVE]);
+  });
+
   test("fires on DROP TABLE in an up migration", async () => {
     assert.deepEqual(await scan("migrations/001_x.sql", "DROP TABLE users;\n"), [DESTRUCTIVE]);
   });

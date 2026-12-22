@@ -35,6 +35,31 @@ import type { Binding, ScopeResolver } from "./scope.ts";
 
 const MAX_ROUNDS = 6;
 
+/**
+ * A parameter whose TypeScript annotation names a MIGRATION or SEEDER context —
+ * `async up(context: MigrationContext)` — is the migration runner's own object,
+ * not a request. n8n's migrations take exactly that parameter, so every
+ * `tablePrefix` destructured from it was "caller-controlled" and dozens of DDL
+ * statements were reported as SQL injection. Deliberately narrow: Nest's
+ * `ExecutionContext`, Hono's `Context` and Adonis's `HttpContext` DO carry a
+ * request, so the check names the non-request kinds rather than guessing the
+ * request ones.
+ */
+const NON_REQUEST_CONTEXT_TYPE_RE = /Migration|Seeder?(?:Context|Args|Options)?$/;
+
+const isTypedAsNonRequest = (declNode: AstNode | null | undefined): boolean => {
+  const annotation = declNode?.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  if (annotation?.type !== "TSTypeReference") return false;
+  const typeName = annotation.typeName as AstNode | undefined;
+  const name =
+    typeName?.type === "Identifier"
+      ? typeName.name
+      : typeName?.type === "TSQualifiedName"
+        ? typeName.right?.name
+        : null;
+  return typeof name === "string" && NON_REQUEST_CONTEXT_TYPE_RE.test(name);
+};
+
 const patternNames = (
   pattern: AstNode | null | undefined,
   out: [AstNode, string][],
@@ -121,7 +146,7 @@ export class TaintSet implements TaintLookup {
   private isRequestRoot(binding: Binding | null, name: string): boolean {
     if (!REQUEST_ROOTS.has(name)) return false;
     if (!binding) return true; // ambient `req`/`ctx` — nothing declares it here
-    return binding.kind === "param";
+    return binding.kind === "param" && !isTypedAsNonRequest(binding.declNode);
   }
 
   /** Is this Identifier NODE a read of a caller-controlled binding? */

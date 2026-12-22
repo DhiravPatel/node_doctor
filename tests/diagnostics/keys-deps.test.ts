@@ -10,21 +10,21 @@ import { noNondeterministicStableKey } from "../../src/diagnostics/security/no-n
  * after wiring.
  */
 const CAPS = new Set(["node", "esm", "typescript", "express"]);
-const findings = (src: string): string[] => {
+const findings = (src: string, filePath = "test.ts"): string[] => {
   const { findings: f } = lintSource({
-    filePath: "test.ts",
+    filePath,
     sourceText: src,
     diagnostics: [noNondeterministicStableKey],
     capabilities: CAPS,
   });
   return f.map((x) => x.message);
 };
-const fires = (src: string): void => {
-  const f = findings(src);
+const fires = (src: string, opts: { filePath?: string } = {}): void => {
+  const f = findings(src, opts.filePath);
   assert.ok(f.length > 0, `expected FIRE, got 0 on:\n${src}`);
 };
-const silent = (src: string): void => {
-  const f = findings(src);
+const silent = (src: string, opts: { filePath?: string } = {}): void => {
+  const f = findings(src, opts.filePath);
   assert.equal(f.length, 0, `expected SILENT, got ${f.length}:\n${f.join("\n")}\n--- src ---\n${src}`);
 };
 
@@ -146,5 +146,27 @@ describe("no-nondeterministic-stable-key", () => {
 
   test("static etag SILENT", () => {
     silent(`res.etag = '"' + contentHash + '"';`);
+  });
+  // Corpus-measured (534 findings, 486 in tests, the rest DB-row sentinels).
+  test("random idempotencyKey in a persisted RECORD SILENT — a unique-index sentinel", () => {
+    silent(`await new CrmContact({ organizationId, idempotencyKey: randomUUID() }).save();`);
+    silent(`await new app.CrmContact({ organizationId, idempotencyKey: randomUUID() }).save();`);
+    silent(`await Deal.create({ title, idempotencyKey: crypto.randomUUID() });`);
+    silent(`await Lead.createMany([{ name, idempotencyKey: crypto.randomUUID() }]);`);
+    silent(`await db.table("deals").insert({ title, idempotencyKey: crypto.randomUUID() });`);
+  });
+
+  test("random idempotencyKey in REQUEST OPTIONS still FIRES — the retry defect", () => {
+    fires(`await stripe.charges.create({ amount }, { idempotencyKey: crypto.randomUUID() });`);
+    fires(`await client.post(url, body, { idempotencyKey: crypto.randomUUID() });`);
+    // A lower-case constructor is not a model.
+    fires(`const r = new request({ idempotencyKey: crypto.randomUUID() });`);
+  });
+
+  test("relaxed in test files: fixtures mint unique keys on purpose", () => {
+    const src = "const opts = { idempotencyKey: crypto.randomUUID(), amount: 10 };";
+    silent(src, { filePath: "tests/functional/lead_retry.spec.ts" });
+    silent(src, { filePath: "src/payments.test.ts" });
+    fires(src, { filePath: "src/payments.ts" });
   });
 });
