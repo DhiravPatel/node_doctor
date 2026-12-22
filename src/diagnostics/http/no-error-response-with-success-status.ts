@@ -228,6 +228,9 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         // A string or template body is a page, not an API error envelope.
         if (payload.type === "Literal" && typeof payload.value === "string") return;
         if (payload.type === "TemplateLiteral") return;
+        // So is a rendered view: `res.send(await view.render("form", { error }))`.
+        const body = payload.type === "AwaitExpression" ? (payload.argument as AstNode) : payload;
+        if (body.type === "CallExpression" && /^render/.test(getMethodName(body) ?? "")) return;
 
         const { failed, graphql } = declaresFailure(payload);
         if (!failed || graphql) return;

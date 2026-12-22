@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getStaticStringValue, getObjectProperty, isLiteralTrue, staticMemberPath } from "../../core/ast.ts";
+import { getMethodName, getStaticStringValue, getObjectProperty, staticMemberPath } from "../../core/ast.ts";
 
 /**
  * A session/auth cookie set without the `httpOnly` and `secure` flags. Without
@@ -12,9 +12,12 @@ import { getMethodName, getStaticStringValue, getObjectProperty, isLiteralTrue, 
  * ❌ res.cookie("jwt", token, { maxAge: 3600000 });   // no httpOnly/secure
  * ✅ res.cookie("session", id, { httpOnly: true, secure: true, sameSite: "lax" });
  *
- * Fires when: the cookie name literal is session/auth-shaped and both flags are
- * not set. Stays silent when both `httpOnly: true` and `secure: true` are present,
- * or the options object is not an inspectable literal.
+ * ✅ res.cookie("jwt", token, { httpOnly: true, secure: process.env.NODE_ENV === "production" });
+ *
+ * Fires when: the cookie name literal is session/auth-shaped and a flag is absent
+ * or switched off. A flag set to an expression (`secure: isProduction`) is a
+ * decision the author made, so it counts as set. Stays silent when the options are
+ * not an inspectable literal, or spread in from elsewhere.
  */
 
 const AUTH_COOKIE_RE = /session|token|auth|sid|jwt/i;
@@ -48,6 +51,14 @@ const setsOnAResponse = (node: AstNode): boolean => {
   return last !== undefined && RESPONSE_RECEIVERS.has(last);
 };
 
+/** Is the flag given a value other than a literal off? */
+const isFlagSet = (options: AstNode, name: string): boolean => {
+  const value = getObjectProperty(options, name)?.value as AstNode | undefined;
+  if (!value) return false;
+  if (value.type === "Identifier" && value.name === "undefined") return false;
+  return !(value.type === "Literal" && !value.value);
+};
+
 export const requireSecureCookieFlags = defineDiagnostic({
   id: "require-secure-cookie-flags",
   title: "Cookie set without secure/httpOnly flags",
@@ -58,7 +69,8 @@ export const requireSecureCookieFlags = defineDiagnostic({
     "Set `{ httpOnly: true, secure: true, sameSite: 'lax' }` on auth cookies. `httpOnly` blocks JavaScript from reading the session (XSS theft) and `secure` keeps it off plaintext HTTP.",
   create: (ctx) => ({
     CallExpression: (node) => {
-      if (getMethodName(node) !== "cookie") return;
+      const method = getMethodName(node);
+      if (method !== "cookie" && method !== "setCookie") return;
       // A cookie READ cannot be missing a flag — see `setsOnAResponse`.
       if (!setsOnAResponse(node)) return;
       const args = (node.arguments as AstNode[]) ?? [];
@@ -71,6 +83,8 @@ export const requireSecureCookieFlags = defineDiagnostic({
 
       // No options object → both flags are missing.
       if (!options) {
+        // AdonisJS fills both flags from `config/app.ts` when none are passed.
+        if (ctx.hasCapability("adonis")) return;
         ctx.report(node, `Auth cookie \`${name}\` is set with no options — it lacks \`httpOnly\` and \`secure\`, so it is exposed to XSS theft and plaintext capture.`);
         return;
       }
@@ -78,8 +92,14 @@ export const requireSecureCookieFlags = defineDiagnostic({
       // Only reason about an inspectable object literal; a variable → stay silent.
       if (options.type !== "ObjectExpression") return;
 
-      const hasHttpOnly = isLiteralTrue(getObjectProperty(options, "httpOnly")?.value);
-      const hasSecure = isLiteralTrue(getObjectProperty(options, "secure")?.value);
+      if (((options.properties as AstNode[]) ?? []).some((p) => p.type === "SpreadElement")) return;
+
+      // AdonisJS merges these options over the defaults, so an absent flag is not off.
+      const adonis = ctx.hasCapability("adonis");
+      const isOn = (name: string): boolean =>
+        isFlagSet(options, name) || (adonis && getObjectProperty(options, name) === null);
+      const hasHttpOnly = isOn("httpOnly");
+      const hasSecure = isOn("secure");
       if (!hasHttpOnly || !hasSecure) {
         const missing = [!hasHttpOnly && "httpOnly", !hasSecure && "secure"].filter(Boolean).join(" and ");
         ctx.report(node, `Auth cookie \`${name}\` is missing \`${missing}\` — set both to protect it from XSS theft and plaintext capture.`);

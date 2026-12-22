@@ -8,6 +8,8 @@ import {
   isFunctionLike,
 } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 
 /**
  * CORS configured to reflect any origin while also sending credentials.
@@ -16,6 +18,7 @@ import { findDescendant } from "../../core/walk.ts";
  * request from *any* attacker page and lets it read the response.
  *
  * ❌ app.use(cors({ origin: true, credentials: true }));
+ * ❌ defineConfig({ origin: true, credentials: true });   // @adonisjs/cors
  * ✅ app.use(cors({ origin: ["https://app.example.com"], credentials: true }));
  */
 
@@ -46,6 +49,25 @@ const originFnAlwaysAllows = (fn: AstNode): boolean => {
   );
 };
 
+const isLiteralFalse = (node: AstNode | null | undefined): boolean =>
+  node?.type === "Literal" && node.value === false;
+
+/** Is `name` a named import of `source` in this file? */
+const importsFrom = (program: AstNode, name: string, source: string): boolean =>
+  ((program.body as AstNode[]) ?? []).some(
+    (stmt) =>
+      stmt.type === "ImportDeclaration" &&
+      stmt.source?.value === source &&
+      ((stmt.specifiers as AstNode[]) ?? []).some((s) => s.local?.name === name),
+  );
+
+/** The options literal, written in place or held in a `const`. */
+const resolveOptions = (node: AstNode | null | undefined, scope: ScopeResolver): AstNode | null => {
+  const value =
+    node?.type === "Identifier" ? constInitializer(scope.getBinding(String(node.name), node)) : node;
+  return value?.type === "ObjectExpression" ? value : null;
+};
+
 export const corsCredentialsReflect = defineDiagnostic({
   id: "cors-credentials-reflect",
   title: "CORS reflects any origin with credentials enabled",
@@ -54,28 +76,58 @@ export const corsCredentialsReflect = defineDiagnostic({
   tags: ["cors", "auth"],
   recommendation:
     "Do not combine `credentials: true` with a reflected origin. Use an explicit allowlist (`origin: ['https://app.example.com']`) or a validating function that only calls back `true` for known origins.",
-  create: (ctx) => ({
-    CallExpression: (node) => {
-      if (getCalleeName(node) !== "cors" && getMethodName(node) !== "cors") return;
-      const opts = (node.arguments as AstNode[])[0];
-      if (!opts || opts.type !== "ObjectExpression") return;
+  create: (ctx) => {
+    const adonisDefineConfig = importsFrom(ctx.program, "defineConfig", "@adonisjs/cors");
 
+    const check = (anchor: AstNode, raw: AstNode | null | undefined, adonis: boolean): void => {
+      const opts = resolveOptions(raw, ctx.scope);
+      if (!opts) return;
       if (!isLiteralTrue(getPropertyValue(opts, "credentials"))) return;
+      if (adonis && isLiteralFalse(getPropertyValue(opts, "enabled"))) return;
 
       const origin = getPropertyValue(opts, "origin");
       if (!origin) return;
 
-      let reflects = false;
-      if (isLiteralTrue(origin)) reflects = true;
-      else if (origin.type === "Literal" && origin.value === "*") reflects = true;
-      else if (isFunctionLike(origin) && originFnAlwaysAllows(origin)) reflects = true;
-
-      if (reflects) {
+      // AdonisJS turns `*` into the caller's origin when credentials are on. The
+      // `cors` package sends a literal `*`, which browsers refuse.
+      if (origin.type === "Literal" && origin.value === "*" && !adonis) {
         ctx.report(
-          node,
-          "CORS reflects the caller's origin (`origin: true`/`*`/always-allow) while `credentials: true` — any site can send the victim's cookies and read the response.",
+          anchor,
+          "CORS allows `*` with `credentials: true`. Browsers refuse that pair, so signed-in requests fail, and the usual quick fix (`origin: true`) opens the API to every site. List the origins you trust.",
         );
+        return;
       }
-    },
-  }),
+      const reflects =
+        isLiteralTrue(origin) ||
+        (origin.type === "Literal" && origin.value === "*") ||
+        (isFunctionLike(origin) && originFnAlwaysAllows(origin));
+      if (!reflects) return;
+      ctx.report(
+        anchor,
+        "CORS reflects the caller's origin (`origin: true`/`*`/always-allow) while `credentials: true` — any site can send the victim's cookies and read the response.",
+      );
+    };
+
+    return {
+      CallExpression: (node) => {
+        const args = (node.arguments as AstNode[]) ?? [];
+        const callee = getCalleeName(node);
+        const method = getMethodName(node);
+        if (callee === "cors" || method === "cors" || method === "enableCors") return check(node, args[0], false);
+        if (callee === "defineConfig" && adonisDefineConfig) return check(node, args[0], true);
+        // Fastify: `app.register(cors, { … })`.
+        if (method === "register" && args[0]?.type === "Identifier" && /^(fastify)?cors$/i.test(String(args[0].name))) {
+          check(node, args[1], false);
+        }
+      },
+      // Socket.IO: `new Server(http, { cors: { … } })`.
+      NewExpression: (node) => {
+        const callee = getCalleeName(node);
+        if (callee !== "Server" && callee !== "SocketIOServer") return;
+        for (const arg of (node.arguments as AstNode[]) ?? []) {
+          if (arg.type === "ObjectExpression") check(node, getPropertyValue(arg, "cors"), false);
+        }
+      },
+    };
+  },
 });

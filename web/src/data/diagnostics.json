@@ -1,8 +1,8 @@
 {
   "generatedFrom": "node.doctor registry",
   "total": 200,
-  "defaultOn": 149,
-  "optIn": 51,
+  "defaultOn": 148,
+  "optIn": 52,
   "byCategory": {
     "Performance": 13,
     "Security": 75,
@@ -1534,7 +1534,7 @@
     },
     {
       "id": "no-missing-body-size-limit",
-      "title": "Body parser without a size limit",
+      "title": "Body parser without an explicit size limit",
       "category": "Reliability",
       "severity": "warn",
       "scope": "file",
@@ -1547,8 +1547,8 @@
       ],
       "requiresAny": [],
       "disabledWhen": [],
-      "optIn": false,
-      "recommendation": "Pass an explicit cap: `express.json({ limit: '1mb' })` (or the size your API actually needs). An unbounded body parser buffers the whole request in memory and is a denial-of-service / OOM vector."
+      "optIn": true,
+      "recommendation": "Pass an explicit cap: `express.json({ limit: '1mb' })` (or the size your API actually needs). Without one the default of 100kb applies and larger requests get a 413."
     },
     {
       "id": "no-missing-catch-on-async-iife",

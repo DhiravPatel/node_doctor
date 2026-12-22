@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { enclosingFunctionName, findEnclosingFunction, getCalleeName } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getCalleeName, isShortLivedAceCommand } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 import { isModuleScopePosition } from "../../core/request-path.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
@@ -25,7 +27,11 @@ import { collectDescendants } from "../../core/walk.ts";
  *
  * A cache can only grow as far as its key space. When the key type is a union of
  * literals, an enum, or a class (a DI container keyed by constructor), or every
- * write uses a literal key, the number of entries is fixed by the code.
+ * write uses a literal key, the number of entries is fixed by the code. A locale, a
+ * currency or a table name is the same in practice: an app has a few dozen.
+ *
+ * ✅ formatters.set(`${locale}|${currency}`, new Intl.NumberFormat(locale));
+ * ✅ columns.set(this.tableName, names);
  */
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
@@ -79,6 +85,24 @@ const keyTypeOf = (declarator: AstNode): AstNode | null => {
 const isLiteralKey = (arg: AstNode | undefined): boolean =>
   arg?.type === "Literal" || (arg?.type === "TemplateLiteral" && (arg.expressions as AstNode[]).length === 0);
 
+/** Names whose values an app has a few dozen of, however many requests it serves. */
+const SMALL_KEY_RE = /^(?:_?(?:locale|lang|language|currency|ns|namespace)|(?:table|collection|model)(?:Name)?)$/;
+
+/** Is the key one of those, or a template made only of them? */
+const isSmallKey = (key: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+  if (!key || depth > 2) return false;
+  if (key.type === "TemplateLiteral") {
+    return (key.expressions as AstNode[]).every((part) => isSmallKey(part, scope, depth + 1));
+  }
+  if (key.type === "MemberExpression") {
+    // `this.tableName`: a model describing itself. `req.query.table` is anyone's.
+    return !key.computed && key.object?.type === "ThisExpression" && SMALL_KEY_RE.test(String(key.property?.name));
+  }
+  if (key.type !== "Identifier") return false;
+  if (SMALL_KEY_RE.test(String(key.name))) return true;
+  return isSmallKey(constInitializer(scope.getBinding(String(key.name), key)), scope, depth + 1);
+};
+
 export const noUnboundedModuleCache = defineDiagnostic({
   id: "no-unbounded-module-cache",
   title: "Module-scope cache with no eviction",
@@ -104,6 +128,7 @@ export const noUnboundedModuleCache = defineDiagnostic({
 
       "Program:exit": () => {
         if (caches.size === 0) return;
+        if (isShortLivedAceCommand(ctx.program, ctx.sourceText)) return;
 
         const writes = new Set<string>();
         const evicts = new Set<string>();
@@ -121,7 +146,8 @@ export const noUnboundedModuleCache = defineDiagnostic({
           if (WRITE_METHODS.has(method)) {
             // A write that runs while the module loads happens a fixed number of times.
             const fn = findEnclosingFunction(call);
-            const literalKey = method !== "push" && isLiteralKey((call.arguments as AstNode[])[0]);
+            const key = (call.arguments as AstNode[])[0];
+            const literalKey = method !== "push" && (isLiteralKey(key) || isSmallKey(key, ctx.scope));
             if (fn && !literalKey && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
           }
           if (EVICT_METHODS.has(method)) evicts.add(obj);

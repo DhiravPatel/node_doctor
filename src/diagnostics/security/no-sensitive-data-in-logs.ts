@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName, unwrapChain, isSensitiveName } from "../../core/ast.ts";
+import { getMethodName, getReceiverName, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
 
 /**
  * A credential written to a log sink by value. Logs leave the process: they are
@@ -166,6 +166,8 @@ export const noSensitiveDataInLogs = defineDiagnostic({
       const segments = receiver.split(".");
       const own = segments[segments.length - 1];
       if (!own || !LOG_RECEIVERS.has(normalize(own))) return;
+      // In an Ace command `this.logger` is the terminal: "save this key now".
+      if (receiver === "this.logger" && isShortLivedAceCommand(ctx.program, ctx.sourceText)) return;
 
       for (const arg of (node.arguments as AstNode[] | undefined) ?? []) {
         if (!isSensitiveValue(arg)) continue;

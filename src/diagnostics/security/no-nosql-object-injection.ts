@@ -6,7 +6,14 @@ import {
   hasInterpolation,
   isStringConcatWithVariable,
   looksCallerControlled,
+  findEnclosingFunction,
+  getObjectProperty,
+  isSecurityShaped,
+  unwrapChain,
 } from "../../core/ast.ts";
+import { findDescendant } from "../../core/walk.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 
 /**
  * A caller-controlled object passed straight into a Mongo/Mongoose query filter,
@@ -16,13 +23,19 @@ import {
  * authentication bypass and data exfiltration.
  *
  * We only fire on the unambiguous shapes: the whole request container as the
- * filter, a top-level spread of caller data, or a `$where` built from input. An
- * explicit object of scalar fields cast from input stays silent.
+ * filter, a top-level spread of caller data, or a `$where` built from input. One
+ * uncast body field is reported only where `{ "$ne": null }` changes the outcome
+ * by itself: it picks what a bulk write touches, or it is the secret the lookup
+ * is meant to check. An ordinary `findOne({ id })` stays silent, and so does any
+ * field the handler casts or checks.
  *
  * ❌ User.findOne(req.query);
  * ❌ User.find({ ...req.body });
  * ❌ User.find({ $where: "this.name == '" + req.query.n + "'" });
+ * ❌ Event.deleteMany({ groupId: req.body.groupId });  // {"$ne": null} matches every row
+ * ❌ User.findOne({ resetToken: req.body.token });     // {"$ne": null} matches any token
  * ✅ User.findOne({ email: String(req.body.email) }); // explicit scalar field
+ * ✅ Event.deleteMany({ groupId: String(req.body.groupId) });
  * ✅ User.findById(req.params.id); // scalar id, cast by the driver
  */
 
@@ -109,6 +122,130 @@ const isRequestDerivedKeySet = (
   return false;
 };
 
+/** Writes that touch every document the filter matches. */
+const BULK_WRITES = new Set(["deleteMany", "updateMany"]);
+
+/**
+ * Does knowing this field prove who the caller is? `isSecurityShaped` also accepts
+ * `userId` and `sessionId`, which name a record rather than prove anything.
+ */
+const isCheckedSecret = (key: string): boolean => isSecurityShaped(key) && !/id$|session/i.test(key);
+
+/** Top-level keys of an SQL ORM's options object, which is not a Mongo filter. */
+const ORM_OPTION_KEYS = ["where", "data", "select", "include"];
+
+/** Parsed-body reads. Path params are always strings, so they are not here. */
+const BODY_PATHS = ["req.body", "request.body", "ctx.request.body"];
+const ADONIS_CONTAINER_METHODS = new Set(["body", "all", "only", "except"]);
+const REQUEST_NAMES = new Set(["req", "request", "ctx.request"]);
+
+/** `request.body()` / `request.input("x")`: the method, when called on a request. */
+const requestMethod = (node: AstNode): string | null => {
+  if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return null;
+  const receiver = staticMemberPath(node.callee.object as AstNode);
+  return receiver !== null && REQUEST_NAMES.has(receiver) ? getMethodName(node) : null;
+};
+
+/** Is this the whole parsed body? `const body = req.body` counts. */
+const isBodyContainer = (raw: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+  const node = unwrapChain(raw);
+  if (!node || depth > 3) return false;
+  const path = staticMemberPath(node);
+  if (path !== null && BODY_PATHS.includes(path)) return true;
+  if (node.type === "Identifier") {
+    return isBodyContainer(constInitializer(scope.getBinding(String(node.name), node)), scope, depth + 1);
+  }
+  const method = requestMethod(node);
+  return method !== null && ADONIS_CONTAINER_METHODS.has(method);
+};
+
+/** Is this one field of the parsed body, exactly as the caller sent it? */
+const isRawBodyField = (raw: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+  const node = unwrapChain(raw);
+  if (!node || depth > 3) return false;
+  if (node.type === "MemberExpression") return isBodyContainer(node.object as AstNode, scope);
+  if (node.type === "CallExpression") return requestMethod(node) === "input";
+  if (node.type !== "Identifier") return false;
+  const binding = scope.getBinding(String(node.name), node);
+  if (!binding?.initNode || (binding.kind !== "const" && binding.kind !== "let")) return false;
+  const init = constInitializer(binding);
+  if (init) return isRawBodyField(init, scope, depth + 1);
+  // `const { id } = req.body`: taken out by name, not `...rest`.
+  const declarator = findDeclarator(binding.declNode);
+  return declarator?.id?.type === "ObjectPattern" && isBodyContainer(binding.initNode, scope);
+};
+
+const findDeclarator = (node: AstNode | null | undefined): AstNode | null => {
+  let current = node;
+  while (current && current.type !== "VariableDeclarator") current = current.parent as AstNode | undefined;
+  return current ?? null;
+};
+
+const CHECKING_NAME_RE = /valid|sanit|schema|parse|assert|check|cast|^is[A-Z]|^(String|Number|BigInt|ObjectId)$/i;
+/** `validateUser(request)` identifies the caller; it says nothing about the body. */
+const AUTH_CHECK_RE = /user|auth|token|session|login|admin|permission|role/i;
+
+/**
+ * Does the handler look at the field's type anywhere? Any of these counts:
+ * `typeof x`, a cast or check that takes it, a method called on it (an object has
+ * no `.trim()`), or a validator given the body or the request as a whole.
+ */
+const isTypeChecked = (value: AstNode, scope: ScopeResolver): boolean => {
+  const fn = findEnclosingFunction(value);
+  if (!fn) return false;
+  const bindingOf = (n: AstNode): unknown =>
+    n.type === "Identifier" ? scope.getBinding(String(n.name), n) : staticMemberPath(n);
+  const target = bindingOf(value);
+  const isTarget = (n: AstNode | null | undefined): boolean => {
+    const inner = unwrapChain(n);
+    return !!inner && target !== null && bindingOf(inner) === target;
+  };
+  return (
+    findDescendant(fn, (n) => {
+      if (n.type === "UnaryExpression" && n.operator === "typeof") return isTarget(n.argument as AstNode);
+      if (n.type === "BinaryExpression" && n.operator === "instanceof") return isTarget(n.left as AstNode);
+      if (n.type !== "CallExpression" && n.type !== "NewExpression") return false;
+      if (n.callee?.type === "MemberExpression" && isTarget(n.callee.object as AstNode)) return true;
+      const args = (n.arguments as AstNode[]) ?? [];
+      const callee = n.callee as AstNode | undefined;
+      const name = staticMemberPath(callee) ?? getMethodName(n) ?? "";
+      const last = name.split(".").pop() ?? "";
+      if (!CHECKING_NAME_RE.test(name) && !CHECKING_NAME_RE.test(last)) return false;
+      if (args.some((a) => isTarget(a) || findDescendant(a, (d) => isTarget(d)) !== null)) return true;
+      if (AUTH_CHECK_RE.test(last)) return false;
+      const receiver = callee?.type === "MemberExpression" ? staticMemberPath(callee.object as AstNode) : null;
+      if (receiver !== null && REQUEST_NAMES.has(receiver)) return true;
+      return args.some((a) => {
+        const path = staticMemberPath(a);
+        return (path !== null && REQUEST_NAMES.has(path)) || isBodyContainer(a, scope);
+      });
+    }) !== null
+  );
+};
+
+/** Operators that pick listed or equal values. `$ne`, `$nin` and `$lt` leave the rest in. */
+const PICKING_OPERATORS = ["$in", "$eq", "$all", "$elemMatch"];
+
+/**
+ * Does another field of the filter keep a bulk write small whatever the caller
+ * sends? `{ projectId, userId }` with `userId` from the session stays inside one
+ * account. A constant (`status: "open"`) or another raw body field does not.
+ */
+const isNarrowedElsewhere = (filter: AstNode, field: AstNode, scope: ScopeResolver): boolean =>
+  ((filter.properties as AstNode[]) ?? []).some((other) => {
+    if (other === field) return false;
+    if (other.type !== "Property") return true;
+    const value = other.value as AstNode;
+    if (value.type === "Literal" || value.type === "UnaryExpression") return false;
+    if (value.type === "ObjectExpression") {
+      return PICKING_OPERATORS.some((operator) => getObjectProperty(value, operator) !== null);
+    }
+    return !isRawBodyField(value, scope);
+  });
+
+/** The app or this file strips operators before any filter is built. */
+const SANITIZED_FILE_RE = /mongo-?sanitize|sanitizeFilter/i;
+
 export const noNosqlObjectInjection = defineDiagnostic({
   id: "no-nosql-object-injection",
   title: "NoSQL operator/object injection",
@@ -135,6 +272,8 @@ export const noNosqlObjectInjection = defineDiagnostic({
       }
 
       if (arg0.type !== "ObjectExpression") return;
+      const ormOptions = ORM_OPTION_KEYS.some((key) => getObjectProperty(arg0, key) !== null);
+      const bulk = BULK_WRITES.has(method);
       for (const prop of (arg0.properties as AstNode[]) ?? []) {
         // (b) Top-level spread of caller-controlled data into the filter.
         if (prop.type === "SpreadElement" && isRequestDerivedKeySet(prop.argument as AstNode, ctx.scope)) {
@@ -160,6 +299,20 @@ export const noNosqlObjectInjection = defineDiagnostic({
               return;
             }
           }
+          // (d) One raw body field that decides a bulk write or a secret check.
+          if (ormOptions || typeof keyName !== "string" || prop.computed) continue;
+          if (!bulk && !isCheckedSecret(keyName)) continue;
+          const field = prop.value as AstNode;
+          if (bulk && isNarrowedElsewhere(arg0, prop, ctx.scope)) continue;
+          if (!isRawBodyField(field, ctx.scope) || isTypeChecked(field, ctx.scope)) continue;
+          if (SANITIZED_FILE_RE.test(ctx.sourceText)) return;
+          ctx.report(
+            field,
+            bulk
+              ? `\`${keyName}\` reaches \`${method}\` exactly as the caller sent it. A JSON body of \`{"${keyName}": {"$ne": null}}\` matches every ${keyName}, not one. Cast it first: \`String(${keyName})\`.`
+              : `The secret \`${keyName}\` is looked up exactly as the caller sent it. A JSON body of \`{"$ne": null}\` matches any stored value, so the check passes without knowing it. Cast it first with \`String(…)\`.`,
+          );
+          return;
         }
       }
     },

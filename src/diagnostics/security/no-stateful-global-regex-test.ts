@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, Visitors } from "../../core/types.ts";
-import { getMethodName, unwrapChain, findAncestor } from "../../core/ast.ts";
+import { getMethodName, unwrapChain, findAncestor, findEnclosingFunction } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
 /**
@@ -34,6 +34,8 @@ import { collectDescendants } from "../../core/walk.ts";
  *     symmetric `while (RE.test(str)) count++` are the CORRECT, idiomatic way to
  *     walk every match of a global regex (advancing `lastIndex` is the point, and
  *     it resets when exhausted); firing on either would be this rule's worst FP.
+ *   - A regex created inside the function that uses it once — every call builds a
+ *     fresh one, so `lastIndex` always starts at 0.
  *   - Any regex whose name the code reassigns, or whose `.lastIndex` the code
  *     assigns — the author is managing the state deliberately, so we back off.
  *   - `new RegExp(p, "g")` initializers — not a regex *literal*; the flags may be
@@ -111,6 +113,15 @@ export const noStatefulGlobalRegexTest = defineDiagnostic({
         // end. Only a stored global regex reused as a one-shot check ACROSS calls (a
         // validator, not a loop) exhibits the flip-flop bug, so we back off in a loop.
         if (findAncestor(node, (a) => LOOP_TYPES.has(a.type))) return;
+
+        const owner = findEnclosingFunction(binding.declNode);
+        if (owner && owner === findEnclosingFunction(node)) {
+          const uses = collectDescendants(
+            owner,
+            (n) => n.type === "Identifier" && n.name === receiver.name && n !== binding.declNode,
+          );
+          if (uses.length === 1) return;
+        }
 
         const flag = flags.includes("g") ? "g" : "y";
         ctx.report(

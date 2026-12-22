@@ -351,7 +351,8 @@ export const runsPerIteration = (node: AstNode, loop: AstNode): boolean => {
 
 /**
  * Names that mean "this value is security material", segment-aware so `tokenize`
- * and `saltedButter` do not match while `reset_token` and `apiKey` do.
+ * and `saltedButter` do not match while `reset_token` and `apiKey` do. `pin` counts
+ * only as the last word: `pin_code` is a postal code in much of the world.
  *
  * Shared by every rule that has to decide whether a predictable value is being
  * used as a secret — `Math.random()`, a time-based or name-based UUID, a clock
@@ -359,7 +360,7 @@ export const runsPerIteration = (node: AstNode, loop: AstNode): boolean => {
  * that one rule considers a token from being invisible to the next.
  */
 const SECURITY_NAME_RE =
-  /(^|[._-])(token|secret|otp|nonce|salt|session|csrf|api[_-]?key|password|passwd|pwd)([._-]|$)|(session|auth|user|account)[_-]?id$/i;
+  /(^|[._-])(token|secret|otp|nonce|salt|session|csrf|api[_-]?key|password|passwd|pwd|passcode)([._-]|$)|(^|[._-])pin$|(^|[._-])(verification|verify|reset|auth|login|recovery)[_-]?code$|(session|auth|user|account)[_-]?id$/i;
 
 /** Is this identifier name security-shaped? camelCase is split so segments are visible. */
 export const isSecurityShaped = (name: string | null | undefined): boolean =>
@@ -388,12 +389,16 @@ export const enclosingFunctionName = (fn: AstNode | null | undefined): string | 
   return null;
 };
 
+const COMPARISONS = new Set(["<", ">", "<=", ">=", "==", "===", "!=", "!==", "in", "instanceof"]);
+
 /**
  * The binding name an expression is assigned or returned into, walking up through
  * the wrappers a value picks up on the way — `.toString(36)`, `.slice(2)`, a
  * template literal, arithmetic. Null when it is not assigned to a readable name.
+ * With `valueOnly`, a comparison ends the walk: the name then holds a yes or no,
+ * not the value. A rule about how something is checked wants the default.
  */
-export const assignedName = (node: AstNode): string | null => {
+export const assignedName = (node: AstNode, valueOnly = false): string | null => {
   let current: AstNode = node;
   let parent = node.parent as AstNode | undefined;
   while (parent) {
@@ -415,11 +420,23 @@ export const assignedName = (node: AstNode): string | null => {
         }
         return null;
       }
+      case "BinaryExpression":
+        // `const isTokenValid = Date.now() < expiry`: a yes or no, not the value.
+        if (valueOnly && COMPARISONS.has(String(parent.operator))) return null;
+        current = parent;
+        parent = parent.parent as AstNode | undefined;
+        continue;
       case "CallExpression":
       case "MemberExpression":
-      case "BinaryExpression":
       case "TemplateLiteral":
       case "ChainExpression":
+      case "LogicalExpression":
+        current = parent;
+        parent = parent.parent as AstNode | undefined;
+        continue;
+      case "ConditionalExpression":
+        // `Math.random() < 0.5 ? a : b` chooses the value; it is not the value.
+        if (parent.test === current) return null;
         current = parent;
         parent = parent.parent as AstNode | undefined;
         continue;
@@ -436,7 +453,7 @@ export const assignedName = (node: AstNode): string | null => {
  * returning the value directly is the same claim as `const token = …`.
  */
 export const securityValueName = (node: AstNode): { name: string; via: "binding" | "function" } | null => {
-  const target = assignedName(node);
+  const target = assignedName(node, true);
   if (isSecurityShaped(target)) return { name: target!, via: "binding" };
   const fnName = enclosingFunctionName(findEnclosingFunction(node));
   if (isSecurityShaped(fnName)) return { name: fnName!, via: "function" };
@@ -540,3 +557,13 @@ export const inPasswordContext = (node: AstNode, fallbackScope: AstNode): boolea
   if (name !== null && PASSWORD_NAME_RE.test(name)) return true;
   return findDescendant(scope, (n) => n.type === "Identifier" && PASSWORD_NAME_RE.test(String(n.name))) !== null;
 };
+
+/**
+ * Is this file an AdonisJS Ace command that runs once and exits? Its `this.logger`
+ * prints to the terminal, and its memory goes back when it ends. A command with
+ * `staysAlive: true` is a worker, so it does not count.
+ */
+export const isShortLivedAceCommand = (program: AstNode, sourceText: string): boolean =>
+  ((program.body as AstNode[]) ?? []).some(
+    (stmt) => stmt.type === "ImportDeclaration" && stmt.source?.value === "@adonisjs/core/ace",
+  ) && !/\bstaysAlive\s*[:=]\s*true\b/.test(sourceText);

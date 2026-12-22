@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, Visitors, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, isUrlOperand, namesConcreteHost, operandName, unwrapChain } from "../../core/ast.ts";
+import { getMethodName, isUrlOperand, namesConcreteHost, operandName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 
 /**
  * A regex with NO leading `^` anchor, used as a boolean allow/deny gate on a URL
@@ -40,6 +41,8 @@ import { getMethodName, isUrlOperand, namesConcreteHost, operandName, unwrapChai
  *     which is a much weaker and far noisier signal.
  *   - Extraction / tokenization / replacement (`str.replace(...)`, a global
  *     `text.match(/…/g)` collecting occurrences) — not a boolean decision.
+ *   - A value the program read from its own environment (`MONGO_URI` and what is
+ *     split out of it): whoever deploys chose it, so there is no attacker to bypass.
  *   - Any operand not named like a URL/host, and any pattern with no URL/host
  *     content (`/^\d{4}$/`, `/[a-z]+/`) — too weak to be an `error`.
  *   - `new RegExp(dynamic, …)` — not a literal, so anchoring is unprovable.
@@ -147,6 +150,21 @@ const isBooleanGate = (call: AstNode): boolean => {
   return false;
 };
 
+/** Is the value read from `process.env`, directly or through consts and string methods? */
+const isFromEnvironment = (raw: AstNode | null | undefined, ctx: DiagnosticContext, depth = 0): boolean => {
+  let node = unwrapChain(raw);
+  if (!node || depth > 4) return false;
+  while (node.type === "MemberExpression" || node.type === "CallExpression") {
+    if (staticMemberPath(node)?.startsWith("process.env.")) return true;
+    const next = unwrapChain(node.type === "CallExpression" ? node.callee : node.object);
+    // `lookup(x)` is some other function's result, not a method on the value.
+    if (!next || (node.type === "CallExpression" && next.type !== "MemberExpression")) return false;
+    node = next;
+  }
+  if (node.type !== "Identifier") return false;
+  return isFromEnvironment(constInitializer(ctx.scope.getBinding(node.name, node)), ctx, depth + 1);
+};
+
 export const noUnanchoredSecurityRegex = defineDiagnostic({
   id: "no-unanchored-security-regex",
   title: "Unanchored regex used in a URL/host security decision (auth/redirect bypass)",
@@ -197,7 +215,7 @@ export const noUnanchoredSecurityRegex = defineDiagnostic({
       if (!isUrlOperand(operandName(operandNode))) return;
       // …but not the current page's own `window.location` — that is self/environment
       // detection, not validation of an untrusted redirect/request value.
-      if (isSelfLocationOperand(operandNode)) return;
+      if (isSelfLocationOperand(operandNode) || isFromEnvironment(operandNode, ctx)) return;
       // The pattern must carry URL/host content — otherwise it is not an allowlist.
       if (!namesConcreteHost(pattern)) return;
 

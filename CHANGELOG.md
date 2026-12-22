@@ -11,6 +11,44 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: claims checked against the real thing
+
+Two rules stated something about MySQL and Express that is not true. Both were
+run to find out, and corrected.
+
+On the same corpus, 95 findings on correct code are gone: **3,893 to 3,798**.
+
+```
+no-nondeterministic-stable-key          32 →   0
+no-unbounded-module-cache               83 →  61
+migration-add-not-null-without-default  21 →  10
+no-secret-in-config-file                11 →   1
+no-unanchored-security-regex             8 →   0
+no-missing-body-size-limit               8 →   0
+no-stateful-global-regex-test            8 →   6
+no-error-response-with-success-status  115 → 114
+no-sensitive-data-in-logs               10 →   9
+```
+
+- **`migration-add-not-null-without-default`** said MySQL refuses the column. MySQL 8 fills existing rows with `''`, `0` or the first enum value and carries on; it refuses only date types. In a MySQL file only those are reported now. Postgres and SQLite are unchanged.
+- **`no-missing-body-size-limit`** said a body parser without `limit` is unbounded. It answers 413 above 100kb. The rule is now opt-in and says so.
+- **`no-nondeterministic-stable-key`** is silent when one random key is drawn once and handed to several steps, and reports a key once instead of once per use.
+- **`no-unbounded-module-cache`** is silent when the key is a locale, a currency or a table name, and in an AdonisJS command that exits.
+- **`no-stateful-global-regex-test`** is silent on a regex the function builds and uses once.
+- **`no-unanchored-security-regex`** is silent on a host taken from `process.env`.
+- **`no-secret-in-config-file`** is silent on a PEM key in a test fixture. A provider key there still fires.
+- **`no-error-response-with-success-status`** is silent on a rendered page, and **`no-sensitive-data-in-logs`** on an AdonisJS command printing to the terminal.
+
+### Accuracy: missed CORS, NoSQL and PIN bugs
+
+This round looked for real bugs that no rule reported. Every new finding on the
+corpus was read by hand and is a real defect.
+
+- **`cors-credentials-reflect`** now reads AdonisJS `defineConfig` from `@adonisjs/cors`, Nest `enableCors`, Fastify `register(cors, …)`, Socket.IO's `cors` option, and options held in a `const`. The AdonisJS config with `origin: true, credentials: true` lets any website call the API as the signed-in user. For `origin: "*"` with the `cors` package the message now says what happens: browsers refuse the pair.
+- **`no-nosql-object-injection`** now reports one uncast body field when `{ "$ne": null }` is enough to do damage: it picks what `deleteMany` / `updateMany` touches, or it is the secret a lookup checks (`findOne({ resetToken: req.body.token })`). It is silent when the handler casts, checks or validates the field, when a trusted field such as the session's user id limits the write, on path params, and on ordinary lookups.
+- **`no-math-random-for-token`** and **`no-predictable-security-token`** now recognise a PIN, a passcode and a verification, reset or login code, and follow `given || Math.random()`. `pin_code` (a postal code) is not a PIN, and a comparison (`isTokenValid = Date.now() < expiry`) is not a token.
+- **`require-secure-cookie-flags`** no longer reports `secure: process.env.NODE_ENV === "production"`, options spread in from elsewhere, or AdonisJS cookies that inherit the app's defaults. It now covers Fastify's `setCookie`.
+
 ### Accuracy: bound SQL fragments, and queries that limit themselves
 
 On the same corpus, 67 findings on correct code are gone: **3,940 to 3,873**.

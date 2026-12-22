@@ -7,6 +7,8 @@ import {
   staticMemberPath,
   unwrapChain,
   isFunctionLike,
+  findAncestor,
+  findEnclosingFunction,
 } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
@@ -48,6 +50,7 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ hmac.update(userId + ":" + amount);           // stable payload
  * ✅ cache.set(`m:${Math.floor(Date.now()/6e4)}`, v); // time bucket — silent
  * ✅ const token = crypto.randomUUID();             // a token SHOULD be random
+ * ✅ const idempotencyKey = randomUUID(); await save(row, idempotencyKey); await queue.send({ idempotencyKey });
  * ✅ await Contact.create({ idempotencyKey: randomUUID() }) // unique-index sentinel on a row
  *
  * Relaxed in test files (see `core/file-context.ts`): 486 of the 534 corpus
@@ -105,6 +108,33 @@ const findNondet = (expr: AstNode, ctx: DiagnosticContext): AstNode | null => {
     if (binding?.initNode && isNondetSource(binding.initNode)) return binding.initNode;
   }
   return null;
+};
+
+const LOG_CALL_RE = /log|console|report|capture|track/i;
+
+/**
+ * Is this random value drawn once and then handed to several steps? The key then
+ * ties those steps together, so a consumer can tell that the queue message and the
+ * direct write are the same submission. That works because the draw happened once.
+ * A log line is not a step.
+ */
+const isSharedAcrossSteps = (source: AstNode, ctx: DiagnosticContext): boolean => {
+  const declarator = source.parent as AstNode | undefined;
+  if (declarator?.type !== "VariableDeclarator" || declarator.id?.type !== "Identifier") return false;
+  const binding = ctx.scope.getBinding(declarator.id.name, declarator.id);
+  if (binding?.kind !== "const") return false;
+  const steps = new Set<AstNode>();
+  const uses = collectDescendants(
+    findEnclosingFunction(declarator) ?? ctx.program,
+    (n) => n.type === "Identifier" && n.name === binding.name && n !== declarator.id,
+  );
+  for (const use of uses) {
+    if (ctx.scope.getBinding(binding.name, use) !== binding) continue;
+    const call = findAncestor(use, (a) => a.type === "CallExpression" || isFunctionLike(a));
+    if (call?.type !== "CallExpression") continue;
+    if (!LOG_CALL_RE.test(getCalleeName(call) ?? getMethodName(call) ?? "")) steps.add(call);
+  }
+  return steps.size >= 2;
 };
 
 /** A short human label for a source node, e.g. "Date.now()" or "process.pid". */
@@ -218,11 +248,16 @@ export const noNondeterministicStableKey = defineDiagnostic({
   recommendation:
     "Build the key from the stable logical inputs only. Sign/cache/deduplicate over the request's identifying fields; never seed a stable key with `Math.random()`/`crypto.randomUUID()` at call time. For an idempotency key, use the value the CLIENT sends (stable across its retries), not a fresh random draw.",
   create: (ctx): Visitors => {
-    const report = (src: AstNode, sink: string): void =>
+    const reported = new Set<AstNode>();
+    const report = (src: AstNode, sink: string): void => {
+      // One draw is one mistake, however many places the key then goes.
+      if (reported.has(src) || isSharedAcrossSteps(src, ctx)) return;
+      reported.add(src);
       ctx.report(
         src,
         `\`${sourceLabel(src)}\` flows into ${sink} — it changes every run, so the key is not reproducible and the check silently breaks.`,
       );
+    };
 
     return {
       CallExpression: (node) => {

@@ -3,13 +3,11 @@ import type { AstNode } from "../../core/types.ts";
 import { getMethodName, rootObjectName, getObjectProperty } from "../../core/ast.ts";
 
 /**
- * A body parser mounted without a `limit`. `express.json()` /
- * `express.urlencoded()` (and the `body-parser` equivalents) default to a `100kb`
- * cap in current Express, but any project pinning an older release — or expecting
- * the historically-unbounded behavior — buffers the entire request body in memory
- * before the handler runs. An attacker streams a multi-gigabyte JSON body and the
- * event-loop thread is pinned parsing it while the heap climbs toward OOM. An
- * explicit `limit` makes the cap a deliberate, reviewable decision.
+ * A body parser mounted without an explicit `limit`. `express.json()` /
+ * `express.urlencoded()` and `body-parser` then use their own default of 100kb and
+ * answer 413 above it, measured on body-parser 1.20 and 2.2. So this is not a
+ * memory risk. It is a preference for writing the cap down where a reviewer sees
+ * it, which is why the rule is opt-in.
  *
  * Only the `express.` / `bodyParser.` receiver forms are matched, so `res.json()`
  * and unrelated `.json()` calls are never touched.
@@ -31,13 +29,14 @@ const hasSpread = (obj: AstNode): boolean =>
 
 export const noMissingBodySizeLimit = defineDiagnostic({
   id: "no-missing-body-size-limit",
-  title: "Body parser without a size limit",
+  title: "Body parser without an explicit size limit",
   severity: "warn",
+  defaultEnabled: false,
   category: "Reliability",
   requires: ["express"],
   tags: ["express", "lifecycle"],
   recommendation:
-    "Pass an explicit cap: `express.json({ limit: '1mb' })` (or the size your API actually needs). An unbounded body parser buffers the whole request in memory and is a denial-of-service / OOM vector.",
+    "Pass an explicit cap: `express.json({ limit: '1mb' })` (or the size your API actually needs). Without one the default of 100kb applies and larger requests get a 413.",
   create: (ctx) => ({
     CallExpression: (node) => {
       const method = getMethodName(node);
@@ -50,7 +49,7 @@ export const noMissingBodySizeLimit = defineDiagnostic({
 
       // No options object at all → definitely no limit.
       if (!opts) {
-        ctx.report(node, `\`${receiver}.${method}()\` is mounted with no size limit — an unbounded body is a memory-exhaustion vector.`);
+        ctx.report(node, `\`${receiver}.${method}()\` relies on the default 100kb limit. Set \`limit\` so the cap is a visible decision.`);
         return;
       }
 
@@ -62,7 +61,7 @@ export const noMissingBodySizeLimit = defineDiagnostic({
 
       ctx.report(
         node,
-        `\`${receiver}.${method}(...)\` has no \`limit\` — an unbounded body is buffered fully in memory and can exhaust the heap.`,
+        `\`${receiver}.${method}(...)\` relies on the default 100kb limit. Set \`limit\` so the cap is a visible decision.`,
       );
     },
   }),
