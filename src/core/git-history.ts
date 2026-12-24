@@ -28,10 +28,7 @@
  * change what this reads.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "./git-exec.ts";
 
 /** The result of running git: stdout, plus whether git itself could be spawned. */
 export interface GitResult {
@@ -75,10 +72,9 @@ const PINNED = [
 
 export const gitRun = async (cwd: string, args: readonly string[]): Promise<GitResult> => {
   try {
-    const { stdout } = await execFileAsync("git", [...PINNED, ...args], {
+    const { stdout } = await execGit([...PINNED, ...args], {
       cwd,
       maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
     });
     return { stdout, gitMissing: false, truncated: false };
   } catch (error) {

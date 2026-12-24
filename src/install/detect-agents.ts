@@ -5,20 +5,13 @@
  * or the home directory).
  */
 
-import { execFileSync } from "node:child_process";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, isAbsolute } from "node:path";
+import { findProgram } from "../core/programs.ts";
 
 /** Is `bin` resolvable on PATH? (extracted from the agent-fix flow). */
-export const onPath = (bin: string): boolean => {
-  try {
-    execFileSync(process.platform === "win32" ? "where" : "which", [bin], { stdio: "ignore" });
-    return true;
-  } catch {
-    return false;
-  }
-};
+export const onPath = (bin: string): boolean => findProgram(bin) !== null;
 
 interface ClientProbe {
   id: string;

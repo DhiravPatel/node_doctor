@@ -218,7 +218,7 @@ const callTool = async (name: string, args: Record<string, unknown>): Promise<To
       try {
         baseline = JSON.parse(readFileSync(baselinePath, "utf8")) as Parameters<typeof computeDelta>[0];
       } catch (err) {
-        return text(`scan_diff: cannot read baseline ${baselinePath} — ${err instanceof Error ? err.message : String(err)}`, true);
+        return text(`scan_diff: cannot read baseline ${baselinePath} — ${err instanceof SyntaxError ? "it is not valid JSON" : err instanceof Error ? err.message : String(err)}`, true);
       }
       const current = await scanProject({ rootDirectory: dir });
       const { introduced, resolved } = computeDelta(baseline, current);

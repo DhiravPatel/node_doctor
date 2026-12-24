@@ -34,12 +34,13 @@
  * Deterministic: entries sorted by subpath then condition path, no clock.
  */
 
-import { readFile, stat } from "node:fs/promises";
+import { stat } from "node:fs/promises";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 import type { NodeDoctorConfig } from "./config.ts";
 import { parseSource } from "./parse.ts";
 import type { AstNode } from "./types.ts";
+import { readText } from "./safe-fs.ts";
 
 /** What is wrong with one entry in the map. */
 export type ExportProblem =
@@ -95,7 +96,7 @@ const nearestType = async (dir: string, stopAt: string): Promise<"module" | "com
   let cur = dir;
   for (let i = 0; i < 12; i++) {
     try {
-      const raw: unknown = JSON.parse(await readFile(join(cur, "package.json"), "utf8"));
+      const raw: unknown = JSON.parse(await readText(join(cur, "package.json")));
       if (raw !== null && typeof raw === "object") {
         const type = (raw as Record<string, unknown>).type;
         if (type === "module" || type === "commonjs") return type;
@@ -125,7 +126,7 @@ const moduleKindOf = async (file: string, packageDir: string): Promise<ModuleKin
 
   let source: string;
   try {
-    source = await readFile(file, "utf8");
+    source = await readText(file);
   } catch {
     return "unknown";
   }
@@ -281,7 +282,7 @@ export const buildExportsCheckReport = async (
 
   let manifest: Record<string, unknown>;
   try {
-    const raw: unknown = JSON.parse(await readFile(manifestFile, "utf8"));
+    const raw: unknown = JSON.parse(await readText(manifestFile));
     if (raw === null || typeof raw !== "object" || Array.isArray(raw)) return empty(null);
     manifest = raw as Record<string, unknown>;
   } catch {

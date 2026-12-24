@@ -10,10 +10,10 @@
  * pattern with no owners deliberately clears ownership.
  */
 
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { Finding } from "./types.ts";
 import { CATEGORY_WEIGHTS } from "./score.ts";
+import { readText } from "./safe-fs.ts";
 
 /** The paths GitHub looks in, in order. */
 const CODEOWNERS_PATHS = [".github/CODEOWNERS", "CODEOWNERS", "docs/CODEOWNERS"];
@@ -93,7 +93,7 @@ export const parseCodeowners = (text: string): OwnerRule[] => {
 export const loadCodeowners = async (rootDirectory: string): Promise<OwnerRule[]> => {
   for (const rel of CODEOWNERS_PATHS) {
     try {
-      return parseCodeowners(await readFile(join(rootDirectory, rel), "utf8"));
+      return parseCodeowners(await readText(join(rootDirectory, rel)));
     } catch {
       /* try the next location */
     }

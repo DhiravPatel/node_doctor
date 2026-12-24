@@ -25,9 +25,6 @@
  * and the working tree agree on what a secret is.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-import { readFile } from "node:fs/promises";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import {
@@ -36,8 +33,8 @@ import {
   secretInAssignment,
   cleanValue,
 } from "./secret-patterns.ts";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "./git-exec.ts";
+import { readText } from "./safe-fs.ts";
 
 export type HistorySecretKind = "provider-key" | "private-key" | "env-secret";
 
@@ -256,7 +253,7 @@ const logArgs = (maxCommits: number, since: string | undefined): string[] => [
  */
 const gitStdout = async (cwd: string, args: string[], maxBuffer: number): Promise<string | null> => {
   try {
-    const { stdout } = await execFileAsync("git", args, { cwd, maxBuffer, windowsHide: true });
+    const { stdout } = await execGit(args, { cwd, maxBuffer });
     return stdout;
   } catch (error) {
     const partial = (error as { stdout?: unknown }).stdout;
@@ -353,7 +350,7 @@ const headFingerprints = async (
 
   const found = new Set<string>();
   try {
-    const content = await readFile(join(toplevel, file), "utf8");
+    const content = await readText(join(toplevel, file));
     if (Buffer.byteLength(content) <= HEAD_FILE_MAX_BYTES) {
       for (const c of findSecretsInLines(content.split("\n"), file)) found.add(c.fingerprint);
     }

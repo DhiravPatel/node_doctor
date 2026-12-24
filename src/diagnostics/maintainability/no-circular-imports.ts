@@ -35,12 +35,12 @@ export const noCircularImports = defineDiagnostic({
       const uses = importUses(ctx.program, new Set(facts?.imports.keys() ?? []));
 
       for (const stmt of (ctx.program.body as AstNode[]) ?? []) {
-        // Only ESM `import ... from "..."` with in-project specifiers form edges here.
+        // Only ESM `import … from "…"` forms edges here.
         if (stmt.type !== "ImportDeclaration") continue;
         // Type-only imports are erased at runtime — never a runtime cycle.
         if (stmt.importKind === "type") continue;
         const source = stmt.source?.value;
-        if (typeof source !== "string" || !source.startsWith(".")) continue;
+        if (typeof source !== "string") continue;
         const target = ctx.graph.resolveImport(source, ctx.filePath);
         if (!target) continue;
         if (!ctx.graph.isCycleEdge(ctx.filePath, target)) continue;
@@ -51,6 +51,9 @@ export const noCircularImports = defineDiagnostic({
         const exported = ctx.graph.modules.get(target)?.exportedFunctions;
         const isHoisted = (n: string): boolean => exported?.get(facts?.imports.get(n)?.imported ?? "")?.type === "FunctionDeclaration";
         const atLoad = names.find((n) => uses.get(n) === "load" && !isHoisted(n));
+        // Through an alias (`@/x`, `#services/x`) only the ones that can fail are worth a
+        // finding: in an app where every import is an alias, the rest are its layout.
+        if (atLoad === undefined && !source.startsWith(".")) continue;
         ctx.report(
           stmt.source ?? stmt,
           atLoad === undefined

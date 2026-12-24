@@ -13,12 +13,10 @@
  * leaves any surrounding hook content untouched.
  */
 
-import { readFile, writeFile, mkdir, chmod, stat } from "node:fs/promises";
+import { readFile, chmod, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "../core/git-exec.ts";
+import { writeInside } from "../core/safe-fs.ts";
 
 const START = "# >>> node-doctor >>>";
 const END = "# <<< node-doctor <<<";
@@ -72,7 +70,7 @@ const exists = async (p: string): Promise<boolean> => {
 /** The git repository top-level, or null when not in a work tree. */
 const gitTopLevel = async (cwd: string): Promise<string | null> => {
   try {
-    const { stdout } = await execFileAsync("git", ["rev-parse", "--show-toplevel"], { cwd });
+    const { stdout } = await execGit(["rev-parse", "--show-toplevel"], { cwd });
     return stdout.trim() || null;
   } catch {
     return null;
@@ -106,8 +104,6 @@ export const installGitHook = async (options: InstallGitHookOptions = {}): Promi
   const useHusky = await exists(huskyDir);
   const hookPath = useHusky ? join(huskyDir, hook) : join(top, ".git", "hooks", hook);
 
-  if (useHusky) await mkdir(huskyDir, { recursive: true });
-
   const already = await exists(hookPath);
   let content: string;
   if (already) {
@@ -116,7 +112,7 @@ export const installGitHook = async (options: InstallGitHookOptions = {}): Promi
     content = `#!/bin/sh\n${body}\n`;
   }
 
-  await writeFile(hookPath, content);
+  await writeInside(top, hookPath, content);
   await chmod(hookPath, 0o755);
 
   return { path: hookPath, hook, action: already ? "updated" : "created" };

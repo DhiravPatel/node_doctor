@@ -12,7 +12,6 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
 import { relative, sep, join } from "node:path";
 import { cpus } from "node:os";
 import fg from "fast-glob";
@@ -28,7 +27,8 @@ import { createLocator, type Locator } from "./location.ts";
 import { discoverProject, shouldEnableDiagnostic, capabilitiesSatisfied } from "./project.ts";
 import { loadConfig, BUILTIN_IGNORES, effectiveSetting, settingsForFile, type NodeDoctorConfig, looksVendoredLibrary } from "./config.ts";
 import { classifyFileContext, isRelaxedInContext, type FileContext } from "./file-context.ts";
-import { createImportResolver, extractImportSpecifiers, findClientOnlyModules, type ModuleRecord } from "./client-modules.ts";
+import { extractImportSpecifiers, findClientOnlyModules, type ModuleRecord } from "./client-modules.ts";
+import { createImportResolver } from "./module-resolution.ts";
 import { createBrowserPackageLookup } from "./browser-package.ts";
 import { runTextScan, selectTextDiagnostics } from "./text-scan.ts";
 import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
@@ -48,6 +48,7 @@ import {
 } from "./cache.ts";
 import { DIAGNOSTICS } from "./registry.ts";
 import { toolVersion } from "./version.ts";
+import { readText, leadsOutside } from "./safe-fs.ts";
 
 /** Every text-scan diagnostic: committed secrets + infrastructure config. */
 
@@ -279,7 +280,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
       // Content-addressed: an unchanged file has unchanged directives, so the
       // cached suppression set is still exactly right.
       suppressedKeys: opts.cachedSuppressedKeys ?? [],
-      moduleFacts: collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers),
+      moduleFacts: collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, tainted),
       parseFailed: parsed.parseFailed,
       errors: parsed.errors,
       totalLines: countLines(sourceText),
@@ -419,7 +420,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
     }
   }
 
-  const moduleFacts = collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers);
+  const moduleFacts = collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, tainted);
 
   // Auto-relax: drop diagnostics that are noise in this file's role (e.g. a
   // stray console.log is fine in a test or CLI script).
@@ -641,7 +642,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         suppressErrors: true,
       })
     ).sort();
-  const files: string[] = options.only !== undefined ? options.only.slice().sort() : await globSourceFiles();
+  const files: string[] = options.only !== undefined ? options.only.filter((f) => !leadsOutside(rootDirectory, f)).sort() : await globSourceFiles();
 
   const pending: PendingFinding[] = [];
   const moduleRecords = new Map<string, ModuleRecord>();
@@ -694,7 +695,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     const normalizedFilePath = normalizePath(rootDirectory, filePath);
     let sourceText: string;
     try {
-      sourceText = await readFile(filePath, "utf8");
+      sourceText = await readText(filePath);
     } catch (err) {
       return {
         filePath,
@@ -829,7 +830,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     for (const facts of moduleFactsList) {
       let sourceText: string;
       try {
-        sourceText = await readFile(facts.filePath, "utf8");
+        sourceText = await readText(facts.filePath);
       } catch {
         continue;
       }
@@ -866,7 +867,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       if (!record) {
         let sourceText: string;
         try {
-          sourceText = await readFile(filePath, "utf8");
+          sourceText = await readText(filePath);
         } catch {
           continue;
         }

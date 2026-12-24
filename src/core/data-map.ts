@@ -35,7 +35,7 @@
  * iteration order ever reaches the output unsorted.
  */
 
-import { readFile } from "node:fs/promises";
+import { computeTaint } from "./taint.ts";
 import { relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
@@ -59,6 +59,7 @@ import { collectModuleFacts, buildProjectGraph } from "./graph.ts";
 import { QUERY_METHODS, DB_RECEIVER_HINTS } from "./signals.ts";
 import { BUILTIN_IGNORES } from "./config.ts";
 import { mapPool } from "./pool.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Public shape.
@@ -1103,7 +1104,7 @@ export const buildDataAccessMap = async (
     await mapPool(files, 8, async (filePath) => {
       let sourceText: string;
       try {
-        sourceText = await readFile(filePath, "utf8");
+        sourceText = await readText(filePath);
       } catch {
         return null;
       }
@@ -1114,7 +1115,7 @@ export const buildDataAccessMap = async (
       const scope = resolveScopes(program);
       const handlers = collectRequestHandlers(program, scope);
       const normalizedFilePath = relative(rootDirectory, filePath).split(sep).join("/");
-      const facts = collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers);
+      const facts = collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, computeTaint(program, scope));
       const routeHandlers = collectRouteHandlers(
         program,
         scope,

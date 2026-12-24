@@ -8,7 +8,6 @@
  * returns nothing and the caller falls back to a single scan.
  */
 
-import { readFile } from "node:fs/promises";
 import { join, dirname, basename, resolve, relative, sep } from "node:path";
 import fg from "fast-glob";
 import { scanProject, sortFindings, type ScanReport, type ScanProjectOptions } from "./scan.ts";
@@ -16,6 +15,8 @@ import { loadConfig, mergeConfig, type NodeDoctorConfig } from "./config.ts";
 import { calculateScore, type ScoreResult } from "./score.ts";
 import { mapPool } from "./pool.ts";
 import type { ModuleFacts } from "./graph.ts";
+import { noticeOnce } from "./notice.ts";
+import { readText, isInside } from "./safe-fs.ts";
 
 /** Extract `packages:` globs from a pnpm-workspace.yaml (small, tolerant parser). */
 const parsePnpmPackages = (yaml: string): string[] => {
@@ -43,7 +44,7 @@ const parsePnpmPackages = (yaml: string): string[] => {
 export const discoverWorkspaceGlobs = async (rootDir: string): Promise<string[]> => {
   const globs: string[] = [];
   try {
-    const pkg = JSON.parse(await readFile(join(rootDir, "package.json"), "utf8")) as {
+    const pkg = JSON.parse(await readText(join(rootDir, "package.json"))) as {
       workspaces?: string[] | { packages?: string[] };
     };
     const ws = pkg.workspaces;
@@ -53,7 +54,7 @@ export const discoverWorkspaceGlobs = async (rootDir: string): Promise<string[]>
     /* no/invalid package.json */
   }
   try {
-    globs.push(...parsePnpmPackages(await readFile(join(rootDir, "pnpm-workspace.yaml"), "utf8")));
+    globs.push(...parsePnpmPackages(await readText(join(rootDir, "pnpm-workspace.yaml"))));
   } catch {
     /* no pnpm-workspace.yaml */
   }
@@ -81,12 +82,15 @@ export const discoverWorkspaces = async (rootDir: string): Promise<string[]> => 
     suppressErrors: true,
     followSymbolicLinks: false,
   });
-  return [...new Set(matches.map((m) => dirname(m)))].sort();
+  const members = [...new Set(matches.map((m) => dirname(m)))].sort();
+  const outside = members.filter((m) => !isInside(rootDir, m));
+  if (outside.length > 0) noticeOnce(`not scanning ${outside.length} workspace member(s) outside ${rootDir}: ${outside.slice(0, 3).join(", ")}. Scan them by path.`);
+  return members.filter((m) => !outside.includes(m));
 };
 
 const readPackageName = async (dir: string): Promise<string> => {
   try {
-    const pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as { name?: string };
+    const pkg = JSON.parse(await readText(join(dir, "package.json"))) as { name?: string };
     if (typeof pkg.name === "string" && pkg.name.length > 0) return pkg.name;
   } catch {
     /* fall through */

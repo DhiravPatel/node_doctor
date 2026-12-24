@@ -14,14 +14,22 @@
     "onLanguage:typescriptreact"
   ],
   "main": "./src/extension.js",
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": false,
+      "description": "node.doctor runs the copy installed in the workspace, so the workspace must be trusted first."
+    },
+    "virtualWorkspaces": false
+  },
   "contributes": {
     "configuration": {
       "title": "node.doctor",
       "properties": {
         "nodeDoctor.serverPath": {
           "type": "string",
+          "scope": "machine",
           "default": "",
-          "description": "Path to the node-doctor binary. Empty resolves node_modules/.bin, then npx."
+          "description": "Path to the node-doctor binary. Empty uses the workspace's installed @dhiravpatel/node-doctor, then npx."
         },
         "nodeDoctor.enable": {
           "type": "boolean",

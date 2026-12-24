@@ -20,15 +20,16 @@
  */
 
 import { relative, sep } from "node:path";
-import { readFile } from "node:fs/promises";
 import fg from "fast-glob";
 import { parseSource } from "./parse.ts";
 import { attachParents } from "./walk.ts";
 import { resolveScopes } from "./scope.ts";
 import { collectRequestHandlers } from "./request-path.ts";
+import { computeTaint } from "./taint.ts";
 import { collectModuleFacts, buildProjectGraph, type ProjectGraph, type WorkspacePackages } from "./graph.ts";
 import { BUILTIN_IGNORES, type NodeDoctorConfig } from "./config.ts";
 import { mapPool } from "./pool.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 
@@ -65,7 +66,7 @@ export interface ImpactReport {
 export const computeImpact = (graph: ProjectGraph, changedAbsolute: readonly string[]): ImpactReport => {
   // Reverse edges: importedFile → set of files that import it.
   const reverse = new Map<string, Set<string>>();
-  for (const [from, tos] of graph.importEdges()) {
+  for (const [from, tos] of graph.dependencyEdges()) {
     for (const to of tos) {
       const set = reverse.get(to) ?? new Set<string>();
       set.add(from);
@@ -162,7 +163,7 @@ export const buildImpactGraph = async (
     await mapPool(files, concurrency, async (filePath) => {
       let sourceText: string;
       try {
-        sourceText = await readFile(filePath, "utf8");
+        sourceText = await readText(filePath);
       } catch {
         return null;
       }
@@ -173,7 +174,7 @@ export const buildImpactGraph = async (
       const scope = resolveScopes(program);
       const handlers = collectRequestHandlers(program, scope);
       const normalizedFilePath = relative(rootDirectory, filePath).split(sep).join("/");
-      return collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers);
+      return collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, computeTaint(program, scope));
     })
   ).filter((f): f is NonNullable<typeof f> => f !== null);
 

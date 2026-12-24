@@ -39,7 +39,6 @@
  * Deterministic: files sorted, topics sorted, sites ordered (file, line).
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
@@ -50,6 +49,7 @@ import { parseSource } from "./parse.ts";
 import { createLocator } from "./location.ts";
 import { BUILTIN_IGNORES } from "./config.ts";
 import { mapPool } from "./pool.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Public shape.
@@ -567,7 +567,7 @@ export const buildQueueTopology = async (
     await mapPool(files, 8, async (filePath) => {
       let sourceText: string;
       try {
-        sourceText = await readFile(filePath, "utf8");
+        sourceText = await readText(filePath);
       } catch {
         return null;
       }

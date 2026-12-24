@@ -30,14 +30,12 @@
 
 import { readFile, stat } from "node:fs/promises";
 import { relative, sep } from "node:path";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import fg from "fast-glob";
 import { BUILTIN_IGNORES } from "./config.ts";
 import type { NodeDoctorConfig } from "./config.ts";
 import { PROVIDER_KEY_INLINE_RE, PEM_PRIVATE_KEY_RE, PLACEHOLDER_RE } from "./secret-patterns.ts";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "./git-exec.ts";
+import { readText, writeInside } from "./safe-fs.ts";
 
 // A secret is never in a multi-megabyte blob; cap the content read so a large
 // data file is skipped cheaply rather than slurped into memory.
@@ -346,7 +344,7 @@ const compileClaudeDeny = (deny: readonly string[]): CompiledPattern[] => {
 /** git-tracked files as normalized relative paths (empty when not a git repo). */
 const trackedFiles = async (rootDirectory: string): Promise<Set<string>> => {
   try {
-    const { stdout } = await execFileAsync("git", ["ls-files"], {
+    const { stdout } = await execGit(["ls-files"], {
       cwd: rootDirectory,
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -363,7 +361,7 @@ const trackedFiles = async (rootDirectory: string): Promise<Set<string>> => {
 
 const readFileOr = async (path: string): Promise<string | null> => {
   try {
-    return await readFile(path, "utf8");
+    return await readText(path);
   } catch {
     return null;
   }
@@ -580,7 +578,6 @@ export const applyContextHygiene = async (
   // Nothing sensitive → nothing to fence off. (No sensitive files ⟺ no entries.)
   if (entries.length === 0) return { written: [], unchanged: [] };
 
-  const { writeFile, mkdir } = await import("node:fs/promises");
   const { join } = await import("node:path");
 
   const written: string[] = [];
@@ -597,7 +594,7 @@ export const applyContextHygiene = async (
     const next = spliceManagedBlock(existing, block);
     if (next === existing) unchanged.push(path);
     else {
-      await writeFile(path, next);
+      await writeInside(rootDirectory, path, next);
       written.push(path);
     }
   }
@@ -626,8 +623,7 @@ export const applyContextHygiene = async (
     const nextText = `${JSON.stringify(merged, null, 2)}\n`;
     if (existingText === nextText) unchanged.push(path);
     else {
-      await mkdir(dir, { recursive: true });
-      await writeFile(path, nextText);
+      await writeInside(rootDirectory, path, nextText);
       written.push(path);
     }
   }

@@ -13,7 +13,8 @@ const esc = (s: string): string =>
     .replaceAll("&", "&amp;")
     .replaceAll("<", "&lt;")
     .replaceAll(">", "&gt;")
-    .replaceAll('"', "&quot;");
+    .replaceAll('"', "&quot;")
+    .replaceAll("'", "&#39;");
 
 const CATEGORY_COLORS: Record<Category, string> = {
   Security: "#3987e5",

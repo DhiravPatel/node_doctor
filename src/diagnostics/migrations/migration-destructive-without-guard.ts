@@ -82,6 +82,8 @@ const recordCopies = (text: string, offset: number, copies: Copies): void => {
   const note = (map: Map<string, number>, key: string): void => {
     if (!map.has(key)) map.set(key, offset);
   };
+  // The patterns below look ahead from many places. No hand-written copy is this long.
+  if (text.length > 10_000) return;
   const copy = COPY_TABLE_RE.exec(text);
   if (copy) {
     if (copy[3]!.trim().length > 0) return; // WHERE, JOIN, LIMIT: some rows stay behind

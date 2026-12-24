@@ -33,9 +33,9 @@ const FIX_MENU = `$ npx @dhiravpatel/node-doctor@latest fix .
     s) Skip
   > 1
 
-  → Handing 38 finding(s) to Claude Code. It runs in
-    auto-accept mode and will fix them end-to-end,
-    then re-scan to confirm.`;
+  → Handing 38 finding(s) to Claude Code. It asks
+    before each change. Pass --auto-approve to let it
+    work alone, in a repository you trust.`;
 
 const QUESTIONS = [
   ["Where does a post-await rejection go?", "Is there a try/catch that calls next(err), or an async wrapper? An unhandled rejection after the first await hangs the client."],

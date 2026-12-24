@@ -228,8 +228,8 @@ npx @dhiravpatel/node-doctor@latest fix .
     s) Skip
   > 1
 
-  → Handing 38 finding(s) to Claude Code. It runs in auto-accept mode and will
-    fix them end-to-end, then re-scan to confirm.
+  → Handing 38 finding(s) to Claude Code. It asks before each change. Pass
+    --auto-approve to let it work alone, in a repository you trust.
 ```
 
 The prompt groups findings by root cause, names the exact fix for each, and tells
@@ -242,7 +242,7 @@ launching anything.
 node-doctor fix .            # scan, then pick an agent from the menu
 node-doctor fix . --yes      # skip the menu, launch the first available agent
 node-doctor fix . --agent claude   # choose the agent explicitly
-node-doctor fix . --review   # agent asks before each edit (no auto-accept)
+node-doctor fix . --auto-approve   # agent edits and runs commands without asking
 node-doctor fix . --print    # just print the prompt for your own agent
 ```
 
@@ -304,7 +304,7 @@ Gate     --blocking <error|warning|none>
 Display  --category <c> (repeatable) · --no-warnings · --verbose
          --owners (group findings by CODEOWNERS team) · --risk (PR risk score, with --diff)
 Config   --config <path> · --ignore-tag <tag>
-Fix      --yes,-y · --agent <claude|codex|cursor> · --print · --review · --verify
+Fix      --yes,-y · --agent <claude|codex|cursor> · --print · --auto-approve · --verify
 ```
 
 Exit codes: `0` no blocking findings · `1` blocking findings · `2` tool error.
@@ -313,7 +313,8 @@ Exit codes: `0` no blocking findings · `1` blocking findings · `2` tool error.
 key in `package.json`), resolved by walking up to the repo root. A generated
 [JSON Schema](./schema/node-doctor.config.schema.json) gives editors autocomplete.
 Per-path `overrides` re-severity or disable diagnostics for a glob; `rootDir`
-redirects the scan.
+redirects the scan to a folder below the config. A `.js` config is read, not run, so
+it must hold plain values; `--config <file>` runs a file you name yourself.
 
 **Monorepos** are detected automatically: point node.doctor at a workspace root
 (npm/yarn/bun `workspaces` or `pnpm-workspace.yaml`) and it scans every member
@@ -335,7 +336,7 @@ Scaffold the whole thing in one command:
 npx @dhiravpatel/node-doctor@latest ci        # writes .github/workflows/node-doctor.yml
 ```
 
-The bundled [GitHub Action](./.github/action.yml) runs the baseline delta and, on
+The bundled [GitHub Action](./action.yml) runs the baseline delta and, on
 a pull request, **upserts a summary comment**, posts **inline review comments** on
 the changed lines, and publishes a **commit status** with the health score. Or
 wire it by hand:

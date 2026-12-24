@@ -8,6 +8,7 @@
  */
 
 const { existsSync } = require("node:fs");
+const { homedir } = require("node:os");
 const { join } = require("node:path");
 const vscode = require("vscode");
 const { LanguageClient, TransportKind } = require("vscode-languageclient/node");
@@ -24,10 +25,12 @@ function resolveServer(folder) {
   if (configured) return { command: configured, args: ["lsp"] };
 
   if (folder) {
-    const local = join(folder.uri.fsPath, "node_modules", ".bin", "node-doctor");
-    if (existsSync(local)) return { command: local, args: ["lsp"] };
+    // By package folder, not by `.bin/node-doctor`: an unrelated npm package is called `node-doctor`.
+    const local = join(folder.uri.fsPath, "node_modules", "@dhiravpatel", "node-doctor", "bin", "node-doctor.js");
+    if (existsSync(local)) return { command: "node", args: [local, "lsp"] };
   }
-  return { command: "npx", args: ["--yes", "node-doctor@latest", "lsp"] };
+  // `cwd` of the server is the home folder, so the workspace's own .npmrc is not read.
+  return { command: "npx", args: ["--yes", "@dhiravpatel/node-doctor@latest", "lsp"] };
 }
 
 function start(context) {
@@ -35,8 +38,8 @@ function start(context) {
   const { command, args } = resolveServer(folder);
 
   const serverOptions = {
-    run: { command, args, transport: TransportKind.stdio },
-    debug: { command, args, transport: TransportKind.stdio },
+    run: { command, args, transport: TransportKind.stdio, options: { cwd: homedir() } },
+    debug: { command, args, transport: TransportKind.stdio, options: { cwd: homedir() } },
   };
 
   const clientOptions = {
@@ -73,7 +76,7 @@ function activate(context) {
       // server only does file-scope analysis, so send the user to a terminal.
       const terminal = vscode.window.createTerminal("node.doctor");
       terminal.show();
-      terminal.sendText("npx node-doctor@latest .");
+      terminal.sendText("npx @dhiravpatel/node-doctor@latest .");
     }),
   );
 

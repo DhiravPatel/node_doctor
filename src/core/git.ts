@@ -77,9 +77,11 @@
 
 import { execFile } from "node:child_process";
 import type { ExecFileException } from "node:child_process";
-import { lstat, readFile, realpath, stat } from "node:fs/promises";
+import { lstat, realpath, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
+import { gitEnv, gitProgram, safeGitArgs } from "./git-exec.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Running git.
@@ -205,9 +207,21 @@ const firstLine = (text: string): string => {
  *     shorter, complete one, so it is never returned.
  */
 export async function runGit(args: string[], cwd: string): Promise<GitResult> {
+  const env = gitEnv(childEnv());
+  let program = "git";
+  let safeArgs: string[] = [];
+  try {
+    program = gitProgram();
+    safeArgs = await safeGitArgs(args, cwd, env);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT" && (await isDirectory(cwd))) {
+      throw new GitError("git-missing", "git could not be started (ENOENT). Install git and make sure it is on PATH — reviewing a change needs it.");
+    }
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw new GitError("failed", (error as Error).message);
+  }
   return await new Promise<GitResult>((settle, reject) => {
     execFile(
-      "git",
+      program,
       // Every command this module runs is a READ, so decline the optional index
       // lock: a review must not make the user's own `git add` fail on
       // index.lock. HONEST LIMIT, measured rather than assumed — this does NOT
@@ -215,8 +229,8 @@ export async function runGit(args: string[], cwd: string): Promise<GitResult> {
       // mtime changed with and without the flag, identically). It suppresses the
       // lock only for the commands that honour it, so it narrows the window
       // without closing it.
-      ["--no-optional-locks", ...args],
-      { cwd, env: childEnv(), maxBuffer: MAX_BUFFER, encoding: "utf8", windowsHide: true },
+      ["--no-optional-locks", ...safeArgs],
+      { cwd, env, maxBuffer: MAX_BUFFER, encoding: "utf8", windowsHide: true },
       (error: ExecFileException | null, stdout: string, stderr: string) => {
         if (!error) {
           settle({ ok: true, code: 0, stdout, stderr });
@@ -790,7 +804,7 @@ export async function readContent(dir: string, path: string, mode: ReviewMode): 
       const resolvedRoot = await realpath(root);
       const inside = relative(resolvedRoot, resolvedFull);
       if (inside === "" || inside === ".." || inside.startsWith(`..${sep}`) || isAbsolute(inside)) return null;
-      return await readFile(full, "utf8");
+      return await readText(full);
     } catch (error) {
       const code = (error as NodeJS.ErrnoException).code;
       if (code !== undefined && MISSING_FILE_CODES.has(code)) return null;

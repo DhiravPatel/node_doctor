@@ -85,6 +85,9 @@ const patternNames = (pattern: AstNode | null | undefined, out: [AstNode, string
     case "AssignmentPattern":
       patternNames(pattern.left, out);
       break;
+    case "TSParameterProperty": // `constructor(private users: UserService)`
+      patternNames(pattern.parameter, out);
+      break;
     case "RestElement":
       patternNames(pattern.argument, out);
       break;

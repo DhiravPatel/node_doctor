@@ -46,7 +46,6 @@
  * Deterministic: files globbed and sorted, keys sorted, no clock.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep, basename, dirname } from "node:path";
 
 import { BUILTIN_IGNORES, type NodeDoctorConfig } from "./config.ts";
@@ -55,6 +54,7 @@ import { attachParents, collectDescendants } from "./walk.ts";
 import { getStaticStringValue } from "./ast.ts";
 import { createLocator } from "./location.ts";
 import type { AstNode } from "./types.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 const LOCALE_GLOB = "**/*.json";
@@ -474,7 +474,7 @@ export const buildI18nReport = async (
     if (tag === null) continue;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(await readFile(filePath, "utf8"));
+      parsed = JSON.parse(await readText(filePath));
     } catch {
       continue; // unparseable JSON is not a catalogue we can reason about
     }
@@ -552,7 +552,7 @@ export const buildI18nReport = async (
   for (const filePath of sourceFiles) {
     let sourceText: string;
     try {
-      sourceText = await readFile(filePath, "utf8");
+      sourceText = await readText(filePath);
     } catch {
       continue;
     }

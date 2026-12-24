@@ -25,11 +25,12 @@
  * write.
  */
 
-import { access, mkdir, writeFile } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { capabilitiesSatisfied, discoverProject } from "./project.ts";
 import type { ProjectInfo } from "./project.ts";
 import { DIAGNOSTICS_BY_ID } from "./registry.ts";
+import { writeInside } from "./safe-fs.ts";
 
 export interface ConventionTarget {
   /** Stable id used by `--target`. */
@@ -509,8 +510,7 @@ export const writeConventions = async (options: WriteConventionsOptions): Promis
       skipped.push(full);
       continue;
     }
-    await mkdir(dirname(full), { recursive: true });
-    await writeFile(full, content);
+    await writeInside(options.rootDirectory, full, content);
     written.push(full);
   }
 

@@ -66,6 +66,7 @@ import {
   toScanRelative,
 } from "./git.ts";
 import type { ChangeStatus, LineRange, ReviewMode } from "./git.ts";
+import { readText } from "./safe-fs.ts";
 
 /** Extensions the analyzer can parse. Mirrors the CLI's own source filter. */
 const SOURCE_EXT = /\.(m?[jt]sx?|cjs|cts|mjs|mts)$/i;
@@ -283,7 +284,7 @@ const scopeFromList = async (request: ScopeRequest, scanDir: string): Promise<Di
     // A deleted path in the list is not something to analyse. Reading it would
     // mark the report incomplete, which was measured to turn a gate into a pass.
     try {
-      await readFile(absPath, "utf8");
+      await readText(absPath);
     } catch {
       continue;
     }

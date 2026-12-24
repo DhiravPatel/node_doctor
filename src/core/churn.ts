@@ -41,10 +41,7 @@
  * always produces the same output.
  */
 
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
-
-const execFileAsync = promisify(execFile);
+import { execGit } from "./git-exec.ts";
 
 /** How far back the log is read. Bounded so a deep repository stays fast. */
 export const DEFAULT_COMMIT_WINDOW = 500;
@@ -59,10 +56,9 @@ interface GitResult {
 
 const gitRun = async (cwd: string, args: string[]): Promise<GitResult> => {
   try {
-    const { stdout } = await execFileAsync("git", args, {
+    const { stdout } = await execGit(args, {
       cwd,
       maxBuffer: 64 * 1024 * 1024,
-      windowsHide: true,
     });
     return { stdout, gitMissing: false };
   } catch (error) {

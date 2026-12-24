@@ -72,7 +72,9 @@ export const walk = (root: AstNode, visitor: WalkVisitor): void => {
     const frame = stack[stack.length - 1]!;
     if (!frame.entered) {
       frame.entered = true;
-      frame.node.parent = frame.parent;
+      // The root of a subtree keeps the parent it has: clearing it would cut the
+      // subtree off for everything that later climbs out of it.
+      if (frame.parent !== null || frame.node.parent === undefined) frame.node.parent = frame.parent;
       if (enter) enter(frame.node, frame.parent);
       frame.children = [...childNodes(frame.node)];
     }

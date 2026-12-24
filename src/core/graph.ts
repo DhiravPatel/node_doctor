@@ -12,16 +12,17 @@
  * analysis sound-toward-silence.
  */
 
-import { dirname, resolve as resolvePath } from "node:path";
-import type { AstNode } from "./types.ts";
+import { dirname, resolve as resolvePath, sep } from "node:path";
+import type { AstNode, TaintLookup } from "./types.ts";
 import type { ScopeResolver } from "./scope.ts";
 import { walk, collectDescendants } from "./walk.ts";
 import { getMethodName, isFunctionLike } from "./ast.ts";
 import { importUses } from "./import-use.ts";
+import { collectModuleValues, createValueResolver, requiredPaths, type ModuleValues } from "./value-resolver.ts";
+import { createImportResolver } from "./module-resolution.ts";
+import { collectInjectionsThroughCalls, type TaintedSinkSite } from "./request-flow.ts";
 import { summarizeEffects, type EffectSummary } from "./effects.ts";
 import { SYNC_IO_METHODS } from "./signals.ts";
-import { computeInterproceduralTaint, collectTaintedSinkSites } from "./interprocedural-taint.ts";
-import type { TaintedSinkSite } from "./interprocedural-taint.ts";
 
 /** Facts collected for one module during Phase A. */
 export interface ModuleFacts {
@@ -38,6 +39,12 @@ export interface ModuleFacts {
   imports: Map<string, { source: string; imported: string }>;
   /** Imports TypeScript erases: every name is used only as a type, or not at all. */
   erasedImports: Set<string>;
+  /** What the module exports, in either module system, for resolving calls into it. */
+  values: ModuleValues;
+  /** Relative and package paths this file `require`s, at any depth. */
+  requires: string[];
+  sourceText: string;
+  taintedBindings: TaintLookup;
 }
 
 export interface ReachableEffect {
@@ -51,20 +58,6 @@ export interface ReachableEffect {
   via: string[];
 }
 
-const CANDIDATE_EXTENSIONS = [
-  ".ts",
-  ".tsx",
-  ".mts",
-  ".cts",
-  ".js",
-  ".jsx",
-  ".mjs",
-  ".cjs",
-  "/index.ts",
-  "/index.js",
-  "/index.mjs",
-];
-
 /** Collect the top-level function/exported/import facts for one module. */
 export const collectModuleFacts = (
   filePath: string,
@@ -72,6 +65,8 @@ export const collectModuleFacts = (
   program: AstNode,
   scope: ScopeResolver,
   handlers: Set<AstNode>,
+  sourceText: string,
+  taintedBindings: TaintLookup,
 ): ModuleFacts => {
   const localFunctions = new Map<string, AstNode>();
   const exportedFunctions = new Map<string, AstNode>();
@@ -143,6 +138,10 @@ export const collectModuleFacts = (
     exportedFunctions,
     imports,
     erasedImports,
+    values: collectModuleValues(program),
+    requires: sourceText.includes("require(") ? requiredPaths(program) : [],
+    sourceText,
+    taintedBindings,
   };
 };
 
@@ -150,6 +149,8 @@ export interface ProjectGraph {
   modules: Map<string, ModuleFacts>;
   /** Resolve a call node to a concrete function node, across files. */
   resolveCallee(call: AstNode, fromFile: string): AstNode | null;
+  /** Like `resolveCallee`, with the module the function lives in. */
+  resolveCall(call: AstNode, fromFile: string): { fn: AstNode; module: ModuleFacts } | null;
   /** Is `fn` reachable from any request handler? */
   isReachableFromHandler(fn: AstNode): boolean;
   /** Effects summary for a function (cached). */
@@ -160,15 +161,13 @@ export interface ProjectGraph {
   resolveImport(spec: string, fromFile: string): string | null;
   /** In-project import edges: file path → set of imported file paths. */
   importEdges(): Map<string, Set<string>>;
+  /** `importEdges` plus every `require`: which files a change in another can affect. */
+  dependencyEdges(): Map<string, Set<string>>;
   /** Is the import edge from→to on a cycle? */
   isCycleEdge(fromFile: string, toFile: string): boolean;
   /** Does the project contain any import cycle? */
   hasCycles(): boolean;
-  /** Parameters of `fn` that carry caller-controlled data (§56, interprocedural). */
-  taintedParamsOf(fn: AstNode): Set<string>;
-  /** Hop trail handler → … → `fn`, for explaining a cross-file taint path. */
-  taintPathTo(fn: AstNode): string[];
-  /** Injection sinks in helpers that caller data reaches through the call graph. */
+  /** Injection sinks that request text reaches through calls (§56). */
   taintedSinkSites(): TaintedSinkSite[];
 }
 
@@ -179,44 +178,49 @@ export interface ProjectGraph {
  */
 export type WorkspacePackages = ReadonlyMap<string, string>;
 
-/** Resolve an import specifier to an absolute file key in `modules`. */
-const resolveModule = (
-  spec: string,
-  fromFile: string,
-  modules: Map<string, ModuleFacts>,
-  workspacePackages: WorkspacePackages,
-): ModuleFacts | null => {
-  if (!spec.startsWith(".")) {
-    // A bare specifier is only in-project if it names a workspace member.
-    if (workspacePackages.size === 0) return null;
-    for (const [name, root] of workspacePackages) {
-      if (spec !== name && !spec.startsWith(name + "/")) continue;
-      const subpath = spec === name ? "" : spec.slice(name.length + 1);
-      const base = subpath ? resolvePath(root, subpath) : root;
-      if (modules.has(base)) return modules.get(base)!;
-      for (const ext of CANDIDATE_EXTENSIONS) {
-        const candidate = base.endsWith(ext) ? base : base + ext;
-        if (modules.has(candidate)) return modules.get(candidate)!;
-      }
-      // Bare package import → its entry point.
-      for (const entry of ["/src/index.ts", "/src/index.js", "/index.ts", "/index.js"]) {
-        if (modules.has(base + entry)) return modules.get(base + entry)!;
-      }
+/** The folder the scan started from, or the one holding every package when there are several. */
+const scanRootOf = (facts: readonly ModuleFacts[]): string => {
+  let root: string | null = null;
+  for (const f of facts) {
+    const own = f.filePath.endsWith(f.normalizedFilePath) ? f.filePath.slice(0, -f.normalizedFilePath.length - 1) : dirname(f.filePath);
+    root ??= own;
+    while (root !== own && !own.startsWith(root + sep) && root !== dirname(root)) root = dirname(root);
+  }
+  return root ?? "/";
+};
+
+/** The file a workspace package's import names, by the package's folder. */
+const resolveWorkspaceImport = (spec: string, modules: ReadonlyMap<string, ModuleFacts>, packages: WorkspacePackages, resolve: (spec: string, fromFile: string) => string | null): string | null => {
+  for (const [name, root] of packages) {
+    if (spec !== name && !spec.startsWith(name + "/")) continue;
+    if (spec !== name) {
+      const hit = resolve(`.${spec.slice(name.length)}`, resolvePath(root, "package.json"));
+      if (hit) return hit;
     }
-    return null;
-  }
-  const base = resolvePath(dirname(fromFile), spec);
-  if (modules.has(base)) return modules.get(base)!;
-  for (const ext of CANDIDATE_EXTENSIONS) {
-    const candidate = base.endsWith(ext) ? base : base + ext;
-    if (modules.has(candidate)) return modules.get(candidate)!;
-  }
-  // A ".js" specifier often maps to a ".ts" source (NodeNext rewriting).
-  const withoutExt = base.replace(/\.(js|mjs|cjs|jsx)$/i, "");
-  for (const ext of CANDIDATE_EXTENSIONS) {
-    if (modules.has(withoutExt + ext)) return modules.get(withoutExt + ext)!;
+    // Bare package import → its entry point.
+    for (const entry of ["/src/index.ts", "/src/index.js", "/index.ts", "/index.js"]) if (modules.has(root + entry)) return root + entry;
   }
   return null;
+};
+
+/**
+ * `if (!key) key = scryptSync(…)`, `key ??= readFileSync(…)` into a module variable:
+ * the work happens on first use and never again, so it does not block each request.
+ */
+const isFirstUseOnly = (call: AstNode, scope: ScopeResolver): boolean => {
+  let at = call as AstNode | null | undefined;
+  while (at && at.type !== "AssignmentExpression" && !isFunctionLike(at)) at = at.parent as AstNode | null | undefined;
+  if (at?.type !== "AssignmentExpression" || at.left?.type !== "Identifier") return false;
+  if (scope.resolveIdentifier(at.left)?.scopeKind !== "module") return false;
+  if (at.operator === "??=" || at.operator === "||=") return true;
+  const name = at.left.name;
+  for (let n = at.parent as AstNode | null | undefined; n && !isFunctionLike(n); n = n.parent as AstNode | null | undefined) {
+    if (n.type !== "IfStatement") continue;
+    const test = n.test as AstNode;
+    if (test.type === "UnaryExpression" && test.operator === "!" && test.argument?.name === name) return true;
+    if (test.type === "BinaryExpression" && /^={2,3}$/.test(test.operator) && test.left?.name === name && (test.right?.value === null || test.right?.name === "undefined")) return true;
+  }
+  return false;
 };
 
 /** Build the project graph and compute reachability from handlers. */
@@ -247,7 +251,37 @@ export const buildProjectGraph = (
     return cached;
   };
 
-  const resolveCallee = (call: AstNode, fromFile: string): AstNode | null => {
+  const resolvePathOf = createImportResolver(scanRootOf(moduleFactsList), modules);
+  const resolveModule = (spec: string, fromFile: string): ModuleFacts | null => {
+    const path = resolvePathOf(spec, fromFile) ?? (spec.startsWith(".") ? null : resolveWorkspaceImport(spec, modules, workspacePackages, resolvePathOf));
+    return path === null ? null : modules.get(path)!;
+  };
+  // `import { Props } from "./x"` where `Props` is a type there: also erased, even
+  // when decorator metadata mentions it, since a type has no value to emit.
+  for (const facts of moduleFactsList) {
+    for (const [name, { source, imported }] of facts.imports) {
+      if (facts.erasedImports.has(name)) continue;
+      const exported = resolveModule(source, facts.filePath)?.values.named.get(imported)?.type;
+      if (exported === "TSTypeAliasDeclaration" || exported === "TSInterfaceDeclaration") facts.erasedImports.add(name);
+    }
+  }
+
+  const resolver = createValueResolver<ModuleFacts>((source, from) => resolveModule(source, from.filePath));
+  const calls = new Map<AstNode, { fn: AstNode; module: ModuleFacts } | null>();
+  const resolveCall = (call: AstNode, fromFile: string): { fn: AstNode; module: ModuleFacts } | null => {
+    let found = calls.get(call);
+    if (found === undefined) {
+      const facts = modules.get(fromFile);
+      found = facts ? resolver.calledFunction(call, facts) : null;
+      const simple = found ? null : resolveByName(call, fromFile);
+      if (simple) found = { fn: simple, module: fnModule.get(simple)! };
+      calls.set(call, found);
+    }
+    return found;
+  };
+  const resolveCallee = (call: AstNode, fromFile: string): AstNode | null => resolveCall(call, fromFile)?.fn ?? null;
+
+  const resolveByName = (call: AstNode, fromFile: string): AstNode | null => {
     const facts = modules.get(fromFile);
     if (!facts) return null;
     const callee = call.callee;
@@ -260,7 +294,7 @@ export const buildProjectGraph = (
       if (local) return local;
       const imp = facts.imports.get(name);
       if (imp) {
-        const target = resolveModule(imp.source, fromFile, modules, workspacePackages);
+        const target = resolveModule(imp.source, fromFile);
         if (target) {
           const fn =
             target.exportedFunctions.get(imp.imported) ??
@@ -276,7 +310,7 @@ export const buildProjectGraph = (
       const imp = facts.imports.get(callee.object.name);
       const method = getMethodName(call);
       if (imp && imp.imported === "*" && method) {
-        const target = resolveModule(imp.source, fromFile, modules, workspacePackages);
+        const target = resolveModule(imp.source, fromFile);
         if (target) {
           const fn = target.exportedFunctions.get(method);
           if (fn) return fn;
@@ -315,7 +349,7 @@ export const buildProjectGraph = (
   }
 
   const resolveImport = (spec: string, fromFile: string): string | null =>
-    resolveModule(spec, fromFile, modules, workspacePackages)?.filePath ?? null;
+    resolveModule(spec, fromFile)?.filePath ?? null;
 
   let importEdgesCache: Map<string, Set<string>> | null = null;
   const importEdges = (): Map<string, Set<string>> => {
@@ -324,12 +358,23 @@ export const buildProjectGraph = (
     for (const facts of modules.values()) {
       const targets = new Set<string>();
       for (const { source } of facts.imports.values()) {
-        const t = resolveModule(source, facts.filePath, modules, workspacePackages);
+        const t = resolveModule(source, facts.filePath);
         if (t && t.filePath !== facts.filePath) targets.add(t.filePath);
       }
       edges.set(facts.filePath, targets);
     }
     importEdgesCache = edges;
+    return edges;
+  };
+
+  const dependencyEdges = (): Map<string, Set<string>> => {
+    const edges = new Map([...importEdges()].map(([file, targets]) => [file, new Set(targets)] as const));
+    for (const facts of modules.values()) {
+      for (const source of facts.requires) {
+        const target = resolveModule(source, facts.filePath);
+        if (target && target.filePath !== facts.filePath) edges.get(facts.filePath)!.add(target.filePath);
+      }
+    }
     return edges;
   };
 
@@ -340,7 +385,7 @@ export const buildProjectGraph = (
       const targets = new Set<string>();
       for (const [name, { source }] of facts.imports) {
         if (facts.erasedImports.has(name)) continue;
-        const t = resolveModule(source, facts.filePath, modules, workspacePackages);
+        const t = resolveModule(source, facts.filePath);
         if (t && t.filePath !== facts.filePath) targets.add(t.filePath);
       }
       edges.set(facts.filePath, targets);
@@ -383,15 +428,6 @@ export const buildProjectGraph = (
     cycleEdges().get(fromFile)?.has(toFile) ?? false;
   const hasCycles = (): boolean => cycleEdges().size > 0;
 
-  // Interprocedural taint is only computed if a diagnostic actually asks for it.
-  let interproceduralTaint: import("./interprocedural-taint.ts").InterproceduralTaint | null = null;
-  const ensureTaint = (): import("./interprocedural-taint.ts").InterproceduralTaint => {
-    if (!interproceduralTaint) {
-      interproceduralTaint = computeInterproceduralTaint(graph);
-    }
-    return interproceduralTaint;
-  };
-
   // Both site collections are whole-project walks, and Phase B calls them once
   // per file — memoizing turns an accidental O(files x project) into O(project).
   // On a 427-file package that is 17s → 1s.
@@ -405,15 +441,18 @@ export const buildProjectGraph = (
   const graph: ProjectGraph = {
     modules,
     resolveCallee,
+    resolveCall,
     isReachableFromHandler: (fn) => reachable.has(fn),
     effectsOf,
     resolveImport,
     importEdges,
+    dependencyEdges,
     isCycleEdge,
     hasCycles,
-    taintedParamsOf: (fn) => ensureTaint().taintedParams.get(fn) ?? new Set<string>(),
-    taintPathTo: (fn) => (ensureTaint().pathTo.get(fn) ?? []).map((h) => h.label),
-    taintedSinkSites: () => (taintedSites ??= Object.freeze(collectTaintedSinkSites(graph, ensureTaint())) as TaintedSinkSite[]),
+    taintedSinkSites: () => {
+      taintedSites ??= Object.freeze(collectInjectionsThroughCalls(graph)) as TaintedSinkSite[];
+      return taintedSites;
+    },
     reachableSyncIoSites: () => {
       if (syncIoSites) return syncIoSites;
       const sites: ReachableEffect[] = [];
@@ -431,11 +470,12 @@ export const buildProjectGraph = (
           fn.body ?? fn,
           (n) => n.type === "CallExpression",
           isFunctionLike,
+          true, // `() => readFileSync(p)`: the body is the call itself
         );
         for (const call of calls) {
           if (seen.has(call)) continue;
           const method = getMethodName(call);
-          if (method && SYNC_IO_METHODS.has(method)) {
+          if (method && SYNC_IO_METHODS.has(method) && !isFirstUseOnly(call, facts.scope)) {
             seen.add(call);
             sites.push({
               filePath: facts.filePath,

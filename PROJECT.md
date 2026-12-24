@@ -13,7 +13,7 @@ Deterministic static analysis for Node.js backends — built for the class of de
 [![Node](https://img.shields.io/node/v/node-doctor.svg)](#requirements)
 
 ```bash
-npx node-doctor@latest .
+npx @dhiravpatel/node-doctor@latest .
 ```
 
 </div>
@@ -97,7 +97,7 @@ is written correctly the first time instead of caught afterward.
 Run it against the current directory with no install:
 
 ```bash
-npx node-doctor@latest .
+npx @dhiravpatel/node-doctor@latest .
 ```
 
 Typical output on a codebase that needs help:
@@ -130,13 +130,13 @@ Typical output on a codebase that needs help:
 See the whole ruleset and when each rule applies:
 
 ```bash
-npx node-doctor@latest rules
+npx @dhiravpatel/node-doctor@latest rules
 ```
 
 Machine-readable report for scripting or CI:
 
 ```bash
-npx node-doctor@latest . --json
+npx @dhiravpatel/node-doctor@latest . --json
 ```
 
 ---
@@ -257,17 +257,17 @@ rule and easy to ship to production.
 **Run without installing (recommended for occasional scans and CI):**
 
 ```bash
-npx node-doctor@latest .
+npx @dhiravpatel/node-doctor@latest .
 ```
 
 **Install as a project dev dependency (recommended for teams):**
 
 ```bash
-npm install --save-dev node-doctor
+npm install --save-dev @dhiravpatel/node-doctor
 # or
-pnpm add -D node-doctor
+pnpm add -D @dhiravpatel/node-doctor
 # or
-yarn add -D node-doctor
+yarn add -D @dhiravpatel/node-doctor
 ```
 
 Then add a script to `package.json`:
@@ -284,7 +284,7 @@ Then add a script to `package.json`:
 **Install globally (for ad-hoc use across many repos):**
 
 ```bash
-npm install -g node-doctor
+npm install -g @dhiravpatel/node-doctor
 node-doctor ~/code/some-service
 ```
 
@@ -1564,7 +1564,10 @@ Available tags include: `async`, `concurrency`, `network`, `event-loop`,
 A `node-doctor.config.json` / `.jsonc` / `.js` (or a `nodeDoctor` key in
 `package.json`) sets defaults so they do not have to be passed on every
 invocation. Resolution walks up from the scan root to the repo boundary, so a
-nested package inherits the repo-root config:
+nested package inherits the repo-root config. A `.js` config is **read, not run**:
+it must hold plain values, because a config that arrives in a pull request would
+otherwise run code on the machine that scans it. Name a file with `--config` to run
+one you trust:
 
 ```js
 // node-doctor.config.js
@@ -1657,32 +1660,38 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
 
-      - name: Scan base branch (baseline)
+      # Installed outside the checkout, so nothing in the pull request decides what runs.
+      - name: Install node.doctor
         run: |
-          git checkout --detach origin/${{ github.base_ref }}
-          npx node-doctor@latest . --json-out /tmp/baseline.json --blocking none
+          mkdir -p "$RUNNER_TEMP/tool" && cd "$RUNNER_TEMP/tool"
+          npm install --prefix "$RUNNER_TEMP/tool" --ignore-scripts --no-audit --no-fund @dhiravpatel/node-doctor@latest
+          echo "DOCTOR=$RUNNER_TEMP/tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js" >> "$GITHUB_ENV"
+
+      # Branch names come from whoever opened the pull request, so they arrive
+      # through `env`. Written as ${{ }} in the script, one could run commands.
+      - name: Scan base branch (baseline)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git checkout --detach "refs/remotes/origin/$BASE_REF"
+          node "$DOCTOR" . --json-out "$RUNNER_TEMP/baseline.json" --blocking none
 
       - name: Scan head
         run: |
-          git checkout --detach ${{ github.sha }}
-          npx node-doctor@latest . --json-out /tmp/current.json --blocking none
+          git checkout --detach "$GITHUB_SHA"
+          node "$DOCTOR" . --json-out "$RUNNER_TEMP/current.json" --blocking none
 
       - name: Report introduced findings only
-        run: |
-          npx node-doctor@latest delta \
-            --baseline /tmp/baseline.json \
-            --current /tmp/current.json \
-            --blocking error
+        run: node "$DOCTOR" delta --baseline "$RUNNER_TEMP/baseline.json" --current "$RUNNER_TEMP/current.json" --blocking error
 ```
 
 The two baseline scans use `--blocking none` (they are informational — they must
@@ -1720,10 +1729,10 @@ node-doctor:
   script:
     - git fetch origin $CI_MERGE_REQUEST_TARGET_BRANCH_NAME
     - git checkout FETCH_HEAD
-    - npx node-doctor@latest . --json-out baseline.json --blocking none
+    - npx @dhiravpatel/node-doctor@latest . --json-out baseline.json --blocking none
     - git checkout $CI_COMMIT_SHA
-    - npx node-doctor@latest . --json-out current.json --blocking none
-    - npx node-doctor@latest delta --baseline baseline.json --current current.json --blocking error
+    - npx @dhiravpatel/node-doctor@latest . --json-out current.json --blocking none
+    - npx @dhiravpatel/node-doctor@latest delta --baseline baseline.json --current current.json --blocking error
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
 ```
@@ -1757,7 +1766,7 @@ the code**, so the code is correct the first time.
 ### Install the skill
 
 ```bash
-npx node-doctor@latest install
+npx @dhiravpatel/node-doctor@latest install
 ```
 
 This writes a skill/rules file into your agent's config — Claude Code, Cursor,

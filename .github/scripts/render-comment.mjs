@@ -11,11 +11,13 @@
  */
 
 import { readFileSync, appendFileSync } from "node:fs";
+import { plain } from "./plain.mjs";
 
 const MARKER = "<!-- node-doctor:summary -->";
 const SEVERITY_ICON = { error: "🔴", warn: "🟡" };
 const scoreEmoji = (s) => (s >= 75 ? "🟢" : s >= 50 ? "🟡" : "🔴");
-const cell = (s) => String(s).replace(/\|/g, "\\|").replace(/\n/g, " ").trim();
+const cell = (s) => plain(s).replace(/\|/g, "\\|");
+const code = (s) => cell(s).replace(/`/g, "'");
 
 const readJson = (path) => {
   try {
@@ -28,7 +30,7 @@ const readJson = (path) => {
 const rows = (findings, limit = 50) => {
   const body = findings
     .slice(0, limit)
-    .map((f) => `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${f.diagnostic}\` | \`${cell(f.normalizedFilePath)}:${f.line}\` | ${cell(f.message)} |`)
+    .map((f) => `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${code(f.diagnostic)}\` | \`${code(f.normalizedFilePath)}:${f.line}\` | ${cell(f.message)} |`)
     .join("\n");
   const more = findings.length > limit ? `\n\n…and ${findings.length - limit} more.` : "";
   return `| Severity | Diagnostic | Location | Message |\n| --- | --- | --- | --- |\n${body}${more}`;

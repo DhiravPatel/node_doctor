@@ -29,7 +29,6 @@
  * models in schema order. Offline, dependency-free.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
@@ -43,6 +42,7 @@ import { mapPool } from "./pool.ts";
 import { queryTarget, taggedTemplateTarget, isDbReceiver } from "./data-map.ts";
 import { parsePrismaSchema } from "./prisma-schema.ts";
 import type { PrismaModel, PrismaSchema } from "./prisma-schema.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Public shape.
@@ -753,7 +753,7 @@ export const buildSchemaDriftReport = async (
   const sources: string[] = [];
   for (const f of schemaFiles) {
     try {
-      sources.push(await readFile(f, "utf8"));
+      sources.push(await readText(f));
     } catch {
       /* unreadable schema file — skip */
     }
@@ -782,7 +782,7 @@ export const buildSchemaDriftReport = async (
     await mapPool(files, 8, async (filePath) => {
       let sourceText: string;
       try {
-        sourceText = await readFile(filePath, "utf8");
+        sourceText = await readText(filePath);
       } catch {
         return null;
       }

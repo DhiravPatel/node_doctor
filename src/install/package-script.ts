@@ -5,11 +5,13 @@
  * package manager (off by default — that's a network install).
  */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, dirname, parse as parsePath } from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import { findProgram } from "../core/programs.ts";
+import { writeInside } from "../core/safe-fs.ts";
 
 const execFileAsync = promisify(execFile);
 
@@ -33,16 +35,19 @@ export const detectPackageManager = (dir: string): "npm" | "pnpm" | "yarn" | "bu
   return "npm";
 };
 
+/** The scoped name. Plain `node-doctor` on npm is another author's package. */
+const PACKAGE = "@dhiravpatel/node-doctor";
+
 const addDevDepArgs = (pm: string): string[] => {
   switch (pm) {
     case "pnpm":
-      return ["add", "-D", "node-doctor"];
+      return ["add", "-D", PACKAGE];
     case "yarn":
-      return ["add", "-D", "node-doctor"];
+      return ["add", "-D", PACKAGE];
     case "bun":
-      return ["add", "-d", "node-doctor"];
+      return ["add", "-d", PACKAGE];
     default:
-      return ["install", "-D", "node-doctor"];
+      return ["install", "-D", PACKAGE];
   }
 };
 
@@ -72,7 +77,7 @@ export const installPackageScript = async (options: PackageScriptOptions = {}): 
   let scriptAdded = false;
   if (!pkg.scripts[scriptName]) {
     pkg.scripts[scriptName] = "node-doctor";
-    await writeFile(pkgPath, JSON.stringify(pkg, null, 2) + "\n");
+    await writeInside(dirname(pkgPath), pkgPath, JSON.stringify(pkg, null, 2) + "\n");
     scriptAdded = true;
   }
 
@@ -81,7 +86,7 @@ export const installPackageScript = async (options: PackageScriptOptions = {}): 
     const pkgDir = dirname(pkgPath);
     const pm = detectPackageManager(pkgDir);
     try {
-      await execFileAsync(pm, addDevDepArgs(pm), { cwd: pkgDir });
+      await execFileAsync(findProgram(pm) ?? pm, addDevDepArgs(pm), { cwd: pkgDir });
       devDependencyAdded = true;
     } catch {
       /* network/PM failure — the script still works via npx */

@@ -36,15 +36,17 @@ const TYPE_ONLY = new Set([
 const hasDecorators = (n: AstNode | null | undefined): boolean => ((n?.decorators as AstNode[] | undefined)?.length ?? 0) > 0;
 
 /**
- * With `emitDecoratorMetadata`, the parameter and property types of a decorated
- * class are emitted as values and read when the class is defined. This is the
- * classic circular-import crash of NestJS services, so those types count.
+ * With `emitDecoratorMetadata`, the types of a decorated class's constructor, and of
+ * each decorated member, are emitted as values and read when the class is defined.
+ * This is the classic circular-import crash of NestJS services, so those types count.
+ * A method with no decorator of its own emits nothing.
  */
-const emitsTypeMetadata = (cls: AstNode): boolean =>
-  hasDecorators(cls) ||
-  ((cls.body?.body as AstNode[]) ?? []).some(
-    (m) => hasDecorators(m) || ((m.value?.params as AstNode[] | undefined) ?? []).some((p) => hasDecorators(p)),
-  );
+const emitsTypeMetadata = (member: AstNode): boolean =>
+  hasDecorators(member) ||
+  ((member.value?.params as AstNode[] | undefined) ?? []).some((p) => hasDecorators(p) || hasDecorators(p.parameter)) ||
+  (member.kind === "constructor" && hasDecorators(member.parent?.parent as AstNode | undefined));
+
+const MEMBER_RE = /^(?:MethodDefinition|PropertyDefinition|AccessorProperty)$/;
 
 /** A name that is a label here, not a read: `x.name`, `{ name: 1 }`, `name() {}`. */
 const isLabel = (child: AstNode, parent: AstNode): boolean => {
@@ -59,7 +61,7 @@ interface Position {
   node: AstNode;
   erased: boolean;
   deferred: boolean;
-  /** Inside a class whose types are emitted as metadata. */
+  /** Inside a class member whose types are emitted as metadata. */
   metadata: boolean;
   /** `(function () { … })()`: called right where it is written. */
   called: boolean;
@@ -83,8 +85,7 @@ export const importUses = (program: AstNode, names: ReadonlySet<string>): Map<st
       record(node.name, erased ? (metadata ? "load" : "type") : deferred ? "call" : "load");
     }
 
-    const isClass = node.type === "ClassDeclaration" || node.type === "ClassExpression";
-    const inMetadata = isClass ? emitsTypeMetadata(node) : metadata;
+    const inMetadata = MEMBER_RE.test(node.type) ? emitsTypeMetadata(node) : metadata;
     const typeOnly =
       erased || TYPE_ONLY.has(node.type) || (node.type === "ExportNamedDeclaration" && node.exportKind === "type") || (node.type === "ExportSpecifier" && node.exportKind === "type");
     const isFunction = isFunctionLike(node);

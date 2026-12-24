@@ -5,7 +5,7 @@
  * which is right for wording a message and too wide for making a claim: a row
  * fetched BY a request id is "derived" too. This follows only steps that hand the
  * caller's text on unchanged — a property, `JSON.parse`, `trim`, a variable, a
- * `for…of` element — and stops at anything else. An unknown function may escape
+ * `for…of` element, a place inside a longer string — and stops at anything else. An unknown function may escape
  * its argument, `Number()` does, and a value tested anywhere in the function may
  * have been validated. All of those count as "not proven".
  */
@@ -13,10 +13,16 @@
 import type { AstNode, DiagnosticContext } from "./types.ts";
 import { getCalleeName, getMethodName, isFunctionLike, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
 import type { Binding } from "./scope.ts";
-import { findDescendant } from "./walk.ts";
+import { walk } from "./walk.ts";
+
+/** What the question needs to know about a file. A rule's context already has it. */
+export interface RequestDataContext extends Pick<DiagnosticContext, "program" | "scope" | "sourceText" | "taintedBindings"> {
+  /** Parameters known to be given raw request data by a caller in another function. */
+  rawParams?: ReadonlySet<Binding>;
+}
 
 /** Every value a binding is given, as recorded by the caller's own index. */
-export type WritesTo = (binding: Binding, ctx: DiagnosticContext) => AstNode[];
+export type WritesTo = (binding: Binding, ctx: RequestDataContext) => AstNode[];
 
 const CALLER_PARTS = new Set(["body", "query", "params", "headers", "cookies"]);
 /** AdonisJS and Hono read the request through methods. */
@@ -32,7 +38,7 @@ const propertyName = (n: AstNode): string | null =>
   n.computed ? (typeof n.property?.value === "string" ? n.property.value : null) : (n.property?.name ?? null);
 
 /** `req`, `request`, `ctx`, or `ctx.request`. */
-const isRequestObject = (raw: AstNode | null | undefined, ctx: DiagnosticContext): boolean => {
+const isRequestObject = (raw: AstNode | null | undefined, ctx: RequestDataContext): boolean => {
   const n = unwrapChain(raw);
   if (n?.type === "MemberExpression") return ["req", "request"].includes(propertyName(n) ?? "") && isRequestObject(n.object, ctx);
   return n?.type === "Identifier" && REQUEST_ROOTS.has(n.name) && ctx.taintedBindings.hasRef(n);
@@ -44,30 +50,63 @@ const enclosingFunction = (n: AstNode): AstNode | null => {
   return at ?? null;
 };
 
-/** `if (isNaN(x)) …`, `ALLOWED.includes(x)`, `/^\d+$/.test(x)`, `typeof x === "number"` in the same function. */
-const isCheckedNearby = (value: AstNode, ctx: DiagnosticContext): boolean => {
-  const fn = enclosingFunction(value);
-  if (!fn) return false;
-  const text = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "");
-  const wanted = text(value);
-  const isValue = (n: AstNode): boolean => text(n) === wanted;
-  return (
-    findDescendant(fn, (n) => {
-      // `typeof x === "string"` proves nothing here: a string is what injects.
-      if (n.type === "UnaryExpression" && n.operator === "typeof") {
-        const other = n.parent?.type === "BinaryExpression" ? (n.parent.left === n ? n.parent.right : n.parent.left) : null;
-        return isValue(n.argument) && ["number", "bigint", "boolean"].includes(String(other?.value));
-      }
-      if (n.type === "SwitchStatement") return isValue(n.discriminant);
-      if (n.type !== "CallExpression" || !CHECKS.has(getMethodName(n) ?? getCalleeName(n) ?? "")) return false;
-      if (getMethodName(n) === "match" && isValue(unwrapChain(n.callee)?.object as AstNode)) return true;
-      // `String(x)`, `Number(x)`: the check is about `x` all the same.
-      return (n.arguments as AstNode[]).some((a) => isValue(a) || (a.type === "CallExpression" && (a.arguments as AstNode[]).some(isValue)));
-    }) !== null
-  );
+/** NestJS, routing-controllers and look-alikes: `@Param("id") id: string`. */
+const REQUEST_DECORATORS = new Set(["Body", "Query", "Param", "Headers", "QueryParam", "BodyParam", "HeaderParam"]);
+/** Types that no validation pipe can check: there is no class to read rules from. */
+const UNCHECKED_TYPES = new Set(["TSAnyKeyword", "TSUnknownKeyword", "TSObjectKeyword", "TSTypeLiteral"]);
+
+/**
+ * Is this parameter filled from the request with nothing between? A second argument
+ * is a pipe (`ParseUUIDPipe`), and a class type may be a validated DTO.
+ */
+const isRequestParameter = (param: AstNode): boolean => {
+  const holder = param.parent?.type === "AssignmentPattern" ? (param.parent as AstNode) : param;
+  const decorators = [...((param.decorators as AstNode[]) ?? []), ...(holder === param ? [] : ((holder.decorators as AstNode[]) ?? []))];
+  const from = decorators.map((d) => d.expression as AstNode);
+  if (from.length !== 1 || from[0]!.type !== "CallExpression" || !REQUEST_DECORATORS.has(getCalleeName(from[0]!) ?? "")) return false;
+  const args = from[0]!.arguments as AstNode[];
+  const type = param.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  if (args.length === 1 && typeof args[0]!.value === "string") return !type || type.type === "TSStringKeyword" || UNCHECKED_TYPES.has(type.type);
+  return args.length === 0 && (!type || UNCHECKED_TYPES.has(type.type) || (type.type === "TSTypeReference" && type.typeName?.name === "Record"));
 };
 
-export const isRawRequestData = (raw: AstNode | null | undefined, ctx: DiagnosticContext, writesTo: WritesTo, hops = MAX_HOPS): boolean => {
+/** Every expression a function tests, as text. One walk per function, however many values are asked about. */
+const checkedTexts = new WeakMap<AstNode, Set<string>>();
+
+const collectCheckedTexts = (fn: AstNode, textOf: (n: AstNode) => string): Set<string> => {
+  const checked = new Set<string>();
+  const add = (n: AstNode | null | undefined): void => void (n && checked.add(textOf(n)));
+  const visit = (n: AstNode): void => {
+    if (n.type === "UnaryExpression" && n.operator === "typeof") {
+      // `typeof x === "string"` proves nothing here: a string is what injects.
+      const other = n.parent?.type === "BinaryExpression" ? (n.parent.left === n ? n.parent.right : n.parent.left) : null;
+      if (["number", "bigint", "boolean"].includes(String(other?.value))) add(n.argument);
+    } else if (n.type === "SwitchStatement") {
+      add(n.discriminant);
+    } else if (n.type === "CallExpression" && CHECKS.has(getMethodName(n) ?? getCalleeName(n) ?? "")) {
+      if (getMethodName(n) === "match") add(unwrapChain(n.callee)?.object as AstNode);
+      for (const arg of n.arguments as AstNode[]) {
+        add(arg);
+        // `String(x)`, `Number(x)`: the check is about `x` all the same.
+        if (arg.type === "CallExpression") for (const inner of arg.arguments as AstNode[]) add(inner);
+      }
+    }
+  };
+  walk(fn, { enter: visit });
+  return checked;
+};
+
+/** `if (isNaN(x)) …`, `ALLOWED.includes(x)`, `/^\d+$/.test(x)`, `typeof x === "number"` in the same function. */
+const isCheckedNearby = (value: AstNode, ctx: RequestDataContext): boolean => {
+  const fn = enclosingFunction(value);
+  if (!fn) return false;
+  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "");
+  let checked = checkedTexts.get(fn);
+  if (!checked) checkedTexts.set(fn, (checked = collectCheckedTexts(fn, textOf)));
+  return checked.has(textOf(value));
+};
+
+export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDataContext, writesTo: WritesTo, hops = MAX_HOPS): boolean => {
   const n = unwrapChain(raw);
   if (!n || hops === 0) return false;
   const next = (x: AstNode | null | undefined): boolean => isRawRequestData(x, ctx, writesTo, hops - 1);
@@ -83,6 +122,10 @@ export const isRawRequestData = (raw: AstNode | null | undefined, ctx: Diagnosti
       return next(n.left) || next(n.right);
     case "ConditionalExpression":
       return next(n.consequent) || next(n.alternate);
+    case "TemplateLiteral":
+      return (n.expressions as AstNode[]).some(next);
+    case "BinaryExpression":
+      return n.operator === "+" && (next(n.left) || next(n.right));
     case "MemberExpression": {
       const name = propertyName(n);
       if (name === "length") return false;
@@ -100,8 +143,10 @@ export const isRawRequestData = (raw: AstNode | null | undefined, ctx: Diagnosti
     }
     case "Identifier": {
       const binding = ctx.scope.resolveIdentifier(n);
-      if (!binding || !["const", "let", "var"].includes(binding.kind)) return false;
+      if (!binding) return false;
       const writes = writesTo(binding, ctx);
+      if (binding.kind === "param") return (!!ctx.rawParams?.has(binding) || isRequestParameter(binding.declNode)) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx);
+      if (!["const", "let", "var"].includes(binding.kind)) return false;
       // Another write may be the sanitised value, so every one has to be raw or a plain default.
       return writes.some(next) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx);
     }

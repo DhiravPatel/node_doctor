@@ -14,12 +14,17 @@ import { defineDiagnostic } from "../../core/types.ts";
  * ❌ routes.js: app.get("/u", (req,res) => res.json(lookup(req.query.name)))
  *    repo.js:   export const findUser = (n) => db.query(`SELECT … = ${n}`)
  * ✅ repo.js:   export const findUser = (n) => db.query("SELECT … = $1", [n])
+ *
+ * Calls are followed through `import`, `require`, static methods, `new Service()`
+ * singletons, `this.helper()` and services injected by class (see `value-resolver.ts`).
  */
 
 const MESSAGE = {
-  eval: "reaches `eval` in this helper — this is arbitrary code execution",
-  shell: "reaches a shell command in this helper — this is command injection",
-  sql: "is interpolated into a query in this helper — this is SQL injection",
+  eval: "is compiled as code here — this is arbitrary code execution",
+  shell: "is parsed by a shell here — this is command injection",
+  sql: "is joined into this SQL — this is SQL injection",
+  path: "chooses the file used here — `../` escapes the intended folder (path traversal)",
+  url: "chooses the host this request goes to — it can reach internal services and cloud metadata (SSRF)",
 } as const;
 
 export const noTaintedSinkViaHelper = defineDiagnostic({
@@ -31,7 +36,7 @@ export const noTaintedSinkViaHelper = defineDiagnostic({
   confidence: "high",
   tags: ["injection", "taint"],
   recommendation:
-    "Parameterize the sink where it lives: bind SQL parameters (`db.query('… = $1', [value])`), use `execFile`/`spawn` with an argument array instead of a shell string, and never pass request data to `eval`/`Function`. Validating in the handler is not enough — the helper is the sink.",
+    "Parameterize the sink where it lives: bind SQL parameters (`db.query('… = $1', [value])`), use `execFile`/`spawn` with an argument array instead of a shell string, never pass request data to `eval`/`Function`, confine a path with `path.resolve(root, name)` plus a `startsWith(root + path.sep)` check, and compare a URL's host with an allowlist. Validating in the handler is not enough — the helper is the sink.",
   create: (ctx) => ({
     Program: () => {
       if (!ctx.graph) return;
@@ -40,7 +45,8 @@ export const noTaintedSinkViaHelper = defineDiagnostic({
       const sites = ctx.graph.taintedSinkSites().filter((s) => s.filePath === ctx.filePath);
       for (const site of sites) {
         const via = site.via.length > 1 ? ` (${site.via.join(" → ")})` : "";
-        ctx.report(site.node, `Caller-controlled data ${MESSAGE[site.kind]}${via}.`);
+        const value = site.value.length > 60 ? `${site.value.slice(0, 57)}…` : site.value;
+        ctx.report(site.node, `\`${value}\` is request text passed in by a caller, and ${MESSAGE[site.kind]}${via}.`);
       }
     },
   }),

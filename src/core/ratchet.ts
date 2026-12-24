@@ -18,12 +18,13 @@
  * introduced.
  */
 
-import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { mkdir } from "node:fs/promises";
 import { dirname } from "node:path";
 
 import type { Finding } from "./types.ts";
 import type { ScanReport } from "./scan.ts";
 import { toolVersion } from "./version.ts";
+import { readText, writeReport } from "./safe-fs.ts";
 
 /** The sidecar the ratchet lives in, at the project root. */
 export const RATCHET_FILENAME = ".node-doctor-ratchet.json";
@@ -347,7 +348,7 @@ const normalizeHistory = (entries: readonly ResolvedEntry[] | undefined): Resolv
 export const readRatchet = async (path: string): Promise<RatchetFile | null> => {
   let parsed: unknown;
   try {
-    parsed = JSON.parse(await readFile(path, "utf8"));
+    parsed = JSON.parse(await readText(path));
   } catch {
     return null;
   }
@@ -383,5 +384,5 @@ export const writeRatchet = async (path: string, ratchet: RatchetFile): Promise<
   };
   const dir = dirname(path);
   if (dir && dir !== path) await mkdir(dir, { recursive: true });
-  await writeFile(path, `${JSON.stringify(body, null, 2)}\n`, "utf8");
+  await writeReport(path, `${JSON.stringify(body, null, 2)}\n`);
 };

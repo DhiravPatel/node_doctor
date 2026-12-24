@@ -8,8 +8,9 @@
  * (.cursor/hooks + hooks.json).
  */
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
+import { writeInside } from "../core/safe-fs.ts";
 
 const HOOK_SCRIPT = `#!/usr/bin/env node
 // node.doctor post-edit hook: scan changed files, surface findings as context.
@@ -80,22 +81,20 @@ export const installAgentHooks = async (cwd: string = process.cwd()): Promise<Ag
 
   // --- Claude Code ---
   const claudeHooksDir = join(cwd, ".claude", "hooks");
-  await mkdir(claudeHooksDir, { recursive: true });
   const claudeScript = join(claudeHooksDir, "node-doctor.mjs");
-  await writeFile(claudeScript, HOOK_SCRIPT);
+  await writeInside(cwd, claudeScript, HOOK_SCRIPT);
   written.push(claudeScript);
 
   const claudeSettings = join(cwd, ".claude", "settings.json");
   const settings = await readJson(claudeSettings);
   const merged = mergeClaudeHook(settings, "node .claude/hooks/node-doctor.mjs");
-  await writeFile(claudeSettings, JSON.stringify(merged, null, 2) + "\n");
+  await writeInside(cwd, claudeSettings, JSON.stringify(merged, null, 2) + "\n");
   written.push(claudeSettings);
 
   // --- Cursor ---
   const cursorHooksDir = join(cwd, ".cursor", "hooks");
-  await mkdir(cursorHooksDir, { recursive: true });
   const cursorScript = join(cursorHooksDir, "node-doctor.mjs");
-  await writeFile(cursorScript, HOOK_SCRIPT);
+  await writeInside(cwd, cursorScript, HOOK_SCRIPT);
   written.push(cursorScript);
 
   const cursorHooksJson = join(cwd, ".cursor", "hooks.json");
@@ -105,7 +104,7 @@ export const installAgentHooks = async (cwd: string = process.cwd()): Promise<Ag
     : [];
   const command = "node .cursor/hooks/node-doctor.mjs";
   if (!cursorHooks.some((h) => h.command === command)) cursorHooks.push({ command });
-  await writeFile(cursorHooksJson, JSON.stringify({ ...existingCursor, afterEdit: cursorHooks }, null, 2) + "\n");
+  await writeInside(cwd, cursorHooksJson, JSON.stringify({ ...existingCursor, afterEdit: cursorHooks }, null, 2) + "\n");
   written.push(cursorHooksJson);
 
   return { written };

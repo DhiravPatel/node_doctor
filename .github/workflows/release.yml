@@ -23,19 +23,20 @@ on:
 
 permissions:
   contents: read
-  id-token: write # npm provenance
 
 jobs:
   verify:
     name: verify
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Typecheck
         run: npm run typecheck
       - name: Generated artifacts are in sync
@@ -58,10 +59,10 @@ jobs:
           npm init -y >/dev/null
           npm install "$GITHUB_WORKSPACE/$TARBALL" --silent
           # The binary must run from a real install, not from the source tree.
-          npx @dhiravpatel/node-doctor --version
-          npx node-doctor diagnostics --json > /dev/null
+          ./node_modules/.bin/node-doctor --version
+          ./node_modules/.bin/node-doctor diagnostics --json > /dev/null
           mkdir -p src && printf 'export const add = (a, b) => a + b;\n' > src/index.js
-          npx node-doctor . --json > /dev/null
+          ./node_modules/.bin/node-doctor . --json > /dev/null
           echo "tarball verified"
 
   publish:
@@ -69,13 +70,18 @@ jobs:
     needs: verify
     if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write # npm provenance, for this job only
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 22
           registry-url: https://registry.npmjs.org
-      - run: npm ci
+      - run: npm ci --ignore-scripts
       - name: Tag must match package.json version
         run: |
           set -euo pipefail
@@ -86,7 +92,7 @@ jobs:
             exit 1
           fi
           echo "publishing version $PKG"
-      - run: npm publish --provenance --access public
+      - run: npm publish --ignore-scripts --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
 
@@ -97,7 +103,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Create the GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

@@ -30,13 +30,14 @@
  * Deterministic: packages sorted by name, exports sorted, byte-identical JSON.
  */
 
-import { readFile, access } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { join, dirname, resolve as resolvePath, relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
 import { parseSource } from "./parse.ts";
 import { discoverWorkspaces } from "./workspaces.ts";
 import { collectDescendants, attachParents } from "./walk.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Public shape.
@@ -269,7 +270,7 @@ const extractExports = async (
 
   let source: string;
   try {
-    source = await readFile(file, "utf8");
+    source = await readText(file);
   } catch {
     return { names, complete: false };
   }
@@ -440,7 +441,7 @@ export const buildApiSemverReport = async (
   for (const dir of pkgDirs) {
     let pkg: Record<string, unknown>;
     try {
-      pkg = JSON.parse(await readFile(join(dir, "package.json"), "utf8")) as Record<string, unknown>;
+      pkg = JSON.parse(await readText(join(dir, "package.json"))) as Record<string, unknown>;
     } catch {
       continue;
     }

@@ -1,0 +1,136 @@
+# Every input and every value that comes from the pull request (branch names above
+# all) reaches the scripts below through `env`, never through `${{ }}` in the script
+# text, where a branch called `$(curl …)` would run. The tool is installed and
+# started outside the checkout, so an `.npmrc` or a `node_modules/.bin/node-doctor`
+# in the pull request has no say in what runs.
+name: "node.doctor"
+description: "Deterministic static analysis for Node.js backends, with PR baseline-delta (report only what the change introduced)."
+author: "node.doctor"
+branding:
+  icon: "activity"
+  color: "green"
+
+inputs:
+  directory:
+    description: "Directory to scan."
+    required: false
+    default: "."
+  blocking:
+    description: "Exit policy applied to INTRODUCED findings only: error | warning | none."
+    required: false
+    default: "error"
+  version:
+    description: "node-doctor version to run (npm dist-tag or exact version). Empty runs the version this action was released with."
+    required: false
+    default: ""
+  sarif-out:
+    description: "Optional path to write a SARIF 2.1.0 report for code scanning upload."
+    required: false
+    default: ""
+  github-token:
+    description: "Token for PR comments, inline review, and commit status."
+    required: false
+    default: ${{ github.token }}
+  comment:
+    description: "Post/update a PR summary comment (and inline review). true | false."
+    required: false
+    default: "true"
+  commit-status:
+    description: "Publish a commit status with the health score. true | false."
+    required: false
+    default: "true"
+
+runs:
+  using: "composite"
+  steps:
+    - name: Install node.doctor outside the checkout
+      shell: bash
+      env:
+        VERSION: ${{ inputs.version }}
+      run: |
+        set -euo pipefail
+        if [[ -z "$VERSION" ]]; then
+          VERSION="$(node -p 'JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).version' "$GITHUB_ACTION_PATH/package.json")"
+        fi
+        if [[ ! "$VERSION" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+          echo "::error::node.doctor: the version input is not a version or a dist-tag."
+          exit 1
+        fi
+        TOOL="$RUNNER_TEMP/node-doctor-tool"
+        mkdir -p "$TOOL"
+        cd "$TOOL"
+        npm install --prefix "$TOOL" --ignore-scripts --no-audit --no-fund --no-save "@dhiravpatel/node-doctor@$VERSION"
+
+    - name: Scan base branch (baseline, informational)
+      shell: bash
+      env:
+        BASE_REF: ${{ github.base_ref }}
+        HEAD_SHA: ${{ github.sha }}
+        DIRECTORY: ${{ inputs.directory }}
+      run: |
+        set -euo pipefail
+        CLI="$RUNNER_TEMP/node-doctor-tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js"
+        # Without a baseline every finding counts as introduced. The other way round,
+        # a base branch that could not be read would let anything through.
+        echo '{"schemaVersion":2,"findings":[]}' > "$RUNNER_TEMP/baseline.json"
+        if [[ -n "$BASE_REF" ]]; then
+          if git fetch --depth=1 origin "+refs/heads/$BASE_REF:refs/node-doctor/base" && git checkout --detach refs/node-doctor/base; then
+            node "$CLI" "$DIRECTORY" --json-out "$RUNNER_TEMP/baseline-scan.json" --blocking none > /dev/null \
+              && mv "$RUNNER_TEMP/baseline-scan.json" "$RUNNER_TEMP/baseline.json" \
+              || echo "::warning::node.doctor: the base branch could not be scanned, so every finding counts as new."
+            git checkout --detach "$HEAD_SHA"
+          else
+            echo "::warning::node.doctor: the base branch could not be fetched, so every finding counts as new."
+          fi
+        fi
+
+    - name: Scan head
+      shell: bash
+      env:
+        DIRECTORY: ${{ inputs.directory }}
+        SARIF_OUT: ${{ inputs.sarif-out }}
+      run: |
+        set -euo pipefail
+        CLI="$RUNNER_TEMP/node-doctor-tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js"
+        EXTRA=()
+        if [[ -n "$SARIF_OUT" ]]; then EXTRA=(--sarif-out "$SARIF_OUT"); fi
+        node "$CLI" "$DIRECTORY" --json-out "$RUNNER_TEMP/current.json" --blocking none ${EXTRA[@]+"${EXTRA[@]}"}
+
+    - name: Compute delta (introduced vs baseline)
+      shell: bash
+      run: |
+        set -euo pipefail
+        CLI="$RUNNER_TEMP/node-doctor-tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js"
+        node "$CLI" delta --baseline "$RUNNER_TEMP/baseline.json" --current "$RUNNER_TEMP/current.json" \
+          --blocking none --json > "$RUNNER_TEMP/delta.json"
+
+    - name: PR summary comment
+      if: ${{ inputs.comment == 'true' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "$GITHUB_ACTION_PATH/.github/scripts/render-comment.mjs" "$RUNNER_TEMP/delta.json" "$RUNNER_TEMP/current.json" || true
+
+    - name: Inline PR review
+      if: ${{ inputs.comment == 'true' && github.event_name == 'pull_request' }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+      run: node "$GITHUB_ACTION_PATH/.github/scripts/post-review.mjs" "$RUNNER_TEMP/delta.json" || true
+
+    - name: Commit status (health score)
+      if: ${{ inputs.commit-status == 'true' && always() }}
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github-token }}
+        BLOCKING: ${{ inputs.blocking }}
+      run: node "$GITHUB_ACTION_PATH/.github/scripts/post-status.mjs" "$RUNNER_TEMP/delta.json" "$RUNNER_TEMP/current.json" || true
+
+    - name: Gate on introduced findings
+      shell: bash
+      env:
+        BLOCKING: ${{ inputs.blocking }}
+      run: |
+        set -euo pipefail
+        CLI="$RUNNER_TEMP/node-doctor-tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js"
+        node "$CLI" delta --baseline "$RUNNER_TEMP/baseline.json" --current "$RUNNER_TEMP/current.json" --blocking "$BLOCKING"

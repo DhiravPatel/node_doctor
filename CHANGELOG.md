@@ -11,6 +11,90 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Security: scanning a hostile repository
+
+A review of node.doctor itself, treating the scanned repository as the attacker. Every
+item below was demonstrated against the previous build, then fixed, and is covered by
+`tests/engine/phase20-security.test.ts`. See `SECURITY.md` for the full threat model.
+
+**Running code**
+
+- A `node-doctor.config.js` found in the repository was imported, so a plain scan ran
+  whatever a pull request put in it. It is now parsed and only plain values are read.
+  **Breaking:** a config that computes its values is skipped with a message. Write the
+  values out, use `node-doctor.config.json`, or pass `--config <file>` to run it.
+- `.git/config` could name programs that git ran during `git ls-files`, `diff` and
+  `blame` (`core.fsmonitor`, `filter.*.clean`, `diff.*.textconv`). All are switched off.
+  This needs git 2.26 or newer.
+- The VS Code extension, `install --package-script`, the `improve-node` skill and
+  `PROJECT.md` used the unscoped `node-doctor`, which is another author's package. All
+  now use `@dhiravpatel/node-doctor`, and a test keeps it that way.
+- The GitHub Action put branch names and inputs into shell text, and `npx` obeyed the
+  pull request's `.npmrc` and `node_modules`. Inputs arrive through `env`, and the tool
+  is installed and run outside the checkout.
+- `fix` started the coding agent with approvals switched off. **Breaking:** it now asks
+  before each change; `--auto-approve` restores the old behaviour.
+- Programs are found on `PATH` only, never in the scanned folder.
+
+**Leaving the repository**
+
+- `--fix`, `--cache`, reports and `install` followed links out of the repository.
+- `rootDir` and workspace patterns could point the scan at a neighbouring folder.
+  **Breaking:** both must stay inside; name other folders on the command line.
+
+**Stopping the scan or hiding findings**
+
+- Nested arrows, ternaries, decorators, generics or `keyof` in a file under 50 KB
+  crashed the native parser and the whole scan. A file that could do so is first parsed
+  in a throwaway process, and reported as not analyzed when that fails.
+- `tsconfig.json` extending `/dev/zero` never finished. Quadratic patterns over long
+  lines and blank runs in config files, SQL and YAML are now linear.
+- A `.node-doctor-cache` committed to the repository could hide findings from `--cache`.
+- The Action treated an unreachable base branch as "nothing new" and passed. Every
+  finding now counts as new, with a warning.
+
+**Output**
+
+- Escape codes and `::commands` in file names or code are shown as text in terminals
+  and CI logs. Mentions, links, images and HTML do not work in pull request comments.
+
+**Action, workflows, website**
+
+- The Action moved to `action.yml` in the repository root, where `uses:` looks for it,
+  and `ci install` pins it to the installed version instead of a tag that never existed.
+- Third-party actions are pinned to commits, CI has read-only permissions, and only the
+  publish job can request a provenance token.
+- The website moved to Vite 8 (8 advisories, now 0) and sends security headers.
+
+### Accuracy: paths and hosts chosen by the caller
+
+- **`no-tainted-sink-via-helper` follows request text into file paths and outbound URLs.** A handler that passes `req.params.name` to a service calling `readFile`, or `req.body.url` to one calling `fetch`, is reported with the route it took. `node-doctor paths` lists both.
+- Only what can really escape is reported, checked on Node 22. A URL counts while the caller can still move its host (`https://api.x.com${x}` accepts `@evil.com`; `https://api.x.com/${x}` is safe). Text glued to a file name (`/data/bak-${x}`) counts only once `path.join` normalises it.
+- Silent when any function on the way confines the path (`basename`, `startsWith`, `realpath`), parses the URL, or passes the value to a check.
+- **`no-path-traversal`** now catches a path that is all request text (`fs.readFile(req.query.path)`), named imports (`readFile` from `node:fs/promises`, `join` from `node:path`), and folder variables (`dir + req.params.name`). A joined path is still reported once.
+
+### Accuracy: path aliases, injected services, one strict tracer
+
+- **Path aliases now resolve in every cross-file check.** `tsconfig`/`jsconfig` `paths` and `baseUrl` (through relative `extends` and `references`) and package.json `imports` (`#services/*`). Before, `@/x` and `#x` led nowhere, so apps built on them were analysed file by file. Functions known to run during a request: n8n CLI 535 → 1,951, cal.com API v2 368 → 1,357, a large AdonisJS API 2,532 → 7,195 (together with injection, below). `impact` follows aliases too.
+- **Injected services are followed to their class**: `constructor(private users: UserService)`, a field assigned in the constructor, a typed field, `Container.get(X)`, `container.make(X)`, `await import()`. An interface or abstract method is not guessed.
+- **`no-tainted-sink-via-helper` uses one strict tracer for SQL, shell and code.** The older name-based tracer is removed; on 15 real projects it added no finding the strict one had not already made. Converted, checked and quoted values are now silent for shells and `eval` too. `Function`, `vm` and `spawn` with a shell are covered across files.
+- **Request text keeps its meaning inside a longer string** (`` `%${q}%` ``), and NestJS `@Param`/`@Query`/`@Body` values count when no pipe or DTO class can check them.
+- **`no-circular-imports`** reports a cycle through an alias when it can fail at load. It no longer counts an imported type alias or interface, or the types of a method without a decorator.
+
+### Accuracy: calls followed between files
+
+The project graph resolved a call only through ES `import` of a plain function. A
+`require()` app had no cross-file analysis at all. On 12 corpus projects this finds
+53 SQL injections and 25 blocking calls that were missed, with no new findings in
+cal.com or n8n and no measurable change in scan time.
+
+- **Calls are resolved** through `require` (bound, destructured, inline, inside a function), every form of `exports`, re-exports, static methods, `new Service()` and exported singletons, `this.helper()`, inherited methods, and members added to an object later. A variable assigned twice, or an instance injected through a constructor, is not guessed at.
+- **`no-tainted-sink-via-helper`** follows request text through calls with the same strict test as `no-sql-template-interpolation`: a value converted, checked or looked up on the way is not reported. The message names the value and the path, for example `app.js:<anonymous> → payment.js:setVerifyPaymentResponse`.
+- **`no-sync-io-reachable-from-handler`** also sees helpers written as `() => readFileSync(p)`. It is silent on work done once and kept (`key ??= readFileSync(p)` into a module variable).
+- **`impact`** follows `require`, so a change in a CommonJS file lists the files that depend on it.
+- Fixed: `hash.update(a + b)` in a helper was reported as SQL.
+- Fixed: walking part of a syntax tree detached it from its parent, which could hide a validation check from later analysis.
+
 ### Accuracy: SQL injection through a project's own query helper
 
 `no-sql-template-interpolation` knew four method names (`query`, `execute`, `raw`,

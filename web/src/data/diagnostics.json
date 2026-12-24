@@ -2429,7 +2429,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Parameterize the sink where it lives: bind SQL parameters (`db.query('… = $1', [value])`), use `execFile`/`spawn` with an argument array instead of a shell string, and never pass request data to `eval`/`Function`. Validating in the handler is not enough — the helper is the sink."
+      "recommendation": "Parameterize the sink where it lives: bind SQL parameters (`db.query('… = $1', [value])`), use `execFile`/`spawn` with an argument array instead of a shell string, never pass request data to `eval`/`Function`, confine a path with `path.resolve(root, name)` plus a `startsWith(root + path.sep)` check, and compare a URL's host with an allowlist. Validating in the handler is not enough — the helper is the sink."
     },
     {
       "id": "no-tautological-mock-assertion",

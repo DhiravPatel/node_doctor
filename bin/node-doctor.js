@@ -5,7 +5,7 @@
  * This shim is shipped verbatim (never compiled). It runs the built `dist/`
  * entry in a published install, and falls back to the TypeScript source in a
  * dev checkout (Node >= 22.6 strips types at runtime). Keeping the launcher in
- * plain JS means `npx node-doctor` has zero transpile cost on the hot path.
+ * plain JS means `npx @dhiravpatel/node-doctor` has zero transpile cost on the hot path.
  */
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";

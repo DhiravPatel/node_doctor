@@ -8,10 +8,10 @@
  * only an un-editable JS config is present we print the exact block to paste.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { DIAGNOSTICS_BY_ID, DIAGNOSTICS } from "../core/registry.ts";
 import { loadConfigWithSource, parseJsonc, type DiagnosticSetting } from "../core/config.ts";
+import { readText, writeInside } from "../core/safe-fs.ts";
 
 const SCHEMA_REF = "./node_modules/node-doctor/schema/node-doctor.config.schema.json";
 
@@ -99,23 +99,23 @@ export const applyConfigActions = async (cwd: string, actions: ConfigAction[]): 
   let pkg: Record<string, unknown> | undefined;
 
   if (loaded.format === "js") {
-    // Can't statically edit executable config — compute the intended block and print it.
+    // Can't edit a JS config without losing its comments and structure — compute the intended block and print it.
     const preview: EditableConfig = {};
     for (const a of actions) applyOne(preview, a);
     const block = `diagnostics: ${JSON.stringify(preview.diagnostics ?? {}, null, 2)}`;
     return {
       ok: false,
-      messages: [`Config at ${loaded.sourcePath} is executable JS and can't be edited automatically.`],
+      messages: [`Config at ${loaded.sourcePath} is JavaScript and can't be edited automatically.`],
       printBlock: block,
       exitCode: 1,
     };
   }
 
   if (loaded.format === "json" && loaded.sourcePath) {
-    raw = parseJsonc(await readFile(loaded.sourcePath, "utf8")) as EditableConfig;
+    raw = parseJsonc(await readText(loaded.sourcePath)) as EditableConfig;
     target = { path: loaded.sourcePath, kind: "json" };
   } else if (loaded.format === "package" && loaded.sourcePath) {
-    pkg = JSON.parse(await readFile(loaded.sourcePath, "utf8")) as Record<string, unknown>;
+    pkg = JSON.parse(await readText(loaded.sourcePath)) as Record<string, unknown>;
     raw = (pkg.nodeDoctor as EditableConfig | undefined) ?? {};
     target = { path: loaded.sourcePath, kind: "package" };
   } else {
@@ -132,9 +132,9 @@ export const applyConfigActions = async (cwd: string, actions: ConfigAction[]): 
 
   if (target.kind === "package" && pkg) {
     pkg.nodeDoctor = raw;
-    await writeFile(target.path, JSON.stringify(pkg, null, 2) + "\n");
+    await writeInside(dirname(target.path), target.path, JSON.stringify(pkg, null, 2) + "\n");
   } else {
-    await writeFile(target.path, JSON.stringify(raw, null, 2) + "\n");
+    await writeInside(dirname(target.path), target.path, JSON.stringify(raw, null, 2) + "\n");
   }
 
   return { ok: true, path: target.path, messages, exitCode: 0 };

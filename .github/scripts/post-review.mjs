@@ -11,6 +11,7 @@
  */
 
 import { readFileSync } from "node:fs";
+import { plain } from "./plain.mjs";
 
 const MARKER = "<!-- node-doctor:review -->";
 const MAX_COMMENTS = 50;
@@ -88,7 +89,7 @@ const main = async () => {
       path: f.normalizedFilePath,
       line: f.line,
       side: "RIGHT",
-      body: `**node-doctor/${f.diagnostic}** (${f.severity})\n\n${f.message}\n\n_Fix:_ ${f.recommendation}`,
+      body: `**node-doctor/${f.diagnostic}** (${f.severity})\n\n${plain(f.message)}\n\n_Fix:_ ${f.recommendation}`,
     });
   }
 

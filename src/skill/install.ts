@@ -7,8 +7,9 @@
  * command targets it.
  */
 
-import { readFile, writeFile, mkdir } from "node:fs/promises";
+import { readFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { writeInside } from "../core/safe-fs.ts";
 
 export interface ClientTarget {
   label: string;
@@ -77,8 +78,7 @@ export const installSkill = async (options: InstallOptions): Promise<InstallResu
   for (const [, target] of targets) {
     const full = resolve(join(options.targetDir, pathForSkill(target.path, skill)));
     try {
-      await mkdir(dirname(full), { recursive: true });
-      await writeFile(full, content);
+      await writeInside(options.targetDir, full, content);
       written.push(full);
     } catch {
       skipped.push(full);

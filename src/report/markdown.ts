@@ -5,6 +5,7 @@
 
 import type { Finding } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
+import { plainMarkdown } from "./printable.ts";
 
 /** Stable marker so a CI job can find and upsert its own PR comment. */
 export const SUMMARY_MARKER = "<!-- node-doctor:summary -->";
@@ -12,14 +13,16 @@ export const SUMMARY_MARKER = "<!-- node-doctor:summary -->";
 const SEVERITY_ICON: Record<string, string> = { error: "🔴", warn: "🟡" };
 const scoreEmoji = (score: number): string => (score >= 75 ? "🟢" : score >= 50 ? "🟡" : "🔴");
 
-const escapeCell = (s: string): string => s.replace(/\|/g, "\\|").replace(/\n/g, " ").trim();
+const escapeCell = (s: string): string => plainMarkdown(s).replace(/\|/g, "\\|").trim();
+/** Inside a code span, where a backtick would end the span. */
+const escapeCode = (s: string): string => escapeCell(s).replace(/`/g, "'");
 
 const findingRows = (findings: Finding[], limit = 50): string => {
   const rows = findings
     .slice(0, limit)
     .map(
       (f) =>
-        `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${f.diagnostic}\` | \`${escapeCell(f.normalizedFilePath)}:${f.line}\` | ${escapeCell(f.message)} |`,
+        `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${f.diagnostic}\` | \`${escapeCode(f.normalizedFilePath)}:${f.line}\` | ${escapeCell(f.message)} |`,
     )
     .join("\n");
   const more = findings.length > limit ? `\n\n…and ${findings.length - limit} more.` : "";
@@ -31,7 +34,7 @@ export const renderReportMarkdown = (report: ScanReport): string => {
   const { project, findings, score } = report;
   const errors = findings.filter((f) => f.severity === "error").length;
   const lines: string[] = [];
-  lines.push(`## node.doctor — ${project.name}`);
+  lines.push(`## node.doctor — ${escapeCell(project.name)}`);
   lines.push("");
   lines.push(`**${scoreEmoji(score.score)} ${score.score}/100** (${score.label}) · ${errors} error(s) · ${findings.length - errors} warning(s) · ${project.analyzedFileCount} files`);
   lines.push("");
@@ -60,7 +63,7 @@ export const renderDeltaMarkdown = (
   options: DeltaMarkdownOptions = {},
 ): string => {
   const lines: string[] = [SUMMARY_MARKER];
-  lines.push(`## node.doctor${options.projectName ? ` — ${options.projectName}` : ""}`);
+  lines.push(`## node.doctor${options.projectName ? ` — ${escapeCell(options.projectName)}` : ""}`);
   lines.push("");
   if (options.headScore) {
     lines.push(`Health score: **${scoreEmoji(options.headScore.score)} ${options.headScore.score}/100** (${options.headScore.label})`);

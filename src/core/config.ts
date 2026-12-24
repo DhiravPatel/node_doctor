@@ -1,7 +1,7 @@
 /**
  * Configuration resolution. A project may configure node.doctor via, in order of
  * precedence at each directory level:
- *   1. node-doctor.config.{js,mjs,cjs}   (executable)
+ *   1. node-doctor.config.{js,mjs,cjs}   (read as data, never run; see static-config.ts)
  *   2. node-doctor.config.{json,jsonc}   (data — safely machine-editable)
  *   3. the `nodeDoctor` key in package.json
  *
@@ -10,11 +10,13 @@
  * config is never an error — the tool is zero-config by default.
  */
 
-import { readFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { join, dirname, parse as parsePath } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Severity } from "./types.ts";
+import { noticeOnce } from "./notice.ts";
+import { readText } from "./safe-fs.ts";
+import { readStaticConfig } from "./static-config.ts";
 
 export type DiagnosticSetting = "off" | "warn" | "error";
 export type BlockingLevel = "error" | "warning" | "none";
@@ -201,9 +203,10 @@ export const parseJsonc = (text: string): unknown => {
   return JSON.parse(out);
 };
 
+/** Runs a JavaScript file, so only for one the user named with `--config`. */
 const readConfigFile = async (fullPath: string): Promise<unknown> => {
   if (/\.jsonc?$/.test(fullPath)) {
-    return parseJsonc(await readFile(fullPath, "utf8"));
+    return parseJsonc(await readText(fullPath));
   }
   const mod = (await import(pathToFileURL(fullPath).href)) as { default?: unknown };
   return mod.default ?? mod;
@@ -223,7 +226,8 @@ export const loadConfigWithSource = async (
   if (configPath) {
     try {
       return { config: normalize(await readConfigFile(configPath)), sourcePath: configPath, format: /\.jsonc?$/.test(configPath) ? "json" : "js" };
-    } catch {
+    } catch (error) {
+      noticeOnce(`could not read the config ${configPath}: ${error instanceof Error ? error.message.split("\n")[0] : String(error)}. Using the defaults.`);
       return { config: {}, format: "none" };
     }
   }
@@ -233,11 +237,12 @@ export const loadConfigWithSource = async (
     for (const file of JS_CONFIG_FILES) {
       const full = join(dir, file);
       if (existsSync(full)) {
-        try {
-          return { config: normalize(await readConfigFile(full)), sourcePath: full, format: "js" };
-        } catch {
-          /* unreadable — keep looking */
-        }
+        const read = readStaticConfig(full, await readText(full).catch(() => ""));
+        if ("config" in read) return { config: normalize(read.config), sourcePath: full, format: "js" };
+        noticeOnce(
+          `ignoring ${full}: ${read.computed}. A config found in a repository is read, not run. ` +
+            "Write plain values, use node-doctor.config.json, or pass --config <file> to run it.",
+        );
       }
     }
     for (const file of JSON_CONFIG_FILES) {
@@ -253,7 +258,7 @@ export const loadConfigWithSource = async (
     const pkgPath = join(dir, "package.json");
     if (existsSync(pkgPath)) {
       try {
-        const pkg = JSON.parse(await readFile(pkgPath, "utf8")) as { nodeDoctor?: unknown };
+        const pkg = JSON.parse(await readText(pkgPath)) as { nodeDoctor?: unknown };
         if (pkg.nodeDoctor) return { config: normalize(pkg.nodeDoctor), sourcePath: pkgPath, format: "package" };
       } catch {
         /* ignore */
@@ -340,6 +345,28 @@ export const globToRegExp = (glob: string): RegExp => {
 };
 
 /**
+ * `globToRegExp(glob).test(path)` for a glob the repository wrote. A dozen `**` in one
+ * pattern make a backtracking regex run for hours; this visits each pair once.
+ */
+export const matchesGlob = (glob: string, path: string): boolean => {
+  // reached[i]: the part of the glob read so far can match path.slice(0, i).
+  let reached = new Array<boolean>(path.length + 1).fill(false);
+  reached[0] = true;
+  for (let g = 0; g < glob.length; g++) {
+    const next = new Array<boolean>(path.length + 1).fill(false);
+    const star = glob[g] === "*";
+    const deep = star && glob[g + 1] === "*";
+    if (deep) g += glob[g + 2] === "/" ? 2 : 1;
+    for (let i = 0; i <= path.length; i++) {
+      if (star) next[i] = reached[i]! || (i > 0 && next[i - 1]! && (deep || path[i - 1] !== "/"));
+      else if (i > 0 && reached[i - 1]) next[i] = glob[g] === "?" ? path[i - 1] !== "/" : path[i - 1] === glob[g];
+    }
+    reached = next;
+  }
+  return reached[path.length]!;
+};
+
+/**
  * The effective per-diagnostic settings for one file, layering matching
  * `overrides` on top of the base config. Returns undefined settings unchanged.
  */
@@ -349,7 +376,7 @@ export const settingsForFile = (
 ): Record<string, DiagnosticSetting> => {
   const merged: Record<string, DiagnosticSetting> = { ...(config.diagnostics ?? {}) };
   for (const override of config.overrides ?? []) {
-    const matches = override.files.some((g) => globToRegExp(g).test(normalizedPath));
+    const matches = override.files.some((g) => matchesGlob(g, normalizedPath));
     if (matches) Object.assign(merged, override.diagnostics);
   }
   return merged;

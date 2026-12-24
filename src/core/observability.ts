@@ -43,7 +43,6 @@
  * a random source.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
@@ -66,6 +65,7 @@ import { looksLikeExpressHandler } from "./request-path.ts";
 import { parseSource } from "./parse.ts";
 import { createLocator } from "./location.ts";
 import { BUILTIN_IGNORES } from "./config.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 
@@ -605,7 +605,7 @@ export const buildObservabilityReport = async (
   for (const file of files) {
     let src: string;
     try {
-      src = await readFile(file, "utf8");
+      src = await readText(file);
     } catch {
       continue;
     }

@@ -51,7 +51,6 @@
  * randomness, and the score a pure function of the counts.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 
 import { BUILTIN_IGNORES, type NodeDoctorConfig } from "./config.ts";
@@ -63,6 +62,7 @@ import { extractRoutes } from "./api-surface.ts";
 import { isTestFile } from "./test-file.ts";
 import type { AstNode, Finding } from "./types.ts";
 import type { ObservabilityReport } from "./observability.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 const MANIFEST_GLOB = "**/*.{yml,yaml}";
@@ -216,7 +216,7 @@ export const collectReadinessEvidence = async (
   for (const filePath of sourceFiles) {
     let sourceText: string;
     try {
-      sourceText = await readFile(filePath, "utf8");
+      sourceText = await readText(filePath);
     } catch {
       continue;
     }
@@ -277,7 +277,7 @@ export const collectReadinessEvidence = async (
   const manifests: string[] = [];
   for (const filePath of manifestFiles) {
     try {
-      const text = await readFile(filePath, "utf8");
+      const text = await readText(filePath);
       if (looksLikeK8sManifest(text)) {
         manifests.push(relative(rootDirectory, filePath).split(sep).join("/"));
       }

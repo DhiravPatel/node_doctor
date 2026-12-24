@@ -24,9 +24,9 @@
  * declared ranges rather than failing the scan.
  */
 
-import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { toolVersion } from "./version.ts";
+import { readText } from "./safe-fs.ts";
 
 /** SBOM document flavours node.doctor can emit. */
 export type SbomFormat = "cyclonedx" | "spdx";
@@ -257,7 +257,7 @@ const parseYarnLock = (text: string): Map<string, string> => {
 
 const readIfPresent = async (path: string): Promise<string | null> => {
   try {
-    return await readFile(path, "utf8");
+    return await readText(path);
   } catch {
     return null;
   }

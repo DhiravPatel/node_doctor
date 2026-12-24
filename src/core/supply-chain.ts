@@ -36,8 +36,9 @@
  * Deterministic: entries sorted by name, no clock, no network.
  */
 
-import { readFile, readdir, stat } from "node:fs/promises";
+import { readdir, stat } from "node:fs/promises";
 import { join } from "node:path";
+import { readText } from "./safe-fs.ts";
 
 /** The npm lifecycle hooks a package manifest may declare around install. */
 const INSTALL_HOOKS = ["preinstall", "install", "postinstall", "prepare", "prepublish"] as const;
@@ -153,7 +154,7 @@ export interface SupplyChainReport {
 
 const readJson = async (path: string): Promise<Record<string, unknown> | null> => {
   try {
-    return JSON.parse(await readFile(path, "utf8")) as Record<string, unknown>;
+    return JSON.parse(await readText(path)) as Record<string, unknown>;
   } catch {
     return null;
   }
@@ -366,7 +367,7 @@ export const buildSupplyChainReport = async (rootDirectory: string): Promise<Sup
   let nonRegistrySources: NonRegistrySource[] = [];
   let lockText: string | null = null;
   try {
-    lockText = await readFile(join(rootDirectory, "package-lock.json"), "utf8");
+    lockText = await readText(join(rootDirectory, "package-lock.json"));
   } catch {
     lockText = null;
   }

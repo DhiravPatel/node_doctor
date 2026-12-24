@@ -12,9 +12,9 @@
  * package" and is judged file by file instead.
  */
 
-import { readFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import type { PackageManifest } from "./project.ts";
+import { readText } from "./safe-fs.ts";
 
 const UI_LIBRARIES = new Set([
   "react-dom", "react-native", "vue", "svelte", "solid-js", "preact", "@angular/core", "lit",
@@ -53,7 +53,7 @@ export const createBrowserPackageLookup = (rootDirectory: string): ((filePath: s
     const answer = (async (): Promise<boolean> => {
       let raw: string | null = null;
       try {
-        raw = await readFile(join(directory, "package.json"), "utf8");
+        raw = await readText(join(directory, "package.json"));
       } catch {
         /* no manifest at this level */
       }

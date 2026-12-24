@@ -71,7 +71,7 @@ const DOCUMENT_END_RE = /^\.\.\.\s*$/;
 /** `|`, `>`, `|-`, `>2+` … — everything more indented below belongs to the scalar. */
 const BLOCK_SCALAR_RE = /^[|>][-+]?\d*[-+]?$/;
 /** `key: value`, `"quoted key": value`, `key:` — YAML requires the space after the colon. */
-const KEY_VALUE_RE = /^(?:"([^"]*)"|'([^']*)'|([^\s"'#][^:]*?))\s*:(?:\s+(.*))?$/;
+const KEY_VALUE_RE = /^(?:"([^"]*)"\s*|'([^']*)'\s*|([^\s"'#][^:]*)):(?:\s+(.*))?$/;
 
 /** Strip one layer of surrounding quotes from a scalar. */
 export const unquote = (value: string): string => value.trim().replace(/^"([^"]*)"$/, "$1").replace(/^'([^']*)'$/, "$1");
@@ -88,7 +88,7 @@ const leadingWidth = (line: string): number => line.length - line.trimStart().le
 const parseKeyValue = (text: string): { key: string; value: string } | null => {
   const match = KEY_VALUE_RE.exec(text);
   if (!match) return null;
-  return { key: match[1] ?? match[2] ?? match[3] ?? "", value: (match[4] ?? "").trim() };
+  return { key: match[1] ?? match[2] ?? match[3]?.trimEnd() ?? "", value: (match[4] ?? "").trim() };
 };
 
 /**
@@ -115,7 +115,7 @@ const parseDocument = (lines: string[], from: number, to: number): ManifestNode 
       blockScalarIndent = -1;
     }
 
-    const line = stripComment(raw).replace(/\s+$/, "");
+    const line = stripComment(raw).trimEnd();
     if (line.trim().length === 0) continue;
 
     const indent = leadingWidth(line);

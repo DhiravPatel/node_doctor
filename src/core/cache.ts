@@ -10,10 +10,12 @@
  */
 
 import { createHash } from "node:crypto";
-import { readFile, writeFile, mkdir } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Diagnostic, Severity } from "./types.ts";
 import { toolVersion } from "./version.ts";
+import { execGit } from "./git-exec.ts";
+import { noticeOnce } from "./notice.ts";
+import { readText, writeInside } from "./safe-fs.ts";
 
 export const CACHE_DIR_NAME = ".node-doctor-cache";
 const CACHE_FILE = "cache.json";
@@ -63,9 +65,23 @@ export const computeProbe = (
   return createHash("sha256").update(`${CACHE_VERSION}|${toolVersion()}|${ruleSig}|${capSig}`).digest("hex").slice(0, 16);
 };
 
+/** A cache that arrived with the repository was written by whoever wrote the code under review. */
+const isCommitted = async (cacheDir: string): Promise<boolean> => {
+  try {
+    const { stdout } = await execGit(["ls-files", "--", join(resolve(cacheDir), CACHE_FILE)], { cwd: dirname(resolve(cacheDir)) });
+    return stdout.trim() !== "";
+  } catch {
+    return false; // not a git repository
+  }
+};
+
 export const loadCache = async (cacheDir: string): Promise<CacheStore> => {
   try {
-    const raw = await readFile(join(cacheDir, CACHE_FILE), "utf8");
+    if (await isCommitted(cacheDir)) {
+      noticeOnce(`${CACHE_DIR_NAME} is committed to git, so it could hide findings. Ignoring it.`);
+      return { version: CACHE_VERSION, files: {} };
+    }
+    const raw = await readText(join(cacheDir, CACHE_FILE));
     const parsed = JSON.parse(raw) as CacheStore;
     if (parsed.version === CACHE_VERSION && parsed.files) return parsed;
   } catch {
@@ -76,8 +92,7 @@ export const loadCache = async (cacheDir: string): Promise<CacheStore> => {
 
 export const saveCache = async (cacheDir: string, store: CacheStore): Promise<void> => {
   try {
-    await mkdir(cacheDir, { recursive: true });
-    await writeFile(join(cacheDir, CACHE_FILE), JSON.stringify(store));
+    await writeInside(dirname(resolve(cacheDir)), join(cacheDir, CACHE_FILE), JSON.stringify(store));
   } catch {
     /* cache is best-effort — never fail a scan because it couldn't be written */
   }

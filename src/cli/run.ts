@@ -5,10 +5,8 @@
  * findings present; 2 = tool error.
  */
 
-import { readFile, writeFile } from "node:fs/promises";
+import { mkdtemp, readFile, writeFile } from "node:fs/promises";
 import { readFileSync, existsSync, statSync } from "node:fs";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import { resolve, join, dirname, basename } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -81,7 +79,7 @@ import { runAgentFix } from "../agent/fix.ts";
 import { lintSource } from "../core/scan.ts";
 import { shouldEnableDiagnostic, discoverProject } from "../core/project.ts";
 import { createTypeSource } from "../core/type-source.ts";
-import { BUILTIN_IGNORES, loadConfig, loadConfigWithSource, effectiveSetting } from "../core/config.ts";
+import { BUILTIN_IGNORES, loadConfig, loadConfigWithSource, effectiveSetting, type LoadedConfig } from "../core/config.ts";
 import type { NodeDoctorConfig } from "../core/config.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { startLanguageServer } from "../lsp/server.ts";
@@ -94,6 +92,10 @@ import {
   resolveDiffScope,
 } from "../core/diff-scope.ts";
 import type { DiffScope } from "../core/diff-scope.ts";
+import { execGit } from "../core/git-exec.ts";
+import { noticeOnce } from "../core/notice.ts";
+import { isInside, leadsOutside, writeInside, writeReport } from "../core/safe-fs.ts";
+import { guardTerminal } from "../report/printable.ts";
 
 /** Clickable OSC-8 links only in known-capable interactive terminals. */
 const HYPERLINK_TERMS = new Set(["iTerm.app", "WezTerm", "vscode", "Hyper", "ghostty", "rio"]);
@@ -144,14 +146,25 @@ const resolveScanTarget = async (
     throw new ScanTargetError(args.positionals[0] ?? ".");
   }
   const loaded = await loadConfigWithSource(cliDir, args.config ? resolve(args.config) : undefined);
-  if (loaded.config.rootDir && loaded.sourcePath) {
-    const redirected = resolve(dirname(loaded.sourcePath), loaded.config.rootDir);
-    if (existsSync(redirected) && statSync(redirected).isDirectory()) {
-      return { dir: redirected, config: loaded.config };
-    }
-    process.stderr.write(`node-doctor: config rootDir "${loaded.config.rootDir}" is not a directory — ignoring.\n`);
+  return { dir: redirectedRoot(loaded, args.config !== undefined) ?? cliDir, config: loaded.config };
+};
+
+/**
+ * The folder a config's `rootDir` points to, or null. A config found in the
+ * repository may only point inside its own folder; one the user named with
+ * `--config` is the user's word and may point anywhere.
+ */
+const redirectedRoot = (loaded: LoadedConfig, namedByUser: boolean): string | null => {
+  if (!loaded.config.rootDir || !loaded.sourcePath) return null;
+  const home = dirname(loaded.sourcePath);
+  const redirected = resolve(home, loaded.config.rootDir);
+  if (!namedByUser && !isInside(home, redirected)) {
+    noticeOnce(`config rootDir "${loaded.config.rootDir}" leads outside ${home} — ignoring. Pass --config to allow it.`);
+    return null;
   }
-  return { dir: cliDir, config: loaded.config };
+  if (existsSync(redirected) && statSync(redirected).isDirectory()) return redirected;
+  noticeOnce(`config rootDir "${loaded.config.rootDir}" is not a directory — ignoring.`);
+  return null;
 };
 
 const readRepoUrl = async (): Promise<string | undefined> => {
@@ -165,8 +178,6 @@ const readRepoUrl = async (): Promise<string | undefined> => {
     return undefined;
   }
 };
-
-const execFileAsync = promisify(execFile);
 
 const SOURCE_EXT = /\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
 
@@ -194,7 +205,7 @@ const blockingExit = (findings: Finding[], blocking: string): number => {
 
 const gitFiles = async (dir: string, subcommand: string[]): Promise<string[]> => {
   try {
-    const { stdout } = await execFileAsync("git", subcommand, { cwd: dir, maxBuffer: 16 * 1024 * 1024 });
+    const { stdout } = await execGit(subcommand, { cwd: dir, maxBuffer: 16 * 1024 * 1024 });
     return stdout
       .split("\n")
       .map((l) => l.trim())
@@ -275,7 +286,7 @@ const changedLineRanges = async (
 
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync("git", diffArgs, { cwd: dir, maxBuffer: 32 * 1024 * 1024 }));
+    ({ stdout } = await execGit(diffArgs, { cwd: dir, maxBuffer: 32 * 1024 * 1024 }));
   } catch {
     return undefined;
   }
@@ -381,7 +392,8 @@ Options:
   --yes, -y              (fix) launch the agent without the menu
   --agent <name>         (fix) claude · codex · cursor
   --print                (fix) print the agent prompt instead of launching
-  --review               (fix) agent asks before each edit (no bypass-approvals)
+  --auto-approve         (fix) let the agent edit and run commands without asking
+  --review               (fix) agent asks before each edit (the default)
   --verify               (fix) re-scan after the agent and gate on the result
   --verbose, -v          Show every diagnostic and every site
   --blocking <level>     Exit policy: error (default), warning, none
@@ -518,7 +530,7 @@ const applyFixes = async (
 ): Promise<{ files: number; edits: number; diff: string }> => {
   const fg = (await import("fast-glob")).default;
   const targets =
-    only ?? (await fg([SOURCE_GLOB], { cwd: dir, ignore: [...BUILTIN_IGNORES], absolute: true, suppressErrors: true }));
+    only ?? (await fg([SOURCE_GLOB], { cwd: dir, ignore: [...BUILTIN_IGNORES], absolute: true, suppressErrors: true, followSymbolicLinks: false }));
   let files = 0;
   let edits = 0;
   const patches: string[] = [];
@@ -542,6 +554,10 @@ const applyFixes = async (
     }
     const { fixed, applied } = fixSource(f, src, new Set(FIXABLE_DIAGNOSTICS));
     if (applied > 0 && fixed !== src) {
+      if (leadsOutside(dir, f)) {
+        noticeOnce(`not fixing ${f}: it is a link to a file outside ${dir}.`);
+        continue;
+      }
       await writeFile(f, fixed);
       files += 1;
       edits += applied;
@@ -585,7 +601,7 @@ const runWorkspaceScan = async (
   const all = workspaceFindings(report);
 
   if (args.jsonOut) {
-    await writeFile(resolve(args.jsonOut), (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n");
+    await writeReport(resolve(args.jsonOut), (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n");
   }
 
   if (args.json) {
@@ -630,7 +646,8 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   if (args.fixDiff) {
     // Patch mode: emit the diff on stdout and stop — never write, never scan.
     const { files, edits, diff } = await applyFixes(dir, only, "diff");
-    if (diff) process.stdout.write(diff);
+    // As bytes when piped, so `git apply` gets the patch exactly.
+    if (diff) process.stdout.write(process.stdout.isTTY ? diff : Buffer.from(diff));
     process.stderr.write(
       edits > 0
         ? `node-doctor --fix-diff: ${edits} safe edit(s) across ${files} file(s) — apply with \`git apply\`.\n`
@@ -713,10 +730,10 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   const scopedReport: ScanReport = args.scope === "lines" ? { ...report, findings: gated } : report;
 
   // File artifacts are always the complete, canonical report.
-  if (args.jsonOut) await writeFile(resolve(args.jsonOut), toJson(report) + "\n");
-  if (args.sarifOut) await writeFile(resolve(args.sarifOut), toSarif(report, { version }) + "\n");
-  if (args.htmlOut) await writeFile(resolve(args.htmlOut), toHtml(report, { version }));
-  if (args.mdOut) await writeFile(resolve(args.mdOut), renderReportMarkdown(report));
+  if (args.jsonOut) await writeReport(resolve(args.jsonOut), toJson(report) + "\n");
+  if (args.sarifOut) await writeReport(resolve(args.sarifOut), toSarif(report, { version }) + "\n");
+  if (args.htmlOut) await writeReport(resolve(args.htmlOut), toHtml(report, { version }));
+  if (args.mdOut) await writeReport(resolve(args.mdOut), renderReportMarkdown(report));
 
   if (args.json && args.annotations) {
     // Both write to stdout, and the annotation lines land AFTER the closing
@@ -866,7 +883,7 @@ const runDelta = async (args: ParsedArgs): Promise<number> => {
   }
   const { introduced, resolved } = computeDelta(baseline, current);
   if (args.mdOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.mdOut),
       renderDeltaMarkdown(introduced, resolved, { headScore: current.score ? { score: current.score.score, label: current.score.label } : undefined }),
     );
@@ -992,7 +1009,7 @@ const runInstall = async (args: ParsedArgs): Promise<number> => {
 const runDeslopCommand = async (args: ParsedArgs): Promise<number> => {
   const dir = resolve(args.positionals[0] ?? ".");
   const result = await runDeslop(dir);
-  if (args.jsonOut) await writeFile(resolve(args.jsonOut), JSON.stringify(result, null, 2) + "\n");
+  if (args.jsonOut) await writeReport(resolve(args.jsonOut), JSON.stringify(result, null, 2) + "\n");
   if (args.json) {
     process.stdout.write(JSON.stringify(result, null, 2) + "\n");
   } else {
@@ -1007,7 +1024,7 @@ const runDeslopCommand = async (args: ParsedArgs): Promise<number> => {
   return args.blocking === "warning" && total > 0 ? 1 : 0;
 };
 
-const CONFIG_TEMPLATE = `// node-doctor.config.js — see https://github.com/your-org/node-doctor
+const CONFIG_TEMPLATE = `// node-doctor.config.js — see https://github.com/DhiravPatel/node_doctor
 export default {
   // Override a diagnostic's severity, or turn it off entirely.
   diagnostics: {
@@ -1118,7 +1135,7 @@ const runInit = async (args: ParsedArgs): Promise<number> => {
   } catch {
     /* does not exist — create it */
   }
-  await writeFile(target, CONFIG_TEMPLATE);
+  await writeInside(dir, target, CONFIG_TEMPLATE);
   process.stdout.write(`  ✓ wrote ${target}\n`);
   return 0;
 };
@@ -1266,10 +1283,7 @@ const runImpact = async (args: ParsedArgs): Promise<number> => {
   // so the project is always analyzed from the working directory (honoring a
   // config `rootDir` redirect), and positionals feed the changed set.
   const loaded = await loadConfigWithSource(resolve("."), args.config ? resolve(args.config) : undefined);
-  const dir =
-    loaded.config.rootDir && loaded.sourcePath
-      ? resolve(dirname(loaded.sourcePath), loaded.config.rootDir)
-      : resolve(".");
+  const dir = redirectedRoot(loaded, args.config !== undefined) ?? resolve(".");
   const config = loaded.config;
 
   // Changed files: a diff scope, or explicit positional paths/globs.
@@ -1392,7 +1406,7 @@ const runSurface = async (args: ParsedArgs): Promise<number> => {
   }
 
   if (args.jsonOut) {
-    await writeFile(resolve(args.jsonOut), JSON.stringify(surface, null, 2) + "\n");
+    await writeReport(resolve(args.jsonOut), JSON.stringify(surface, null, 2) + "\n");
   }
   if (args.json) {
     process.stdout.write((args.jsonCompact ? JSON.stringify(surface) : JSON.stringify(surface, null, 2)) + "\n");
@@ -1424,7 +1438,7 @@ const runSbom = async (args: ParsedArgs): Promise<number> => {
   const format = args.framework === "spdx" ? "spdx" : "cyclonedx";
   try {
     const doc = await buildSbom(dir, { format });
-    if (args.jsonOut) await writeFile(resolve(args.jsonOut), doc + "\n");
+    if (args.jsonOut) await writeReport(resolve(args.jsonOut), doc + "\n");
     else process.stdout.write(doc + "\n");
     return 0;
   } catch (err) {
@@ -1488,7 +1502,7 @@ const runObservability = async (args: ParsedArgs): Promise<number> => {
   const report = await buildObservabilityReport(dir, { config });
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n",
     );
@@ -1512,7 +1526,7 @@ const runDataMap = async (args: ParsedArgs): Promise<number> => {
   const map = await buildDataAccessMap(dir, { config });
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(map) : JSON.stringify(map, null, 2)) + "\n",
     );
@@ -1530,7 +1544,7 @@ const runSchemaDrift = async (args: ParsedArgs): Promise<number> => {
   const report = await buildSchemaDriftReport(dir, { config });
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n",
     );
@@ -1549,7 +1563,7 @@ const runQueues = async (args: ParsedArgs): Promise<number> => {
   const report = await buildQueueTopology(dir, { config });
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n",
     );
@@ -1579,7 +1593,7 @@ const runSemver = async (args: ParsedArgs): Promise<number> => {
   const report = await buildApiSemverReport(dir, { baseline });
 
   if (args.baseline && baselineMissing) {
-    await writeFile(resolve(args.baseline), JSON.stringify(report, null, 2) + "\n");
+    await writeReport(resolve(args.baseline), JSON.stringify(report, null, 2) + "\n");
     process.stdout.write(
       `node-doctor semver: baseline written to ${args.baseline} (${report.packages.length} package(s)). ` +
         "Re-run after changes to lint version bumps.\n",
@@ -1588,7 +1602,7 @@ const runSemver = async (args: ParsedArgs): Promise<number> => {
   }
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n",
     );
@@ -1611,7 +1625,7 @@ const runOpenApi = async (args: ParsedArgs): Promise<number> => {
   // The spec IS the artifact: with `--json-out <f>` it is written there and the
   // terminal gets a coverage summary; otherwise it goes to stdout to be piped.
   if (args.jsonOut) {
-    await writeFile(resolve(args.jsonOut), json + "\n");
+    await writeReport(resolve(args.jsonOut), json + "\n");
     process.stdout.write(renderOpenApi(result, { color: useColor(args), writtenTo: args.jsonOut }));
     return 0;
   }
@@ -1624,7 +1638,7 @@ const runArchitecture = async (args: ParsedArgs): Promise<number> => {
   const report = await buildArchitectureReport(dir, { config });
 
   if (args.jsonOut) {
-    await writeFile(
+    await writeReport(
       resolve(args.jsonOut),
       (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n",
     );
@@ -2037,8 +2051,9 @@ const runFix = async (args: ParsedArgs, version: string): Promise<number> => {
   // Write the full report so the agent can read every finding.
   let reportPath: string | undefined;
   try {
-    reportPath = join(tmpdir(), "node-doctor-report.json");
-    await writeFile(reportPath, toJson(report) + "\n");
+    // A private folder: a fixed name in a shared /tmp could be planted by another user.
+    reportPath = join(await mkdtemp(join(tmpdir(), "node-doctor-")), "report.json");
+    await writeFile(reportPath, toJson(report) + "\n", { mode: 0o600 });
   } catch {
     reportPath = undefined;
   }
@@ -2047,7 +2062,7 @@ const runFix = async (args: ParsedArgs, version: string): Promise<number> => {
     agent: args.agent,
     yes: args.yes,
     print: args.print,
-    review: args.review,
+    autoApprove: args.autoApprove && !args.review,
     cwd: dir,
     reportPath,
     verify: args.verify,
@@ -2056,8 +2071,20 @@ const runFix = async (args: ParsedArgs, version: string): Promise<number> => {
   });
 };
 
+/** Commands whose stdout is a protocol, not text. */
+const PROTOCOL_COMMANDS = new Set(["mcp", "lsp"]);
+
 export const main = async (argv: string[]): Promise<number> => {
   hardenProcess();
+  const release = argv.some((a) => PROTOCOL_COMMANDS.has(a)) ? null : guardTerminal();
+  try {
+    return await runCommand(argv);
+  } finally {
+    release?.();
+  }
+};
+
+const runCommand = async (argv: string[]): Promise<number> => {
   const args = parseArgs(argv);
   const version = await readVersion();
 

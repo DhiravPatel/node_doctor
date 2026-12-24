@@ -1,8 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, getObjectProperty, rootObjectName, staticMemberPath, looksCallerControlled, findEnclosingFunction } from "../../core/ast.ts";
+import { getMethodName, staticMemberPath, looksCallerControlled, findEnclosingFunction } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { constInitializer } from "../../core/scope.ts";
+import { isPathBuilder, PATH_GUARDS, pathArgument, pathPart } from "../../core/path-sinks.ts";
 
 /**
  * A filesystem path built from caller input without a containment check.
@@ -11,6 +12,7 @@ import { constInitializer } from "../../core/scope.ts";
  *
  * ❌ const full = path.join("./uploads", req.params.name); res.sendFile(full);
  * ❌ fs.createReadStream("/data/" + req.query.name);
+ * ❌ fs.readFile(req.query.path);                     // the whole path is theirs
  * ❌ const file = `/srv/reports/${req.params.name}`; res.sendFile(file);
  * ✅ res.sendFile(req.params.name, { root: "/srv/public" });   // Express confines it
  * ✅ const full = path.resolve(root, req.params.name);
@@ -18,13 +20,11 @@ import { constInitializer } from "../../core/scope.ts";
  * ✅ const full = path.join("./uploads", path.basename(req.params.name));
  */
 
-const GUARD_METHODS = new Set(["startsWith", "relative", "realpath", "realpathSync", "basename", "isAbsolute"]);
-
 const hasContainmentGuard = (scope: AstNode): boolean =>
   findDescendant(scope, (n) => {
     if (n.type !== "CallExpression") return false;
     const m = getMethodName(n);
-    return !!m && GUARD_METHODS.has(m);
+    return !!m && PATH_GUARDS.has(m);
   }) !== null;
 
 /**
@@ -37,24 +37,6 @@ const SERVER_CHOSEN_PATH = /^(?:ctx|context)\.\w*(?:Dir|Directory|Folder|Root)$|
 const isServerChosen = (arg: AstNode): boolean => {
   const path = staticMemberPath(arg);
   return path !== null && SERVER_CHOSEN_PATH.test(path) && !/\b(?:req|request|params|query|body)\b/.test(path);
-};
-
-/** Calls that open, write or remove the path in their first argument. */
-const FS_SINKS =
-  /^(?:readFile|writeFile|appendFile|unlink|rm|rmdir|readdir|truncate|copyFile|rename)(?:Sync)?$|^create(?:Read|Write)Stream$/;
-const FS_RECEIVERS = /^(?:fs|fsp|fsPromises|fsExtra|fse)$/;
-const RESPONSE_RECEIVERS = new Set(["res", "response", "reply"]);
-
-/** The path argument of a filesystem call or of `res.sendFile`, or null. */
-const pathArgument = (node: AstNode): AstNode | null => {
-  const method = getMethodName(node);
-  const root = rootObjectName(node.callee);
-  const args = (node.arguments as AstNode[]) ?? [];
-  if (!method || !root) return null;
-  if (FS_RECEIVERS.test(root) && FS_SINKS.test(method)) return args[0] ?? null;
-  // `{ root }` makes Express resolve the name under it and refuse `..`.
-  const confined = args[1]?.type === "ObjectExpression" && getObjectProperty(args[1], "root") !== null;
-  return RESPONSE_RECEIVERS.has(root) && (method === "sendFile" || method === "download") && !confined ? (args[0] ?? null) : null;
 };
 
 /** The pieces a template or `+` chain inserts, or null when the path is not assembled from any. */
@@ -94,11 +76,11 @@ export const noPathTraversal = defineDiagnostic({
     "Resolve against a root and enforce containment: `const full = path.resolve(root, name); if (!full.startsWith(root + path.sep)) reject;` — or strip traversal with `path.basename(name)`. `join`/`resolve` normalize but do not confine.",
   create: (ctx) => ({
     CallExpression: (node) => {
-      const passed = pathArgument(node);
+      const passed = pathArgument(node, ctx);
       if (passed) {
         const built = passed.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(passed)) : null;
         const pieces = insertedPieces(built ?? passed);
-        if (!pieces?.some((p) => isRequestText(p, ctx))) return;
+        if (!pieces?.some((p) => isRequestText(p, ctx)) && !pathPart(node, ctx, false)) return;
         if (hasContainmentGuard(findEnclosingFunction(node) ?? ctx.program)) return;
         ctx.report(
           passed,
@@ -106,10 +88,7 @@ export const noPathTraversal = defineDiagnostic({
         );
         return;
       }
-      const method = getMethodName(node);
-      if (method !== "join" && method !== "resolve") return;
-      const root = rootObjectName(node.callee);
-      if (!root || !/path/i.test(root)) return;
+      if (!isPathBuilder(node, ctx) || getMethodName(node) === "normalize") return;
 
       const callerControlled = (node.arguments as AstNode[]).some(
         (a) => !isServerChosen(a) && looksCallerControlled(a, ctx.taintedBindings),

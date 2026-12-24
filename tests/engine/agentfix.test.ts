@@ -56,11 +56,12 @@ describe("agent config", () => {
 });
 
 describe("runAgentFix (injected chooser + spawn — never launches a real agent)", () => {
-  test("launches the chosen agent with [...autoFlags, prompt] (prompt is the last argv)", async () => {
+  test("--auto-approve launches the chosen agent with [...autoFlags, prompt] (prompt is the last argv)", async () => {
     const report = await scanProject({ rootDirectory: agentApp });
     let bin = "";
     let args: string[] = [];
     const code = await runAgentFix(report, {
+      autoApprove: true,
       chooseAction: async () => ({ kind: "agent", agent: claude() }),
       spawnAgent: async (b, a) => {
         bin = b;
@@ -76,11 +77,10 @@ describe("runAgentFix (injected chooser + spawn — never launches a real agent)
     assert.match(args[args.length - 1]!, /Fix the node\.doctor findings/); // prompt is the last argv
   });
 
-  test("--review drops the bypass-approvals flags", async () => {
+  test("by default the agent asks: no bypass-approvals flags", async () => {
     const report = await scanProject({ rootDirectory: agentApp });
     let args: string[] = [];
     await runAgentFix(report, {
-      review: true,
       chooseAction: async () => ({ kind: "agent", agent: claude() }),
       spawnAgent: async (_b, a) => {
         args = a;

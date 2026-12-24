@@ -51,7 +51,6 @@
  * Deterministic: fixed tables, sorted output, no clock, no network.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 
 import { BUILTIN_IGNORES, type NodeDoctorConfig } from "./config.ts";
@@ -60,6 +59,7 @@ import { attachParents, collectDescendants } from "./walk.ts";
 import { getStaticStringValue, staticMemberPath } from "./ast.ts";
 import { createLocator } from "./location.ts";
 import type { AstNode, Finding } from "./types.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 
@@ -315,7 +315,7 @@ interface Manifest {
 const readManifest = async (rootDirectory: string): Promise<Manifest | null> => {
   let raw: string;
   try {
-    raw = await readFile(`${rootDirectory}/package.json`, "utf8");
+    raw = await readText(`${rootDirectory}/package.json`);
   } catch {
     return null;
   }
@@ -506,7 +506,7 @@ export const buildNodeUpgradeReport = async (
       for (const filePath of files) {
         let sourceText: string;
         try {
-          sourceText = await readFile(filePath, "utf8");
+          sourceText = await readText(filePath);
         } catch {
           continue;
         }

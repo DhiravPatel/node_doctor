@@ -8,6 +8,7 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { join } from "node:path";
 
 let hardened = false;
 
@@ -31,7 +32,8 @@ export const hardenProcess = (): void => {
   // call rather than a `return`.
   if (process.platform === "win32") {
     try {
-      spawnSync("chcp", ["65001"], { stdio: "ignore", shell: true });
+      // By full path and without a shell: `chcp` alone would run a `chcp.bat` in the scanned folder.
+      spawnSync(join(process.env.SystemRoot ?? "C:\\Windows", "System32", "chcp.com"), ["65001"], { stdio: ["inherit", "ignore", "ignore"] });
     } catch {
       /* non-fatal: output may render with replacement characters */
     }

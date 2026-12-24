@@ -1,11 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
+import { ALWAYS_SHELL, enablesShell, isChildProcessCall, OPTIONAL_SHELL } from "../../core/shell.ts";
 import {
   getMethodName,
   hasInterpolation,
   isStringConcatWithVariable,
   looksCallerControlled,
-  rootObjectName,
 } from "../../core/ast.ts";
 
 /**
@@ -66,42 +66,6 @@ import {
  * here is the bare tainted value — `exec(cmd)` — which nothing caught before, and
  * the `shell` option, which nothing caught at all.
  */
-
-/** Always spawns a shell; the whole first argument is shell source. */
-const ALWAYS_SHELL = new Set(["exec", "execSync"]);
-
-/** Spawns a shell only when the `shell` option says so. */
-const OPTIONAL_SHELL = new Set(["execFile", "execFileSync", "spawn", "spawnSync"]);
-
-const CHILD_PROCESS_RECEIVERS = new Set(["child_process", "childProcess", "cp", "cproc"]);
-
-/** Is this call one of `child_process`'s process-spawning functions? */
-const isChildProcessCall = (node: AstNode): boolean => {
-  const callee = node.callee as AstNode | undefined;
-  // Bare `exec(...)` from a destructured import.
-  if (callee?.type === "Identifier") return true;
-  const root = rootObjectName(callee);
-  return root !== null && (CHILD_PROCESS_RECEIVERS.has(root) || root === "require");
-};
-
-/**
- * Does this options object enable a shell? Measured: `true` and any non-empty
- * string path do; `false` and `""` do not. Anything unreadable resolves to no.
- */
-const enablesShell = (options: AstNode): boolean => {
-  if (options.type !== "ObjectExpression") return false;
-  for (const property of ((options.properties as AstNode[] | undefined) ?? [])) {
-    if (property.type !== "Property" || property.computed) continue;
-    const key = property.key as AstNode | undefined;
-    const name = key?.type === "Identifier" ? String(key.name) : key?.type === "Literal" ? String(key.value) : null;
-    if (name !== "shell") continue;
-    const value = property.value as AstNode | undefined;
-    if (value?.type !== "Literal") return false;
-    if (value.value === true) return true;
-    return typeof value.value === "string" && value.value.length > 0;
-  }
-  return false;
-};
 
 export const noShellCommandFromInput = defineDiagnostic({
   id: "no-shell-command-from-input",

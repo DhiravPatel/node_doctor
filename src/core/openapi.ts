@@ -32,7 +32,6 @@
  * byte-identical output for identical input, so it can be committed and diffed.
  */
 
-import { readFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
 import type { AstNode } from "./types.ts";
@@ -46,6 +45,7 @@ import { collectRouteHandlers } from "./data-map.ts";
 import { extractRoutes } from "./api-surface.ts";
 import { BUILTIN_IGNORES } from "./config.ts";
 import { mapPool } from "./pool.ts";
+import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
 // Public shape.
@@ -253,7 +253,7 @@ export const buildOpenApiDocument = async (
   const perFile = await mapPool(files, 8, async (filePath): Promise<Mined[]> => {
     let sourceText: string;
     try {
-      sourceText = await readFile(filePath, "utf8");
+      sourceText = await readText(filePath);
     } catch {
       return [];
     }
@@ -387,7 +387,7 @@ export const buildOpenApiDocument = async (
   let version = options?.version ?? "0.0.0";
   if (!options?.title || !options?.version) {
     try {
-      const pkg = JSON.parse(await readFile(join(rootDirectory, "package.json"), "utf8")) as {
+      const pkg = JSON.parse(await readText(join(rootDirectory, "package.json"))) as {
         name?: string;
         version?: string;
       };

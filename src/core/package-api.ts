@@ -42,7 +42,6 @@
  * Deterministic: packages and names sorted, no clock, no network.
  */
 
-import { readFile } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 
 import { BUILTIN_IGNORES, type NodeDoctorConfig } from "./config.ts";
@@ -53,6 +52,7 @@ import { getStaticStringValue } from "./ast.ts";
 import { createLocator } from "./location.ts";
 import { readExportSurface } from "./api-semver.ts";
 import type { AstNode } from "./types.ts";
+import { readText } from "./safe-fs.ts";
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
 
@@ -196,7 +196,7 @@ export const buildPackageApiReport = async (
 
   const nodeModules = join(rootDirectory, "node_modules");
   try {
-    await readFile(join(nodeModules, ".package-lock.json"), "utf8");
+    await readText(join(nodeModules, ".package-lock.json"));
   } catch {
     // The lock sidecar is optional; fall through to a directory probe below.
   }
@@ -217,7 +217,7 @@ export const buildPackageApiReport = async (
   for (const filePath of files) {
     let sourceText: string;
     try {
-      sourceText = await readFile(filePath, "utf8");
+      sourceText = await readText(filePath);
     } catch {
       continue;
     }
@@ -377,7 +377,7 @@ export const buildPackageApiReport = async (
 
     let manifest: Record<string, unknown>;
     try {
-      const raw: unknown = JSON.parse(await readFile(join(pkgDir, "package.json"), "utf8"));
+      const raw: unknown = JSON.parse(await readText(join(pkgDir, "package.json")));
       if (raw === null || typeof raw !== "object" || Array.isArray(raw)) throw new Error("not an object");
       manifest = raw as Record<string, unknown>;
     } catch {
@@ -524,7 +524,7 @@ const resolveRuntimeEntries = async (
     const abs = join(pkgDir, candidate.replace(/^\.\//, ""));
     if (seen.has(abs)) continue;
     try {
-      await readFile(abs, "utf8");
+      await readText(abs);
       seen.add(abs);
       resolved.push(abs);
     } catch {

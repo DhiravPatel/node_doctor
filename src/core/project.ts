@@ -7,10 +7,11 @@
  * so an Express `^5` dependency adds `express:5` and retires the Express-4 diagnostics.
  */
 
-import { readFile, access } from "node:fs/promises";
+import { access } from "node:fs/promises";
 import { join, basename, dirname } from "node:path";
 import fg from "fast-glob";
 import type { Diagnostic } from "./types.ts";
+import { readText } from "./safe-fs.ts";
 
 export interface PackageManifest {
   name?: string;
@@ -217,7 +218,7 @@ const exists = async (path: string): Promise<boolean> => {
 
 const readManifest = async (rootDirectory: string): Promise<PackageManifest | null> => {
   try {
-    const raw = await readFile(join(rootDirectory, "package.json"), "utf8");
+    const raw = await readText(join(rootDirectory, "package.json"));
     return JSON.parse(raw) as PackageManifest;
   } catch {
     return null;
@@ -230,7 +231,7 @@ const workspaceGlobs = async (rootDirectory: string, pkg: PackageManifest | null
   const declared = pkg?.workspaces;
   const globs = Array.isArray(declared) ? [...declared] : [...(declared?.packages ?? [])];
   try {
-    const yaml = await readFile(join(rootDirectory, "pnpm-workspace.yaml"), "utf8");
+    const yaml = await readText(join(rootDirectory, "pnpm-workspace.yaml"));
     let inPackages = false;
     for (const raw of yaml.split("\n")) {
       const line = raw.replace(/#.*$/, "");
@@ -326,7 +327,7 @@ const workspaceDependencies = async (
   for (const path of manifests.slice(0, MAX_WORKSPACE_MANIFESTS)) {
     let member: PackageManifest | null = null;
     try {
-      member = JSON.parse(await readFile(path, "utf8")) as PackageManifest;
+      member = JSON.parse(await readText(path)) as PackageManifest;
     } catch {
       continue;
     }
@@ -355,7 +356,8 @@ const workspaceDependencies = async (
  */
 const TZ_SOURCES = [".env", ".env.production", ".env.local", "Dockerfile", "docker-compose.yml", "docker-compose.yaml"];
 /** `TZ=Asia/Kolkata`, `ENV TZ=UTC`, `ENV TZ Asia/Kolkata`, `- TZ=UTC`. */
-const TZ_DECLARATION_RE = /(?:^|\n)\s*(?:-\s*)?(?:ENV\s+)?TZ[=\s]+["']?([A-Za-z][\w+\-/]*)["']?/;
+// `[ \t]`, not `\s`: over a run of blank lines `\s*` starts again at each one, in quadratic time.
+const TZ_DECLARATION_RE = /^[ \t]*(?:-[ \t]*)?(?:ENV[ \t]+)?TZ[= \t]+["']?([A-Za-z][\w+\-/]*)["']?/m;
 /** Zone names that ARE UTC, so the offset is zero and the defect cannot occur. */
 const UTC_ZONE_RE = /^(UTC|GMT|Etc\/UTC|Etc\/GMT|Etc\/Greenwich|Universal|Zulu|Z)$/i;
 
@@ -364,7 +366,7 @@ const declaredTimezone = async (rootDirectory: string): Promise<"utc" | "non-utc
   for (const file of TZ_SOURCES) {
     let content: string;
     try {
-      content = await readFile(join(rootDirectory, file), "utf8");
+      content = await readText(join(rootDirectory, file));
     } catch {
       continue;
     }

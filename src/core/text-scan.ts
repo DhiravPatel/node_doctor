@@ -9,17 +9,15 @@
  * material, so a gitignored local `.env` is never flagged.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import { createHash } from "node:crypto";
-import { execFile } from "node:child_process";
-import { promisify } from "node:util";
 import fg from "fast-glob";
 import { PLUGIN, confidenceOf, type Category, type Severity, type Finding, type Confidence } from "./types.ts";
 import { classifyFileContext, isRelaxedInContext } from "./file-context.ts";
 import { BUILTIN_IGNORES, effectiveSetting, settingsForFile, globToRegExp, type NodeDoctorConfig } from "./config.ts";
+import { execGit } from "./git-exec.ts";
+import { readText } from "./safe-fs.ts";
 
-const execFileAsync = promisify(execFile);
 const DEFAULT_MAX_BYTES = 512 * 1024;
 
 export interface TextScanContext {
@@ -74,7 +72,7 @@ const makeId = (normalizedFilePath: string, line: number, column: number, ruleId
 /** git-tracked files as normalized relative paths (empty when not a git repo). */
 const trackedFiles = async (rootDirectory: string): Promise<Set<string>> => {
   try {
-    const { stdout } = await execFileAsync("git", ["ls-files"], {
+    const { stdout } = await execGit(["ls-files"], {
       cwd: rootDirectory,
       maxBuffer: 64 * 1024 * 1024,
     });
@@ -163,7 +161,7 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
 
     let content: string;
     try {
-      content = await readFile(filePath, "utf8");
+      content = await readText(filePath);
     } catch {
       continue;
     }
@@ -187,7 +185,7 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
           const id = makeId(normalizedFilePath, line, column, d.id, message);
           if (seen.has(id)) return;
           seen.add(id);
-          const evidenceText = (contentLines[line - 1] ?? "").replace(/\s+/g, " ").trim().slice(0, 200);
+          const evidenceText = (contentLines[line - 1] ?? "").slice(0, 2_000).replace(/\s+/g, " ").trim().slice(0, 200);
           findings.push({
             id,
             filePath,

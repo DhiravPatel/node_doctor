@@ -9,11 +9,17 @@ runs, so the editor never disagrees with CI.
   node.doctor reports an unexplained suppression as its own finding.
 
 Cross-file and secret-scanning diagnostics need the whole tree; run
-`node.doctor: Scan Whole Project` (or `npx node-doctor@latest .`) for those.
+`node.doctor: Scan Whole Project` (or `npx @dhiravpatel/node-doctor@latest .`) for those.
 
 ## Server resolution
 
 1. `nodeDoctor.serverPath` if set
-2. `node_modules/.bin/node-doctor` in the workspace (so the project's pinned
+2. `@dhiravpatel/node-doctor` installed in the workspace (so the project's pinned
    version runs — the same one CI uses)
-3. `npx node-doctor@latest`
+3. `npx @dhiravpatel/node-doctor@latest`
+
+## Trust
+
+The extension stays off in a workspace you have not trusted, because it runs the
+copy of node.doctor installed there. `nodeDoctor.serverPath` can only be set in your
+own settings, not by a repository.

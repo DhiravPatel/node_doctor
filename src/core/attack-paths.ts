@@ -15,10 +15,10 @@
  * this is a *view* over data the engine already trusts enough to raise a finding.
  */
 
-import { readFile } from "node:fs/promises";
 import { relative, sep } from "node:path";
 import { createLocator } from "./location.ts";
 import type { ProjectGraph } from "./graph.ts";
+import { readText } from "./safe-fs.ts";
 
 /** One located step in a source→sink path. */
 export interface PathStep {
@@ -30,7 +30,7 @@ export interface PathStep {
 }
 
 export interface AttackPath {
-  kind: "eval" | "shell" | "sql";
+  kind: "eval" | "shell" | "sql" | "path" | "url";
   /** Human name for the sink class. */
   sinkKind: string;
   /** The sink call site — the last step, where caller data is executed. */
@@ -43,6 +43,8 @@ const SINK_LABEL: Record<AttackPath["kind"], string> = {
   eval: "dynamic code execution (eval / Function)",
   shell: "a shell command",
   sql: "a SQL query",
+  path: "a file path",
+  url: "the host of an outbound request",
 };
 
 /**
@@ -58,7 +60,7 @@ export const collectAttackPaths = async (graph: ProjectGraph, rootDirectory: str
     if (locators.has(filePath)) return locators.get(filePath)!;
     let loc: ReturnType<typeof createLocator> | null = null;
     try {
-      loc = createLocator(await readFile(filePath, "utf8"));
+      loc = createLocator(await readText(filePath));
     } catch {
       loc = null;
     }

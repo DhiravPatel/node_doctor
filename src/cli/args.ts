@@ -194,7 +194,9 @@ export interface ParsedArgs {
   // agent-fix flow
   yes: boolean;
   print: boolean;
+  /** Accepted for old scripts. Asking before each edit is the default now. */
   review: boolean;
+  autoApprove: boolean;
   verify: boolean; // (fix) re-scan and machine-verify after the agent runs
   agent?: string;
   verbose: boolean;
@@ -325,6 +327,7 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
     yes: false,
     print: false,
     review: false,
+    autoApprove: false,
     verify: false,
     verbose: false,
     blocking: "error",
@@ -397,6 +400,10 @@ export const parseArgs = (argv: string[]): ParsedArgs => {
     }
     if (token === "--print") {
       result.print = true;
+      continue;
+    }
+    if (token === "--auto-approve") {
+      result.autoApprove = true;
       continue;
     }
     if (token === "--review") {

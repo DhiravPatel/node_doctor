@@ -9,13 +9,8 @@ import assert from "node:assert/strict";
 import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import {
-  createImportResolver,
-  extractImportSpecifiers,
-  findClientOnlyModules,
-  stripJsonComments,
-  type ModuleRecord,
-} from "../../src/core/client-modules.ts";
+import { extractImportSpecifiers, findClientOnlyModules, type ModuleRecord } from "../../src/core/client-modules.ts";
+import { createImportResolver, stripJsonComments } from "../../src/core/module-resolution.ts";
 import { classifyFileContext } from "../../src/core/file-context.ts";
 import { scanProject } from "../../src/core/scan.ts";
 

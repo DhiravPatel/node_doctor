@@ -15,29 +15,35 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-      pull-requests: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           fetch-depth: 0
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
         with:
           node-version: 20
 
-      - name: Scan base branch (baseline)
+      # Installed outside the checkout, so nothing in the pull request decides what runs.
+      - name: Install node.doctor
         run: |
-          git checkout --detach origin/${{ github.base_ref }}
-          npx @dhiravpatel/node-doctor@latest . --json-out /tmp/baseline.json --blocking none
+          mkdir -p "$RUNNER_TEMP/tool" && cd "$RUNNER_TEMP/tool"
+          npm install --prefix "$RUNNER_TEMP/tool" --ignore-scripts --no-audit --no-fund @dhiravpatel/node-doctor@latest
+          echo "DOCTOR=$RUNNER_TEMP/tool/node_modules/@dhiravpatel/node-doctor/bin/node-doctor.js" >> "$GITHUB_ENV"
+
+      # Branch names come from whoever opened the pull request, so they arrive
+      # through `env`. Written as ${{ }} in the script, one could run commands.
+      - name: Scan base branch (baseline)
+        env:
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          git checkout --detach "refs/remotes/origin/$BASE_REF"
+          node "$DOCTOR" . --json-out "$RUNNER_TEMP/baseline.json" --blocking none
 
       - name: Scan head
         run: |
-          git checkout --detach ${{ github.sha }}
-          npx @dhiravpatel/node-doctor@latest . --json-out /tmp/current.json --blocking none
+          git checkout --detach "$GITHUB_SHA"
+          node "$DOCTOR" . --json-out "$RUNNER_TEMP/current.json" --blocking none
 
       - name: Report introduced findings only
-        run: |
-          npx @dhiravpatel/node-doctor@latest delta \
-            --baseline /tmp/baseline.json \
-            --current /tmp/current.json \
-            --blocking error
+        run: node "$DOCTOR" delta --baseline "$RUNNER_TEMP/baseline.json" --current "$RUNNER_TEMP/current.json" --blocking error

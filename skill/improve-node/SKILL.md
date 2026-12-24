@@ -16,7 +16,7 @@ verify each one and turn the list into a ranked, actionable plan.
 ## 1. Run the scanner and capture the report
 
 ```bash
-npx node-doctor@latest . --json --json-out .node-doctor/report.json
+npx @dhiravpatel/node-doctor@latest . --json --json-out .node-doctor/report.json
 ```
 
 Every finding names an exact file, line, diagnostic id, and fix. The health score
@@ -56,7 +56,7 @@ Write a plan to `plans/node-doctor-<date>.md` (create the dir). For each item:
 - **Root-cause fix** — the mechanism from the finding's recommendation, not a
   suppression.
 - **Effort & risk** of the fix.
-- **Verification** — re-run `npx node-doctor@latest .` and confirm the score rose
+- **Verification** — re-run `npx @dhiravpatel/node-doctor@latest .` and confirm the score rose
   and the finding is gone.
 
 Do **not** modify application code in this mode. Deliver the ranked plan and let a

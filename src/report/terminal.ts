@@ -7,6 +7,7 @@
 import pc from "picocolors";
 import type { Category, Finding } from "../core/types.ts";
 import { CATEGORIES } from "../core/types.ts";
+import { printable, printableReport } from "./printable.ts";
 import type { ScanReport } from "../core/scan.ts";
 import { renderCodeFrame } from "./code-frame.ts";
 
@@ -72,7 +73,8 @@ const groupBy = <T, K>(items: T[], key: (item: T) => K): Map<K, T[]> => {
 };
 
 /** Produce the terminal-formatted string for a report. */
-export const renderReport = (report: ScanReport, options: RenderOptions = {}): string => {
+export const renderReport = (raw: ScanReport, options: RenderOptions = {}): string => {
+  const report = printableReport(raw);
   const verbose = options.verbose ?? false;
   const p = makePalette(options.color ?? true);
   const version = options.version ? `v${options.version}` : "";
@@ -154,7 +156,7 @@ export const renderReport = (report: ScanReport, options: RenderOptions = {}): s
       const shown = ruleDiags.slice(0, cap);
       for (const d of shown) {
         const loc = `${d.normalizedFilePath}:${d.line}:${d.column}`;
-        lines.push(p.cyan(`     ${hyperlink(`file://${d.filePath}`, loc, options.hyperlinks ?? false)}`));
+        lines.push(p.cyan(`     ${hyperlink(`file://${printable(d.filePath)}`, loc, options.hyperlinks ?? false)}`));
         if (d.suppressionHint) lines.push(p.yellow(`       ↳ suppression near-miss: ${d.suppressionHint}`));
         if (verbose && options.sourceFor) {
           const src = options.sourceFor(d);
@@ -208,7 +210,7 @@ export const renderWorkspaceReport = (
     const count = proj.report.findings.length;
     const mark = scoreColor(s.label, p);
     lines.push(
-      `  ${mark(`${String(s.score).padStart(3)}/100`)}  ${p.bold(proj.name)} ${p.dim(proj.normalizedRoot)}  ${p.dim(`· ${count} finding(s)`)}`,
+      `  ${mark(`${String(s.score).padStart(3)}/100`)}  ${p.bold(printable(proj.name))} ${p.dim(printable(proj.normalizedRoot))}  ${p.dim(`· ${count} finding(s)`)}`,
     );
   }
   lines.push("");
@@ -239,11 +241,11 @@ export const renderDelta = (
 
   lines.push(p.bold(`  ${introduced.length} new finding(s) introduced by this change:`));
   for (const d of introduced) {
-    const loc = `${d.normalizedFilePath}:${d.line}:${d.column}`;
+    const loc = `${printable(d.normalizedFilePath)}:${d.line}:${d.column}`;
     lines.push("");
-    lines.push(`  ${glyph(d.severity, p)} ${p.cyan(hyperlink(`file://${d.filePath}`, loc, options.hyperlinks ?? false))}`);
+    lines.push(`  ${glyph(d.severity, p)} ${p.cyan(hyperlink(`file://${printable(d.filePath)}`, loc, options.hyperlinks ?? false))}`);
     lines.push(`    ${p.bold(d.title)}`);
-    lines.push(`    ${d.message}`);
+    lines.push(`    ${printable(d.message)}`);
     lines.push(p.dim(`    → ${d.recommendation}`));
     lines.push(p.dim(`    node-doctor/${d.diagnostic}`));
   }
