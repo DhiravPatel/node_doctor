@@ -92,6 +92,11 @@ jobs:
             exit 1
           fi
           echo "publishing version $PKG"
+      # `--ignore-scripts` also skips `prepack`, so the build is a step of its own.
+      - name: Build
+        run: |
+          npm run build
+          test -f dist/cli/run.js && test -f dist/index.js
       - run: npm publish --ignore-scripts --provenance --access public
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

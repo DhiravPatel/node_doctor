@@ -17,6 +17,7 @@ import { mapPool } from "./pool.ts";
 import type { ModuleFacts } from "./graph.ts";
 import { noticeOnce } from "./notice.ts";
 import { readText, isInside } from "./safe-fs.ts";
+import { repositoryGlobs } from "./repo-globs.ts";
 
 /** Extract `packages:` globs from a pnpm-workspace.yaml (small, tolerant parser). */
 const parsePnpmPackages = (yaml: string): string[] => {
@@ -58,7 +59,7 @@ export const discoverWorkspaceGlobs = async (rootDir: string): Promise<string[]>
   } catch {
     /* no pnpm-workspace.yaml */
   }
-  return [...new Set(globs)];
+  return repositoryGlobs([...new Set(globs)], "the workspace list");
 };
 
 export const isWorkspaceRoot = async (rootDir: string): Promise<boolean> =>

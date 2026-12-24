@@ -105,7 +105,9 @@ interface PathConfig {
 /** `extends` chains are short; this only stops a loop. */
 const MAX_EXTENDS = 6;
 
-const readPathConfig = (file: string, depth = 0): PathConfig | null | undefined => {
+/** `left`: files this lookup may still read. A list in `extends` at every level multiplies. */
+const readPathConfig = (file: string, depth = 0, left = { files: 50 }): PathConfig | null | undefined => {
+  if (left.files-- <= 0) return undefined;
   const config = readJson(file);
   if (!config) return config;
   const directory = dirname(file);
@@ -118,7 +120,7 @@ const readPathConfig = (file: string, depth = 0): PathConfig | null | undefined 
   const near = (path: string): string => resolvePath(directory, path);
   if (depth < MAX_EXTENDS) {
     for (const base of stringsIn(config.extends)) {
-      if (base.startsWith(".")) inherit(readPathConfig(near(base), depth + 1) ?? readPathConfig(`${near(base)}.json`, depth + 1));
+      if (base.startsWith(".")) inherit(readPathConfig(near(base), depth + 1, left) ?? readPathConfig(`${near(base)}.json`, depth + 1, left));
     }
   }
   const options = isObject(config.compilerOptions) ? config.compilerOptions : {};
@@ -128,7 +130,7 @@ const readPathConfig = (file: string, depth = 0): PathConfig | null | undefined 
   if (!merged.paths && !merged.baseUrl && depth === 0 && Array.isArray(config.references)) {
     for (const reference of config.references) {
       const path = isObject(reference) && typeof reference.path === "string" ? reference.path : null;
-      if (path?.endsWith(".json") && !merged.paths) inherit(readPathConfig(near(path), MAX_EXTENDS - 1));
+      if (path?.endsWith(".json") && !merged.paths) inherit(readPathConfig(near(path), MAX_EXTENDS - 1, left));
     }
   }
   return merged;

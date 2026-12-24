@@ -186,7 +186,7 @@ export const runDeslop = async (
       ignore: [...BUILTIN_IGNORES, "**/*.test.*", "**/*.spec.*", ...(options.ignore ?? [])],
       absolute: true,
       dot: false,
-      suppressErrors: true,
+      followSymbolicLinks: false, suppressErrors: true,
     })
   ).sort();
 
@@ -287,7 +287,7 @@ export const runDeslop = async (
   // (with its own manifest) is checked against ITS manifest, never the root's. Only
   // imports from root-governed files count toward the root manifest's undeclared set.
   const pkgDirs = (
-    await fg(["**/package.json"], { cwd: root, ignore: [...BUILTIN_IGNORES], absolute: true, suppressErrors: true })
+    await fg(["**/package.json"], { cwd: root, ignore: [...BUILTIN_IGNORES], absolute: true, followSymbolicLinks: false, suppressErrors: true })
   )
     .map((p) => dirname(p))
     .sort((a, b) => b.length - a.length);

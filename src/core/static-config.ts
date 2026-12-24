@@ -11,6 +11,8 @@
 import type { AstNode } from "./types.ts";
 import { parseSource } from "./parse.ts";
 
+const MAX_STEPS = 50_000;
+
 /** Thrown inside the reader when a value would need the file to run. */
 class NotStatic extends Error {}
 
@@ -30,7 +32,10 @@ export const readStaticConfig = (filePath: string, sourceText: string): { config
     }
   }
 
+  // Lists built from lists built from lists: nine lines can describe a billion entries.
+  let steps = 0;
   const read = (n: AstNode | null | undefined, depth: number): unknown => {
+    if (++steps > MAX_STEPS) throw new NotStatic("it is too large");
     if (!n || depth > 20) throw new NotStatic("it has no value that can be read");
     const next = (x: AstNode | null | undefined): unknown => read(x, depth + 1);
     switch (n.type) {

@@ -80,7 +80,7 @@ import type { ExecFileException } from "node:child_process";
 import { lstat, realpath, stat } from "node:fs/promises";
 import { realpathSync } from "node:fs";
 import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { gitEnv, gitProgram, safeGitArgs } from "./git-exec.ts";
+import { GIT_TIMEOUT_MS, gitEnv, gitProgram, safeGitArgs } from "./git-exec.ts";
 import { readText } from "./safe-fs.ts";
 
 // ---------------------------------------------------------------------------
@@ -230,7 +230,7 @@ export async function runGit(args: string[], cwd: string): Promise<GitResult> {
       // lock only for the commands that honour it, so it narrows the window
       // without closing it.
       ["--no-optional-locks", ...safeArgs],
-      { cwd, env, maxBuffer: MAX_BUFFER, encoding: "utf8", windowsHide: true },
+      { cwd, env, timeout: GIT_TIMEOUT_MS, maxBuffer: MAX_BUFFER, encoding: "utf8", windowsHide: true },
       (error: ExecFileException | null, stdout: string, stderr: string) => {
         if (!error) {
           settle({ ok: true, code: 0, stdout, stderr });

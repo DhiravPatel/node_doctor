@@ -180,7 +180,7 @@ const exceedsNestingLimit = (sourceText: string): boolean => {
 const RECURSION_LIMIT = 12_000;
 const RECURSION_WORD_RE = /\b(?:extends|keyof|new|do|yield|else|infer|typeof|await)\b/g;
 const CHARACTER_WEIGHT = new Float32Array(128);
-for (const [characters, weight] of [["$", 5], ["<", 4], ["([{", 3], ["?@", 2], ["=:*\\", 1], [".", 0.5]] as const) {
+for (const [characters, weight] of [["$", 5], ["<", 4], ["([{", 3], ["?@", 2], ["\\", 4], ["=:*", 1], [".", 0.5]] as const) {
   for (const c of characters) CHARACTER_WEIGHT[c.charCodeAt(0)] = weight;
 }
 
@@ -198,7 +198,8 @@ const mayOverflowParser = (sourceText: string): boolean => {
   return total > RECURSION_LIMIT;
 };
 
-const TRIAL_TIMEOUT_MS = 5_000;
+/** A second after the first file that fails or takes that long: a folder full of such files is one attack, not many accidents. */
+let trialTimeoutMs = 3_000;
 /** Several passes read the same file; one that failed its trial must not cost the wait again. */
 const failedTrials = new Set<string>();
 
@@ -216,13 +217,15 @@ deeper(2000);
 /** Parse in a throwaway process. A crash or a hang there is an answer, not the end of the scan. */
 const survivesParsing = (filePath: string, sourceText: string, lang: string, sourceType: string): boolean => {
   if (failedTrials.has(sourceText)) return false;
+  const started = performance.now();
   const trial = spawnSync(
     process.execPath,
     ["--input-type=module", "-e", TRIAL_SCRIPT, "--", import.meta.resolve("oxc-parser"), filePath, lang, sourceType],
-    { input: sourceText, cwd: tmpdir(), env: { ...process.env, NODE_OPTIONS: "" }, timeout: TRIAL_TIMEOUT_MS, stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+    { input: sourceText, cwd: tmpdir(), env: { ...process.env, NODE_OPTIONS: "" }, timeout: trialTimeoutMs, stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
   );
   // A JavaScript error (exit 1) is one the real parse reports itself.
   const survived = trial.signal === null && (trial.status === 0 || trial.status === 1);
+  if (performance.now() - started > 1_000) trialTimeoutMs = 1_000;
   if (!survived) {
     if (failedTrials.size >= 50) failedTrials.clear(); // an editor session can last for days
     failedTrials.add(sourceText);
@@ -247,6 +250,9 @@ const treeTooDeep = (root: AstNode): boolean => {
   return false;
 };
 
+/** Nothing written by hand comes near this; a file of 90 MB kept a scan busy for minutes. */
+const MAX_SOURCE_LENGTH = 5_000_000;
+
 const notAnalyzed = (lang: ParseOutput["lang"], reason: string): ParseOutput => ({
   program: { type: "Program", body: [], start: 0, end: 0 },
   module: undefined,
@@ -263,6 +269,7 @@ export const parseSource = (filePath: string, sourceText: string): ParseOutput =
 
   // Guard before handing the text to the native parser: past its stack limit the
   // failure mode is process death, not an exception.
+  if (sourceText.length > MAX_SOURCE_LENGTH) return notAnalyzed(lang, `larger than ${MAX_SOURCE_LENGTH / 1e6} million characters — not analyzed`);
   if (exceedsNestingLimit(sourceText)) {
     return notAnalyzed(
       lang,

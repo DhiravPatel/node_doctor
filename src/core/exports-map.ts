@@ -41,6 +41,7 @@ import type { NodeDoctorConfig } from "./config.ts";
 import { parseSource } from "./parse.ts";
 import type { AstNode } from "./types.ts";
 import { readText } from "./safe-fs.ts";
+import { repositoryGlobs } from "./repo-globs.ts";
 
 /** What is wrong with one entry in the map. */
 export type ExportProblem =
@@ -322,6 +323,7 @@ export const buildExportsCheckReport = async (
 
     if (entry.target.includes("*")) {
       const pattern = entry.target.replace(/^\.\//, "");
+      if (repositoryGlobs([pattern], "package.json `exports`").length === 0) continue;
       const matches = await fg([pattern], {
         cwd: packageDir,
         onlyFiles: true,

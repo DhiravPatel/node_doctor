@@ -597,7 +597,7 @@ export const buildObservabilityReport = async (
       cwd: rootDirectory,
       ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? [])],
       absolute: true,
-      suppressErrors: true,
+      followSymbolicLinks: false, suppressErrors: true,
     })
   ).sort();
 

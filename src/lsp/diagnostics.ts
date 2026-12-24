@@ -9,6 +9,7 @@
 
 import type { Finding } from "../core/types.ts";
 import { DIAGNOSTICS_BY_ID } from "../core/registry.ts";
+import { plainMarkdown } from "../report/printable.ts";
 
 /** LSP DiagnosticSeverity: 1 Error, 2 Warning, 3 Information, 4 Hint. */
 const LSP_SEVERITY = { error: 1, warn: 2 } as const;
@@ -87,7 +88,8 @@ export const hoverFor = (diagnostics: LspDiagnostic[], position: LspPosition): s
   return [
     header,
     "",
-    body[0] ?? hit.message,
+    // It quotes the code, and an editor loads images a hover card links to.
+    plainMarkdown(body[0] ?? hit.message),
     "",
     body[1] ? `**Fix:** ${body[1]}` : "",
     "",

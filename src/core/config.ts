@@ -17,6 +17,7 @@ import type { Severity } from "./types.ts";
 import { noticeOnce } from "./notice.ts";
 import { readText } from "./safe-fs.ts";
 import { readStaticConfig } from "./static-config.ts";
+import { repositoryGlobs } from "./repo-globs.ts";
 
 export type DiagnosticSetting = "off" | "warn" | "error";
 export type BlockingLevel = "error" | "warning" | "none";
@@ -116,7 +117,7 @@ const normalize = (raw: unknown): NodeDoctorConfig => {
     config.ignoreTags = obj.ignoreTags.filter((t): t is string => typeof t === "string");
   }
   if (Array.isArray(obj.ignore)) {
-    config.ignore = obj.ignore.filter((g): g is string => typeof g === "string");
+    config.ignore = repositoryGlobs(obj.ignore.filter((g): g is string => typeof g === "string"), "the config's `ignore`");
   }
   if (obj.blocking === "error" || obj.blocking === "warning" || obj.blocking === "none") {
     config.blocking = obj.blocking;

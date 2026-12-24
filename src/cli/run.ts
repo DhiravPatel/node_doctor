@@ -251,7 +251,7 @@ const resolveScope = async (
 
   if (args.only) {
     const fg = (await import("fast-glob")).default;
-    const matched = await fg([args.only], { cwd: dir, absolute: true, dot: false, suppressErrors: true });
+    const matched = await fg([args.only], { cwd: dir, absolute: true, dot: false, followSymbolicLinks: false, suppressErrors: true });
     for (const f of matched) if (SOURCE_EXT.test(f)) files.add(f);
   }
 
@@ -1291,7 +1291,7 @@ const runImpact = async (args: ParsedArgs): Promise<number> => {
   if (args.positionals.length > 0) {
     const fg = (await import("fast-glob")).default;
     for (const p of args.positionals) {
-      const matched = await fg([p], { cwd: dir, absolute: true, dot: false, suppressErrors: true });
+      const matched = await fg([p], { cwd: dir, absolute: true, dot: false, followSymbolicLinks: false, suppressErrors: true });
       changed.push(...matched.filter((f) => SOURCE_EXT.test(f)));
     }
     changed = [...new Set(changed)];
@@ -1352,7 +1352,7 @@ const runSurface = async (args: ParsedArgs): Promise<number> => {
       cwd: dir,
       ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? [])],
       absolute: true,
-      suppressErrors: true,
+      followSymbolicLinks: false, suppressErrors: true,
     })
   ).sort();
 
@@ -1692,7 +1692,7 @@ const runReview = async (args: ParsedArgs): Promise<number> => {
     // same way `impact` does it rather than passed through as written.
     const fg = (await import("fast-glob")).default;
     for (const pattern of args.positionals) {
-      const matched = await fg([pattern], { cwd: dir, absolute: true, dot: false, suppressErrors: true });
+      const matched = await fg([pattern], { cwd: dir, absolute: true, dot: false, followSymbolicLinks: false, suppressErrors: true });
       files.push(...matched.filter((f) => SOURCE_EXT.test(f)));
     }
     files = [...new Set(files)];

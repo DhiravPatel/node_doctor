@@ -11,7 +11,8 @@ import { access } from "node:fs/promises";
 import { join, basename, dirname } from "node:path";
 import fg from "fast-glob";
 import type { Diagnostic } from "./types.ts";
-import { readText } from "./safe-fs.ts";
+import { isInside, readText } from "./safe-fs.ts";
+import { repositoryGlobs } from "./repo-globs.ts";
 
 export interface PackageManifest {
   name?: string;
@@ -247,7 +248,7 @@ const workspaceGlobs = async (rootDirectory: string, pkg: PackageManifest | null
   } catch {
     /* no pnpm workspace file */
   }
-  return globs;
+  return repositoryGlobs(globs.filter((g) => typeof g === "string"), "the workspace list");
 };
 
 /**
@@ -316,6 +317,7 @@ const workspaceDependencies = async (
         absolute: true,
         onlyFiles: true,
         ignore: ["**/node_modules/**"],
+        followSymbolicLinks: false,
         suppressErrors: true,
       },
     );
@@ -324,7 +326,7 @@ const workspaceDependencies = async (
   }
 
   const merged: Record<string, string> = {};
-  for (const path of manifests.slice(0, MAX_WORKSPACE_MANIFESTS)) {
+  for (const path of manifests.filter((m) => isInside(rootDirectory, m)).slice(0, MAX_WORKSPACE_MANIFESTS)) {
     let member: PackageManifest | null = null;
     try {
       member = JSON.parse(await readText(path)) as PackageManifest;

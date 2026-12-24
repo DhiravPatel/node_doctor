@@ -15,10 +15,15 @@
  */
 
 import { execFile } from "node:child_process";
+import { statSync } from "node:fs";
+import { resolve } from "node:path";
 import { promisify } from "node:util";
 import { findProgram } from "./programs.ts";
 
 const execFileAsync = promisify(execFile);
+
+/** Far beyond any real history. Stops a repository built to keep git busy. */
+export const GIT_TIMEOUT_MS = 180_000;
 
 const OFF = [
   "-c", "core.fsmonitor=false",
@@ -52,25 +57,40 @@ export const gitProgram = (): string => {
   return path;
 };
 
+/** There, but neither a file nor a folder. */
+const isDevice = (path: string): boolean => {
+  try {
+    const info = statSync(path);
+    return !info.isFile() && !info.isDirectory();
+  } catch {
+    return false;
+  }
+};
+
 const FILTERS_FRESH_MS = 5_000;
 const filtersOff = new Map<string, { at: number; flags: Promise<string[]> }>();
 
 const readLocalFilters = async (cwd: string, env: NodeJS.ProcessEnv): Promise<string[]> => {
-  const query = ["config", "--show-scope", "--null", "--name-only", "--get-regexp", "^filter\\..*\\.(clean|smudge|process|required)$"];
+  const query = ["config", "--show-scope", "--null", "--get-regexp", "^(filter\\..*\\.(clean|smudge|process|required)|core\\.(excludesfile|attributesfile)|blame\\.ignorerevsfile|mailmap\\.file|diff\\.orderfile)$"];
   let stdout: string;
   try {
-    ({ stdout } = await execFileAsync(gitProgram(), [...OFF, ...query], { cwd, env, windowsHide: true }));
+    ({ stdout } = await execFileAsync(gitProgram(), [...OFF, ...query], { cwd, env, timeout: GIT_TIMEOUT_MS, windowsHide: true }));
   } catch (error) {
     // 129: git older than 2.26 has no `--show-scope`, so nothing can be switched off.
     if ((error as { code?: unknown }).code === 129) throw new Error("git 2.26 or newer is needed to read a repository safely");
     return []; // 1: no filters. Anything else fails the real command the same way.
   }
-  // `<scope>\0<name>\0` pairs.
+  // `<scope>\0<name>\n<value>\0` pairs.
   const parts = stdout.split("\0");
   const flags: string[] = [];
   for (let i = 0; i + 1 < parts.length; i += 2) {
-    const name = parts[i + 1]!;
+    const [name = "", value = ""] = parts[i + 1]!.split("\n", 2);
     if (parts[i] === "global" || parts[i] === "system") continue;
+    // A file git reads: fine when it is one, endless when it is `/dev/zero`.
+    if (!name.startsWith("filter.")) {
+      if (isDevice(resolve(cwd, value))) flags.push("-c", `${name}=/dev/null`); // not blank: `diff.orderFile` refuses that
+      continue;
+    }
     // `-c a=b=c` splits at the first `=`, so such a name cannot be overridden.
     if (name.includes("=")) throw new Error(`this repository configures a filter git cannot be told to ignore: ${name}`);
     flags.push("-c", `${name}=${name.endsWith(".required") ? "false" : ""}`);
@@ -96,9 +116,12 @@ export const safeGitArgs = async (args: readonly string[], cwd: string, env: Nod
   let at = 0;
   while (at < args.length && args[at]!.startsWith("-")) at += args[at] === "-c" || args[at] === "-C" ? 2 : 1;
   const flags = READ_FLAGS[args[at] ?? ""] ?? [];
-  return [...OFF, ...(await localFiltersOff(cwd, env)), ...args.slice(0, at + 1), ...flags, ...args.slice(at + 1)];
+  const off = await localFiltersOff(cwd, env);
+  // Git reads every value of this one of the key, so the repository's own cannot be replaced.
+  if (args[at] === "blame" && off.includes("blame.ignorerevsfile=/dev/null")) throw new Error("blame.ignoreRevsFile in this repository is not an ordinary file");
+  return [...OFF, ...off, ...args.slice(0, at + 1), ...flags, ...args.slice(at + 1)];
 };
 
 /** `execFile("git", …)`, safe to point at a stranger's repository. */
 export const execGit = async (args: readonly string[], options: { cwd: string; maxBuffer?: number }): Promise<{ stdout: string; stderr: string }> =>
-  execFileAsync(gitProgram(), await safeGitArgs(args, options.cwd), { ...options, env: gitEnv(), windowsHide: true, encoding: "utf8" });
+  execFileAsync(gitProgram(), await safeGitArgs(args, options.cwd), { ...options, env: gitEnv(), timeout: GIT_TIMEOUT_MS, windowsHide: true, encoding: "utf8" });

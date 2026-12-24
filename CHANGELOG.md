@@ -11,6 +11,24 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Security: files that never let a scan finish
+
+A second review, aimed at what the first one left out and at the protections it added.
+Covered by `tests/engine/phase21-security.test.ts`.
+
+- **Release:** the publish job skipped the build along with the install scripts, so the
+  next version would have reached npm without `dist/`. It now builds and checks first.
+- Patterns written by the repository (`ignore`, npm and pnpm workspaces, `exports`)
+  could expand to millions, or match in exponential time. Ones that complex are dropped
+  with a message. Ordinary patterns are unaffected.
+- A `tsconfig.json` whose `extends` lists multiply, a config whose lists contain lists,
+  git settings naming `/dev/zero`, links that point back at their own folder, and files
+  the parser is slow on all kept a scan busy without end. Each now has a limit.
+- A source file over 5 million characters is reported as not analyzed.
+- Every git command stops after three minutes.
+- Editor hover cards could load an image named in the code. Over MCP, quoted text is
+  cleaned and marked as data for the agent reading it.
+
 ### Security: scanning a hostile repository
 
 A review of node.doctor itself, treating the scanned repository as the attacker. Every
