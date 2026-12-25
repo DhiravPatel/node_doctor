@@ -19,6 +19,15 @@ import { walk } from "./walk.ts";
 export interface RequestDataContext extends Pick<DiagnosticContext, "program" | "scope" | "sourceText" | "taintedBindings"> {
   /** Parameters known to be given raw request data by a caller in another function. */
   rawParams?: ReadonlySet<Binding>;
+  /** What a parameter was given at the call being followed, and where to read that. */
+  args?: ReadonlyMap<Binding, readonly PassedValue[]>;
+  /** The function behind a call, in any file. Present once the project graph is built. */
+  resolveCall?: (call: AstNode, ctx: RequestDataContext) => { fn: AstNode; ctx: RequestDataContext } | null;
+}
+
+export interface PassedValue {
+  node: AstNode;
+  ctx: RequestDataContext;
 }
 
 /** Every value a binding is given, as recorded by the caller's own index. */

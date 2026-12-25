@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName } from "../../core/ast.ts";
+import { getMethodName, getReceiverName, looksCallerControlled } from "../../core/ast.ts";
+import { calleeSource } from "../../core/import-source.ts";
 import { isOnRequestPath } from "../../core/request-path.ts";
 
 /**
@@ -19,7 +20,10 @@ import { isOnRequestPath } from "../../core/request-path.ts";
  * ✅ app.post("/u", (req, res) => prisma.user.create({ data: req.body }));
  *
  * Fires when: a client/pool constructor or connect() call is on a request path.
- * Stays silent when: the construction is at module scope or a non-handler.
+ * Stays silent when: the construction is at module scope or a non-handler; the class
+ * comes from a package that is not a database driver (`new Client()` from
+ * `ssh2-sftp-client`, `net.createConnection()`); or the address or user to connect with is in
+ * the request, as in a "test these credentials" endpoint, where there is nothing to share.
  */
 
 /** Constructor names that create a DB client/pool holding connections. */
@@ -27,6 +31,16 @@ const CLIENT_CTORS = new Set(["PrismaClient", "Pool", "Client"]);
 
 /** Factory functions that create a DB pool/connection. */
 const CLIENT_FACTORIES = new Set(["createPool", "createConnection"]);
+
+/** `Client` and `createConnection` are ordinary names; these packages make them a database's. */
+const DB_PACKAGE_RE =
+  /^(?:pg|pg-pool|pg-native|mysql|mysql2|mysql2\/promise|promise-mysql|mariadb|oracledb|mssql|tedious|cassandra-driver|better-sqlite3|typeorm|mongoose|mongodb|knex|@prisma\/.+|@neondatabase\/.+|@vercel\/postgres|@planetscale\/.+|@libsql\/.+|@clickhouse\/.+|@elastic\/.+|@opensearch-project\/.+)$/;
+
+/** A relative path, an alias or `@acme/db` may re-export a driver, so only a clearly unrelated package rules one out. */
+const isOtherPackage = (source: string | null): boolean =>
+  source !== null && /^(?:node:)?(?:@[\w.-]+\/)?[\w.-]+(?:\/.*)?$/.test(source) && !source.startsWith(".") && !source.startsWith("@/") && !DB_PACKAGE_RE.test(source) && !/db|sql|postgres|mongo|database|prisma|orm/i.test(source);
+
+const TARGET_KEYS = /^(?:host|hostname|server|user|username|connectionString|uri|url)$/;
 
 export const noDbConnectionPerRequest = defineDiagnostic({
   id: "no-db-connection-per-request",
@@ -39,6 +53,10 @@ export const noDbConnectionPerRequest = defineDiagnostic({
   create: (ctx) => {
     const flag = (node: AstNode, what: string): void => {
       if (!isOnRequestPath(node, ctx.requestHandlers)) return;
+      if (getMethodName(node) !== "PrismaClient" && isOtherPackage(calleeSource(node, ctx))) return;
+      const options = (node.arguments as AstNode[])[0];
+      const target = options?.type === "ObjectExpression" ? (options.properties as AstNode[]).filter((p) => p.type === "Property" && TARGET_KEYS.test(String(p.key?.name ?? p.key?.value))) : [];
+      if (target.some((p) => looksCallerControlled(p.value, ctx.taintedBindings))) return;
       ctx.report(
         node,
         `${what} is constructed on the request path — a new database connection per request exhausts the pool. Build it once at module scope and reuse it.`,

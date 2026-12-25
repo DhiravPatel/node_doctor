@@ -79,6 +79,9 @@ const BARE_PREFIX_RE = /^[a-z][a-z0-9]*(?:[_-][a-z0-9]+)*[_-]$/;
 /** `feat:dynamicCredentials`: letters only on both sides, so no key material. */
 const NAMESPACED_LABEL_RE = /^[a-z]+:[a-z]+(?:[A-Z][a-z]+)*$/;
 
+/** `(?<name>…)`, `\d+`: a regular expression, as in a table of `{ token: "(?:abc)", desc }`. */
+const REGEX_SOURCE_RE = /^\(\?(?:[:=!]|<)|\\[dwsbDWSB1-9]/;
+
 /** The binding name a string literal is assigned to, via its parent context. */
 const assignedName = (node: AstNode): string | null => {
   const parent = node.parent;
@@ -126,7 +129,7 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
 
   const name = assignedName(node);
   if (!name || !SECRET_NAME_RE.test(name)) return null;
-  if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value))) return null;
+  if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value) || REGEX_SOURCE_RE.test(value))) return null;
   if (isReferenceName(name) || valueNamesItsBinding(name, value)) return null;
   // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
   // credential TYPE. Only a password binding holds a word as its value.

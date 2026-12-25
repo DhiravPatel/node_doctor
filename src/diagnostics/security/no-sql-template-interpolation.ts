@@ -1,5 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
+import type { ModuleFacts } from "../../core/graph.ts";
+import type { RequestDataContext } from "../../core/request-data.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { getMethodName, hasInterpolation, isStringConcatWithVariable, looksCallerControlled } from "../../core/ast.ts";
 import {
@@ -8,6 +10,7 @@ import {
   interpolatedParts,
   isInert,
   MAX_HOPS,
+  PROJECT_HOPS,
   RAW_SINKS,
   SQL_KEYWORD_RE,
   staticText,
@@ -45,7 +48,10 @@ import {
  *    `UPPER_CASE` constant;
  *  - the text half of a builder in ANOTHER file, when its other half is bound in the
  *    same call: `const { sql, params } = buildSearch(q); db.query(`… ${sql}`, params)`.
- *    A builder in this file is read instead of trusted.
+ *    A builder in this file is read instead of trusted, and so is one in another file
+ *    once the project is known (`refute`);
+ *  - a parameter, when the call being followed passes inert text for it, or when the
+ *    function is private to the file and every caller does.
  *
  * Also silent in a MIGRATION file unless request data reaches the query: a
  * migration interpolates table prefixes and column constants into DDL, and is
@@ -81,6 +87,24 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
   tags: ["db", "injection"],
   recommendation:
     "Use parameter binding: `db.query('SELECT ... WHERE id = $1', [id])`, Prisma's tagged `$queryRaw` template, or the query builder. Interpolation loses the data/grammar boundary before the driver sees it.",
+  // A builder in another file, or one that calls a shared builder, is read here: the
+  // query is fine when every piece of it turns out to be text written in the source.
+  refute: (passed, { module, graph }) => {
+    const contextOf = (m: ModuleFacts): RequestDataContext => ({
+      program: m.program,
+      scope: m.scope,
+      sourceText: m.sourceText,
+      taintedBindings: m.taintedBindings,
+      resolveCall: (call) => {
+        const found = graph.resolveCall(call, m.filePath);
+        return found && { fn: found.fn, ctx: contextOf(found.module) };
+      },
+    });
+    const built = passed.type === "Identifier" ? constInitializer(module.scope.resolveIdentifier(passed)) : null;
+    const parts = interpolatedParts(built ?? passed);
+    const ctx = contextOf(module);
+    return parts.length > 0 && parts.every((p) => isInert(p, ctx, PROJECT_HOPS));
+  },
   create: (ctx) => {
     /** A driver's own method, given the interpolated string directly. True when reported. */
     const checkDriverCall = (node: AstNode, method: string): boolean => {

@@ -34,7 +34,8 @@ import { runTextScan, selectTextDiagnostics } from "./text-scan.ts";
 import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
 import { parseDirectives, applySuppressions, suppressionNearMiss } from "./suppress.ts";
 import { calculateScore, type ScoreResult } from "./score.ts";
-import { collectModuleFacts, buildProjectGraph, type ModuleFacts, type WorkspacePackages } from "./graph.ts";
+import { collectModuleFacts, buildProjectGraph, type ModuleFacts, type ProjectGraph, type WorkspacePackages } from "./graph.ts";
+import { findRefuted, importClosure, type ReportedNode } from "./refute.ts";
 import type { TypeSource } from "./type-source.ts";
 import { summarizeEffects } from "./effects.ts";
 import {
@@ -157,6 +158,8 @@ interface PendingFinding {
   suppressionHint?: string;
   /** Normalized source text of the triggering node — the delta evidence. */
   evidenceText?: string;
+  /** The triggering node, for rules that take a second look once the project is known. */
+  node?: ReportedNode;
 }
 
 const SEVERITY_RANK: Record<Severity, number> = { error: 0, warn: 1 };
@@ -262,6 +265,14 @@ interface AnalyzeResult {
   totalLines: number;
 }
 
+/** What the project graph needs from a file that is not itself being analyzed. */
+const readModuleFacts = (filePath: string, normalizedFilePath: string, sourceText: string): ModuleFacts => {
+  const { program } = parseSource(filePath, sourceText);
+  attachParents(program);
+  const scope = resolveScopes(program);
+  return collectModuleFacts(filePath, normalizedFilePath, program, scope, collectRequestHandlers(program, scope), sourceText, computeTaint(program, scope));
+};
+
 /** Parse one file, run the given diagnostics against it, apply inline suppressions. */
 const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
   const { filePath, normalizedFilePath, sourceText, diagnostics, capabilities, effectiveSeverity } = opts;
@@ -332,6 +343,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
         // downgrading a severity doesn't make the analyzer less certain.
         confidence: confidenceOf(diagnostic),
         evidenceText,
+        ...(diagnostic.refute && node ? { node: { start: node.start, end: node.end, type: node.type } } : {}),
       });
     },
   });
@@ -491,7 +503,12 @@ export const lintSource = (options: LintSourceOptions): LintSourceResult => {
     onRuleError: options.onRuleError,
   });
 
-  const findings = sortFindings(result.pending.map(finalize));
+  // Helpers in this same file can be read here too.
+  const refutable = new Map(diagnostics.filter((d) => d.refute).map((d) => [d.id, d]));
+  const refuted = result.pending.some((p) => refutable.has(p.ruleId))
+    ? findRefuted(result.pending, refutable, buildProjectGraph([result.moduleFacts]), options.onRuleError)
+    : new Set<PendingFinding>();
+  const findings = sortFindings(result.pending.filter((p) => !refuted.has(p)).map(finalize));
   return { findings, parseFailed: result.parseFailed, errors: result.errors };
 };
 
@@ -660,7 +677,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   const probe = cacheEnabled ? computeProbe(fileDiagnostics, effectiveSeverity, project.capabilities) : "";
   // The workspace pass needs this project's facts even when this project runs no
   // project-scope diagnostic of its own — a cache hit must not swallow them.
-  const needFacts = projectDiagnostics.length > 0 || options.onModuleFacts !== undefined;
+  const refutable = new Map(fileDiagnostics.filter((d) => d.refute).map((d) => [d.id, d]));
+  const needFacts = projectDiagnostics.length > 0 || refutable.size > 0 || options.onModuleFacts !== undefined;
   // MUST be CACHE_VERSION, not a literal: `loadCache` rejects any other value,
   // so a hardcoded 1 here meant every --cache run wrote a store the next run
   // silently discarded. The cache had not hit since CACHE_VERSION became 2.
@@ -821,12 +839,12 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   options.onModuleFacts?.(moduleFactsList);
 
   // Phase B — project pass (only if project-scope diagnostics are active).
+  const external = options.externalModuleFacts ?? [];
+  let projectGraph: ProjectGraph | null = null;
+  const graphOf = (extra: readonly ModuleFacts[] = []): ProjectGraph =>
+    buildProjectGraph([...moduleFactsList, ...external, ...extra], options.workspacePackages);
   if (projectDiagnostics.length > 0) {
-    const external = options.externalModuleFacts ?? [];
-    const graph = buildProjectGraph(
-      external.length > 0 ? [...moduleFactsList, ...external] : moduleFactsList,
-      options.workspacePackages,
-    );
+    const graph = (projectGraph = graphOf());
     for (const facts of moduleFactsList) {
       let sourceText: string;
       try {
@@ -848,6 +866,29 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         respectInlineDisables: options.respectInlineDisables,
       });
       pending.push(...result.pending);
+    }
+  }
+
+  // The second look: a rule that knew a helper only by name can now read it.
+  const doubtful = pending.filter((p) => p.node && refutable.has(p.ruleId));
+  if (doubtful.length > 0) {
+    let graph = projectGraph;
+    if (options.only !== undefined) {
+      const known = new Set(moduleFactsList.map((f) => f.filePath));
+      const read = async (filePath: string): Promise<string | null> => readText(filePath).catch(() => null);
+      const unchanged = await importClosure(
+        [...new Set(doubtful.map((p) => p.filePath))],
+        createImportResolver(rootDirectory, new Set(await globSourceFiles())),
+        read,
+        known,
+      );
+      if (unchanged.size > 0) graph = graphOf([...unchanged].map(([filePath, text]) => readModuleFacts(filePath, normalizePath(rootDirectory, filePath), text)));
+    }
+    const refuted = findRefuted(doubtful, refutable, graph ?? graphOf(), options.onRuleError);
+    if (refuted.size > 0) {
+      const kept = pending.filter((p) => !refuted.has(p));
+      pending.length = 0;
+      for (const p of kept) pending.push(p);
     }
   }
 

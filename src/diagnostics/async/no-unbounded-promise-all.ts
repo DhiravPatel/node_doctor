@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getCalleeName, getMethodName, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { isLocalCall } from "../../core/local-work.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -18,6 +19,9 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ const page = await db.order.findMany({ take: 50 }); await Promise.all(page.map(load));
  * ✅ await Promise.all(ids.map((id) => decryptToken(id)));  // in-process, opens nothing
  * ✅ await Promise.all(keys.map((key) => getSignedUrl(s3, get(key))));  // signing is local too
+ *
+ * A helper written elsewhere in the project is read before it is blamed: an `async`
+ * function that only builds a string opens nothing (`refute`, `core/local-work.ts`).
  */
 
 const COMBINATORS = new Set(["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]);
@@ -117,80 +121,59 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticCon
   return false;
 };
 
-/**
- * `decryptToken(id)`, `auth.encrypt_refresh_token(x)`: cipher work in this
- * process, usually behind an `async` that never awaits. Measured: 29 sites, and
- * each helper was a plain `createCipheriv`. A KMS or vault client is a request.
- */
-const LOCAL_CIPHER_RE = /^(?:en|de)crypt(?=[A-Z_]|$)/;
-const REMOTE_CIPHER_RE = /kms|vault|client/i;
+/** Is this call finished before the next line runs, or at least without leaving the process? */
+type IsLocal = (call: AstNode | null | undefined) => boolean;
 
-const isLocalCipherCall = (raw: AstNode | null | undefined): boolean => {
-  const call = unwrapChain(raw);
-  if (call?.type !== "CallExpression") return false;
-  const name = getMethodName(call) ?? getCalleeName(call) ?? "";
-  return LOCAL_CIPHER_RE.test(name) && !REMOTE_CIPHER_RE.test(`${getReceiverName(call) ?? ""} ${name}`);
-};
-
-/**
- * `getSignedUrl(client, command)`, `s3.generatePresignedGetUrl(key)`: the AWS SDK
- * signs a URL with HMAC in this process; the request happens when somebody opens
- * it. Only the bare SDK function and "presigned" names: `createSignedUrl` is an
- * HTTP call in Supabase, and `file.getSignedUrl()` can be one in Google Cloud.
- */
-const PRESIGN_RE = /^(?:get|generate|create|build|make)[A-Za-z]*Presigned[A-Za-z]*Url$/;
-
-const isLocalPresign = (raw: AstNode | null | undefined): boolean => {
-  const call = unwrapChain(raw);
-  if (call?.type !== "CallExpression") return false;
-  if (call.callee?.type === "Identifier" && call.callee.name === "getSignedUrl") return true;
-  return PRESIGN_RE.test(getMethodName(call) ?? getCalleeName(call) ?? "");
-};
-
-const isLocalWork = (raw: AstNode | null | undefined): boolean => isLocalCipherCall(raw) || isLocalPresign(raw);
-
-/** Could this expression be a promise — a call, a construction, or a choice between them? */
-const mayBePromise = (raw: AstNode | null | undefined): boolean => {
+/** Could this expression be a promise for outside work — a call, a construction, or a choice between them? */
+const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolean => {
   const node = unwrapChain(raw);
   if (!node) return false;
   switch (node.type) {
     case "CallExpression":
-      return !isLocalWork(node);
+      return !isLocal(node);
     case "AwaitExpression":
-      return !isLocalWork(node.argument);
+      return !isLocal(node.argument);
     case "NewExpression":
       return true;
     case "ParenthesizedExpression":
     case "TSAsExpression":
     case "TSNonNullExpression":
-      return mayBePromise(node.expression);
+      return mayBePromise(node.expression, isLocal);
     case "ConditionalExpression":
-      return mayBePromise(node.consequent) || mayBePromise(node.alternate);
+      return mayBePromise(node.consequent, isLocal) || mayBePromise(node.alternate, isLocal);
     case "LogicalExpression":
-      return mayBePromise(node.left) || mayBePromise(node.right);
+      return mayBePromise(node.left, isLocal) || mayBePromise(node.right, isLocal);
     default:
       return false;
   }
 };
 
 /**
- * Does each element start asynchronous work? An \`async\` mapper that awaits, or
- * any mapper that returns a call or makes one as a statement. \`rows.map((r) => { totals[r.id] = sum(r); })\`
- * and \`users.map(async (u) => ({ id: u.id }))\` both call things, and settle
+ * Does each element start asynchronous work? An `async` mapper that awaits, or
+ * any mapper that returns a call or makes one as a statement. `rows.map((r) => { totals[r.id] = sum(r); })`
+ * and `users.map(async (u) => ({ id: u.id }))` both call things, and settle
  * every element synchronously — there is nothing in flight to bound.
  */
-const producesWork = (mapper: AstNode): boolean => {
+const producesWork = (mapper: AstNode, isLocal: IsLocal): boolean => {
   const body = (mapper.body ?? mapper) as AstNode;
   const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
-  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocalWork(n.argument))) return true;
-  if (body.type !== "BlockStatement") return mayBePromise(body);
-  // A call made as a statement is started and not waited for — \`sendWebhook(s);\`
+  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocal(n.argument))) return true;
+  if (body.type !== "BlockStatement") return mayBePromise(body, isLocal);
+  // A call made as a statement is started and not waited for — `sendWebhook(s);`
   // still opens one request per element, so it counts as work too.
   return collectDescendants(
     body,
-    (n) => (n.type === "ReturnStatement" || n.type === "ExpressionStatement") && mayBePromise(n.argument ?? n.expression),
+    (n) => (n.type === "ReturnStatement" || n.type === "ExpressionStatement") && mayBePromise(n.argument ?? n.expression, isLocal),
     isFunctionLike,
   ).length > 0;
+};
+
+/** `Promise.all(xs.map(fn))` → the `.map` call. */
+const mappedCollection = (node: AstNode): AstNode | null => {
+  const callee = getCalleeName(node);
+  if (!callee || !COMBINATORS.has(callee)) return null;
+  const arg0 = (node.arguments as AstNode[])[0];
+  return arg0?.type === "CallExpression" && getMethodName(arg0) === "map" ? arg0 : null;
 };
 
 export const noUnboundedPromiseAll = defineDiagnostic({
@@ -201,13 +184,21 @@ export const noUnboundedPromiseAll = defineDiagnostic({
   tags: ["async", "concurrency", "network"],
   recommendation:
     "Bound the fan-out instead of removing the parallelism: wrap each task with a concurrency limiter (`p-limit`), e.g. `collection.map((x) => limit(() => work(x)))`, so at most N run at once.",
+  // `rows.map((r) => this.imageUrl(r.key))`, where `imageUrl` is an `async` method of a
+  // parent class that joins two strings: nothing leaves the process.
+  refute: (node, { module, settles }) => {
+    const isLocal: IsLocal = (raw) => {
+      const call = unwrapChain(raw);
+      if (call?.type !== "CallExpression") return false;
+      const mapper = (mappedCollection(call)?.arguments as AstNode[] | undefined)?.[0];
+      return isFunctionLike(mapper) ? !producesWork(mapper!, isLocal) : settles(call, module);
+    };
+    return isLocal(node);
+  },
   create: (ctx) => ({
     CallExpression: (node) => {
-      const callee = getCalleeName(node);
-      if (!callee || !COMBINATORS.has(callee)) return;
-
-      const arg0 = (node.arguments as AstNode[])[0];
-      if (!arg0 || arg0.type !== "CallExpression" || getMethodName(arg0) !== "map") return;
+      const arg0 = mappedCollection(node);
+      if (!arg0) return;
 
       const mapCallee = unwrapChain(arg0.callee);
       if (!mapCallee || mapCallee.type !== "MemberExpression") return;
@@ -218,7 +209,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const mapper = (arg0.arguments as AstNode[])[0];
       if (!isFunctionLike(mapper)) return;
 
-      if (!producesWork(mapper)) return;
+      if (!producesWork(mapper, isLocalCall)) return;
 
       if (usesConcurrencyLimiter(mapper)) return;
 

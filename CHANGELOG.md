@@ -11,6 +11,32 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: reading the helper before blaming it
+
+Compared on 72 real projects: 115 of 2,541 findings were wrong or of no use and are
+gone, and no other finding changed place. Covered by
+`tests/diagnostics/phase22-accuracy.test.ts`.
+
+- `no-unbounded-promise-all` reads the function each element calls, in any file or
+  parent class. An `async` helper that only builds a string or decrypts a value opens
+  nothing, so mapping over it is fine. This was 42 of 119 findings in one backend.
+- `no-sql-template-interpolation` follows a `WHERE` builder into other files, through
+  its arguments, and through a clause extended with itself. A private function's
+  parameter is judged by what its callers pass.
+- **Missed before:** SQL conditions handed to a function that pushes request data into
+  them were taken for fixed text. That injection is now reported.
+- `no-timing-unsafe-secret-compare` names a password stored as plain text for what it
+  is, as an error with hashing as the fix. It used to suggest a constant-time compare.
+- `no-db-connection-per-request` ignores clients that are not a database (SFTP,
+  `net`), and endpoints that test the credentials a user typed in.
+- `require-fetch-timeout` and the other server-process rules no longer judge a browser
+  package's file as server code because it mentions `typeof window`. `no-dead-async`
+  skips browser code.
+- `migration-index-without-concurrently` knows a table rebuilt and renamed in the same
+  migration. `no-hardcoded-secret-literal` skips regular expressions.
+- A scan of changed files reads the unchanged helpers they import, so it agrees with a
+  full scan. Rules can use the same second look: see `refute` in `CONTRIBUTING.md`.
+
 ### Security: files that never let a scan finish
 
 A second review, aimed at what the first one left out and at the protections it added.

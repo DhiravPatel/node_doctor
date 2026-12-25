@@ -23,7 +23,8 @@ const CACHE_FILE = "cache.json";
 // because they were SUPPRESSED rather than fixed, and a cached file has to carry
 // that fact too. Bumping the version discards v1 entries cleanly.
 // v3 adds the tool version to the probe (below) and the package kind to the hash.
-export const CACHE_VERSION = 3;
+// v4 adds the reported node's position to a finding, for the project-wide second look.
+export const CACHE_VERSION = 4;
 
 /** A cached per-file analysis (file-scope only). */
 export interface CacheEntry {

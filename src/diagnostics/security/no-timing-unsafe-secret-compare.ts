@@ -1,7 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { enclosingFunctionName, findEnclosingFunction, staticMemberPath } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getMethodName, staticMemberPath } from "../../core/ast.ts";
+import { isRawRequestData } from "../../core/request-data.ts";
+import { writesTo } from "../../core/sql-text.ts";
 
 /**
  * A secret compared with `===` instead of a constant-time comparison. `===`
@@ -10,6 +12,9 @@ import { enclosingFunctionName, findEnclosingFunction, staticMemberPath } from "
  *
  * ❌ if (signature === expectedSignature) { ... }
  * ✅ if (a.length === b.length && crypto.timingSafeEqual(a, b)) { ... }
+ *
+ * ❌ const user = await User.findOne({ email }); if (user.password !== req.body.password) …
+ *    is reported as what it is, a password stored as plain text, with hashing as the fix.
  */
 
 const EQUALITY_OPS = new Set(["===", "!==", "==", "!="]);
@@ -231,6 +236,23 @@ const isFingerprintComparison = (node: AstNode, left: AstNode, right: AstNode, s
   return !CRYPTO_OR_REQUEST_RE.test(sourceText.slice(start, Math.min(end, start + 20_000)));
 };
 
+const PASSWORD_FIELD_RE = /^(?:password|passwd|pwd)$/i;
+const LOADS_A_RECORD_RE = /^(?:find|get|fetch|load|select|query|first)/i;
+
+/**
+ * `const user = await User.findOne({ email }); if (user.password !== password)`, with
+ * `password` exactly as the caller sent it. The two can only ever be equal when the
+ * password is stored as plain text, and no constant-time comparison repairs that.
+ */
+const comparesStoredPlainText = (left: AstNode, right: AstNode, ctx: DiagnosticContext): boolean => {
+  const isStored = (n: AstNode): boolean => {
+    if (n.type !== "MemberExpression" || n.object?.type !== "Identifier" || !PASSWORD_FIELD_RE.test(operandName(n) ?? "")) return false;
+    const init = constInitializer(ctx.scope.resolveIdentifier(n.object));
+    return init?.type === "AwaitExpression" && LOADS_A_RECORD_RE.test(getMethodName(init.argument as AstNode) ?? "");
+  };
+  return (isStored(left) && isRawRequestData(right, ctx, writesTo)) || (isStored(right) && isRawRequestData(left, ctx, writesTo));
+};
+
 export const noTimingUnsafeSecretCompare = defineDiagnostic({
   id: "no-timing-unsafe-secret-compare",
   title: "Secret compared with a non-constant-time operator",
@@ -262,6 +284,19 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r) || comparesOwnState(l, r)) return;
       if (isDoubleSubmitCsrf(l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
+
+      if (comparesStoredPlainText(l, r, ctx)) {
+        ctx.report(
+          node,
+          "The password the caller sent is compared directly with the one in the database, so passwords are stored as plain text. Anyone who reads that table, a backup or a query log has every user's password.",
+          {
+            severity: "error",
+            recommendation:
+              "Store a hash, not the password: `await argon2.hash(password)` or `await bcrypt.hash(password, 12)` when it is set, and `await bcrypt.compare(password, user.password)` here. Hash the existing rows in a migration, or at each user's next login.",
+          },
+        );
+        return;
+      }
 
       ctx.report(
         node,

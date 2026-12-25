@@ -83,9 +83,11 @@ const STATIC_ASSET_PATH = /(^|\/)(public|webroot|wwwroot)\/.*\.m?js$/i;
 const runsInBrowser = (normalizedPath: string, sourceText: string, browserPackage: boolean): boolean => {
   if (NODE_EVIDENCE.test(sourceText)) return false;
   if (USE_CLIENT.test(sourceText)) return true;
+  // `typeof window` asks whether this is a browser. In a package that only ships to
+  // browsers the answer is always yes; tests and prerendering are what it is there for.
+  if (browserPackage) return true;
   if (ISOMORPHIC_GUARD.test(sourceText)) return false;
   return (
-    browserPackage ||
     STATIC_ASSET_PATH.test(normalizedPath) ||
     REACT_HOOK_IMPORT.test(sourceText) ||
     DOM_GLOBAL.test(sourceText)
@@ -207,7 +209,9 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
   // progress and resumes after a failure.
   "one-off": new Set([...SCRIPT_RULES, "no-query-in-loop"]),
   // A rejected promise in a tab logs an error; it does not take a process down.
-  browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife"]),
+  // An `async` click handler that never awaits is a style remark about a UI, and the
+  // page works the same without it. Measured: 65 of 100 corpus findings were these.
+  browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife", "no-dead-async"]),
   source: new Set<string>(),
 };
 

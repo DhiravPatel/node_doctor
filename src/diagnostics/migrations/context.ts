@@ -582,8 +582,12 @@ export const POSTGRES_EVIDENCE_RE =
 const CREATE_TABLE_NAME_RE =
   /\bCREATE\s+(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP\s+|TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(;]+)/i;
 
+const RENAME_TABLE_RE = /^\s*ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^\s(;]+)\s+RENAME\s+TO\s+([^\s(;]+)/i;
+
 /**
- * Every table this migration CREATES.
+ * Every table this migration CREATES, under its final name too: `CREATE TABLE new_units`,
+ * copy the rows, `DROP TABLE units`, `ALTER TABLE new_units RENAME TO units`. The drop
+ * already holds the strongest lock there is, so an index built afterwards adds no wait.
  *
  * The load-bearing guard for the lock-duration rules: a table born in this
  * migration holds no rows and serves no traffic, so a scan or a rewrite of it
@@ -596,6 +600,8 @@ export const createdTablesIn = (file: { units: SqlUnit[] }): Set<string> => {
     for (const stmt of splitStatements(unit.text)) {
       const match = CREATE_TABLE_NAME_RE.exec(stmt.text);
       if (match?.[1]) created.add(normalizeIdentifier(match[1]));
+      const renamed = RENAME_TABLE_RE.exec(stmt.text);
+      if (renamed && created.has(normalizeIdentifier(renamed[1]!))) created.add(normalizeIdentifier(renamed[2]!));
     }
   }
   return created;

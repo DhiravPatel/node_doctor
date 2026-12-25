@@ -8,8 +8,8 @@
 
 import type { AstNode } from "./types.ts";
 import type { Binding } from "./scope.ts";
-import { getMethodName, getPropertyValue, isFunctionLike, hasInterpolation } from "./ast.ts";
-import { isRawRequestData, type RequestDataContext } from "./request-data.ts";
+import { getCalleeName, getMethodName, getPropertyValue, isFunctionLike, hasInterpolation } from "./ast.ts";
+import { isRawRequestData, type PassedValue, type RequestDataContext } from "./request-data.ts";
 import { collectDescendants, walk } from "./walk.ts";
 
 // Always-SQL Prisma raw sinks — no keyword heuristic needed.
@@ -166,16 +166,44 @@ export const writesTo = (binding: Binding, ctx: Pick<RequestDataContext, "progra
   return index.get(binding) ?? [];
 };
 
-/**
- * What a synchronous function in this file returns, or null when that is not
- * plain to see. With `key`, the value of that property of the returned object:
- * `const { where, params } = buildWhere(filters)` takes only `where`.
- */
-const returnedValues = (call: AstNode | null | undefined, key: string | null, ctx: RequestDataContext): AstNode[] | null => {
-  if (call?.type !== "CallExpression" || call.callee?.type !== "Identifier") return null;
-  const binding = ctx.scope.resolveIdentifier(call.callee);
+/** The parameters of `fn`, matched with what this call passes for them. */
+const passedValues = (fn: AstNode, own: RequestDataContext, call: AstNode, from: RequestDataContext): Map<Binding, PassedValue[]> => {
+  const passed = new Map<Binding, PassedValue[]>();
+  const args = call.arguments as AstNode[];
+  if (args.some((a) => a.type === "SpreadElement")) return passed;
+  for (const [i, param] of (fn.params as AstNode[]).entries()) {
+    const id = param.type === "AssignmentPattern" ? param.left : param;
+    const binding = id?.type === "Identifier" ? own.scope.resolveIdentifier(id) : null;
+    if (!binding) continue;
+    const values: PassedValue[] = [];
+    if (args[i]) values.push({ node: args[i]!, ctx: from });
+    if (param.type === "AssignmentPattern") values.push({ node: param.right, ctx: own });
+    if (values.length > 0) passed.set(binding, values);
+  }
+  return passed;
+};
+
+/** The function a call runs: one declared in this file, or any the project graph can follow. */
+const functionBehind = (call: AstNode, ctx: RequestDataContext): { fn: AstNode; ctx: RequestDataContext; topLevel: boolean } | null => {
+  const binding = call.callee?.type === "Identifier" ? ctx.scope.resolveIdentifier(call.callee) : null;
   const fn = binding?.scopeKind === "module" && binding.kind !== "let" ? binding.initNode : null;
-  if (!fn || !isFunctionLike(fn) || fn.async || fn.generator) return null;
+  const found = fn && isFunctionLike(fn) ? { fn, ctx } : (ctx.resolveCall?.(call, ctx) ?? null);
+  // Only a top-level function depends on nothing but its arguments; a closure reads the variables around it.
+  return found && { fn: found.fn, topLevel: found.fn === fn, ctx: { ...found.ctx, args: passedValues(found.fn, found.ctx, call, ctx) } };
+};
+
+/**
+ * What a function returns, or null when that is not plain to see. With `key`, the
+ * value of that property of the returned object: `const { where, params } =
+ * buildWhere(filters)` takes only `where`.
+ */
+const returnedValues = (raw: AstNode | null | undefined, key: string | null, ctx: RequestDataContext): { values: AstNode[]; ctx: RequestDataContext; topLevel: boolean } | null => {
+  const awaited = raw?.type === "AwaitExpression";
+  const call = awaited ? (raw!.argument as AstNode) : raw;
+  if (call?.type !== "CallExpression") return null;
+  const found = functionBehind(call, ctx);
+  if (!found || !found.fn.body || (found.fn.async && !awaited) || found.fn.generator) return null;
+  const { fn } = found;
   const returned: (AstNode | null)[] =
     fn.body.type === "BlockStatement"
       ? collectDescendants(fn.body, (n) => n.type === "ReturnStatement", isFunctionLike).map((r) => r.argument)
@@ -186,7 +214,79 @@ const returnedValues = (call: AstNode | null | undefined, key: string | null, ct
     if (key === null || value?.type !== "ObjectExpression") return key === null ? value : null;
     return value.properties.some((p: AstNode) => p.type !== "Property") ? null : getPropertyValue(value, key);
   });
-  return values.length > 0 && values.every((v): v is AstNode => !!v) ? values : null;
+  return values.length > 0 && values.every((v): v is AstNode => !!v) ? { values, ctx: found.ctx, topLevel: found.topLevel } : null;
+};
+
+/** Every mention of a variable other than its declaration. */
+const usesOf = (binding: Binding, ctx: RequestDataContext): AstNode[] =>
+  collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding);
+
+const READ_ONLY_CALL_RE = /^(?:console\.\w+|JSON\.stringify|Array\.isArray|String|Boolean)$/;
+const handedOver = new WeakMap<Binding, AstNode[]>();
+
+/** Calls given this array itself. Each may push into it: `addFilters(conditions, req.query)`. */
+const callsGiven = (binding: Binding, ctx: RequestDataContext): AstNode[] => {
+  let calls = handedOver.get(binding);
+  if (!calls) {
+    calls = usesOf(binding, ctx)
+      .filter((n) => n.parent?.type === "CallExpression" && n.parent.callee !== n && !READ_ONLY_CALL_RE.test(getCalleeName(n.parent) ?? ""))
+      .map((n) => n.parent as AstNode);
+    handedOver.set(binding, calls);
+  }
+  return calls;
+};
+
+/** Every place a module-level or local function's name is used, or null once it is used as a value. */
+const fileCalls = new WeakMap<AstNode, Map<Binding, AstNode[] | null>>();
+
+const callsTo = (binding: Binding, ctx: RequestDataContext): AstNode[] | null => {
+  let index = fileCalls.get(ctx.program);
+  if (!index) fileCalls.set(ctx.program, (index = new Map()));
+  let calls = index.get(binding);
+  if (calls === undefined) {
+    calls = [];
+    for (const use of usesOf(binding, ctx)) {
+      const parent = use.parent as AstNode;
+      if (parent.id === use) continue; // where it is declared
+      // `obj.name` and `{ name: … }` only share the spelling.
+      if (!parent.computed && ((parent.type === "MemberExpression" && parent.property === use) || (parent.type === "Property" && parent.key === use && parent.value !== use))) continue;
+      if (parent.type === "CallExpression" && parent.callee === use) calls.push(parent);
+      else {
+        calls = null; // exported, stored or handed over: callers we cannot see
+        break;
+      }
+    }
+    index.set(binding, calls);
+  }
+  return calls;
+};
+
+/**
+ * What a private function's parameter is given, by every one of its callers. Null when
+ * the function is exported or passed around, or when a caller's arguments are unclear.
+ */
+const givenByCallers = (param: Binding, ctx: RequestDataContext): PassedValue[] | null => {
+  const holder = param.declNode.parent as AstNode;
+  const isDefault = holder.type === "AssignmentPattern" && holder.left === param.declNode;
+  const slot = isDefault ? holder : param.declNode;
+  const fn = slot.parent as AstNode;
+  const at = isFunctionLike(fn) ? (fn.params as AstNode[]).indexOf(slot) : -1;
+  if (at === -1) return null;
+  const declarator = fn.parent as AstNode;
+  const id = fn.type === "FunctionDeclaration" ? fn.id : declarator?.type === "VariableDeclarator" && declarator.id?.type === "Identifier" ? declarator.id : null;
+  const statement = (fn.type === "FunctionDeclaration" ? fn : declarator?.parent) as AstNode | undefined;
+  const name = id ? ctx.scope.resolveIdentifier(id) : null;
+  if (!name || name.kind === "let" || name.kind === "var" || /^Export/.test(String(statement?.parent?.type))) return null;
+  const calls = callsTo(name, ctx);
+  if (!calls || calls.length === 0) return null;
+  const given: PassedValue[] = isDefault ? [{ node: holder.right as AstNode, ctx }] : [];
+  for (const call of calls) {
+    const args = call.arguments as AstNode[];
+    if (args.some((a) => a.type === "SpreadElement")) return null;
+    // Left out: `undefined`, or the default counted above.
+    if (args[at]) given.push({ node: args[at]!, ctx: { ...ctx, args: undefined } });
+  }
+  return given.length > 0 ? given : null;
 };
 
 /** `SalesforceObject.CONTACT`: an enum member or constant, by the convention for both. */
@@ -205,9 +305,25 @@ const isConstantMember = (n: AstNode): boolean =>
  * joined with `AND`, a column list, a ternary between two fragments — with every
  * write to the variable checked, so one `conditions.push(req.query.x)` disproves it.
  */
-export const isInert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: number): boolean => {
-  if (!n) return false;
-  const all = (nodes: (AstNode | null)[]): boolean => nodes.every((x) => isInert(x, ctx, hops));
+export const isInert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: number): boolean =>
+  inert(n, ctx, hops, { open: new Map(), left: MAX_STEPS });
+
+interface Search {
+  /**
+   * Variables being judged further up. `where = where + " AND x = ?"` adds only the
+   * new piece: the question about `where` itself is the one already being asked.
+   */
+  open: Map<Binding, Set<unknown>>;
+  /** Steps before giving up, whatever the shape of the code. */
+  left: number;
+}
+
+const MAX_STEPS = 4000;
+
+const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: number, search: Search): boolean => {
+  if (!n || search.left-- <= 0) return false;
+  const all = (nodes: (AstNode | null)[]): boolean => nodes.every((x) => inert(x, ctx, hops, search));
+  const passed = (values: readonly PassedValue[]): boolean => values.every((v) => inert(v.node, v.ctx, hops - 1, search));
   switch (n.type) {
     case "Literal":
       return true;
@@ -215,9 +331,9 @@ export const isInert = (n: AstNode | null | undefined, ctx: RequestDataContext, 
     case "TSAsExpression":
     case "TSSatisfiesExpression":
     case "TSNonNullExpression":
-      return isInert(n.expression, ctx, hops);
+      return inert(n.expression, ctx, hops, search);
     case "SpreadElement":
-      return isInert(n.argument, ctx, hops);
+      return inert(n.argument, ctx, hops, search);
     case "TemplateLiteral":
       return all(n.expressions);
     case "ArrayExpression":
@@ -233,39 +349,60 @@ export const isInert = (n: AstNode | null | undefined, ctx: RequestDataContext, 
     case "Identifier": {
       const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
       if (isImportedConstant(n, binding)) return true;
-      if (!binding || !["const", "let", "var"].includes(binding.kind)) return false;
+      if (!binding || !["const", "let", "var", "param"].includes(binding.kind)) return false;
+      const frame = ctx.args ?? ctx.program;
+      const open = search.open.get(binding) ?? new Set();
+      if (open.has(frame)) return true;
+      search.open.set(binding, open.add(frame));
       const writes = writesTo(binding, ctx);
-      return writes.length > 0 && writes.every((w) => isInert(w, ctx, hops - 1));
+      const given = binding.kind === "param" ? (ctx.args?.get(binding) ?? (ctx.args ? null : givenByCallers(binding, ctx))) : [];
+      const answer = given !== null && given !== undefined && writes.length + given.length > 0 && passed(given) && writes.every((w) => inert(w, ctx, hops - 1, search)) && (!writes.some((w) => w.type === "ArrayExpression") || filledSafely(binding, ctx, hops, search));
+      open.delete(frame);
+      return answer;
+    }
+    case "AwaitExpression": {
+      const found = hops > 0 ? returnedValues(n, null, ctx) : null;
+      return found !== null && found.values.every((v) => inert(v, found.ctx, hops - 1, search));
     }
     case "ForOfStatement":
       // The marker of a loop variable: it holds an element of the list.
-      return n.left?.type === "VariableDeclaration" && n.left.declarations[0].id?.type === "Identifier" && isInert(n.right, ctx, hops - 1);
+      return n.left?.type === "VariableDeclaration" && n.left.declarations[0].id?.type === "Identifier" && inert(n.right, ctx, hops - 1, search);
     case "Property": {
       // A destructured name: `const { where } = buildWhere(filters)`.
       const declarator = n.parent?.parent as AstNode | undefined;
       if (n.computed || n.value?.type !== "Identifier" || declarator?.type !== "VariableDeclarator") return false;
-      const values = returnedValues(declarator.init, String(n.key.name ?? n.key.value), ctx);
-      return values !== null && values.every((v) => isInert(v, ctx, hops - 1));
+      const found = hops > 0 ? returnedValues(declarator.init, String(n.key.name ?? n.key.value), ctx) : null;
+      return found !== null && found.values.every((v) => inert(v, found.ctx, hops - 1, search));
     }
     case "CallExpression": {
       if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
-      if (getMethodName(n) === "join" && calleeObject(n)) return isInert(calleeObject(n), ctx, hops) && all(n.arguments);
+      if (getMethodName(n) === "join" && calleeObject(n)) return inert(calleeObject(n), ctx, hops, search) && all(n.arguments);
       // `cols.map((c) => `${quoteIdent(c.name)} ${quote(c.type)}`)`: the callback decides.
       if (getMethodName(n) === "map" && isFunctionLike(n.arguments[0]) && !n.arguments[0].async) {
         const body = n.arguments[0].body as AstNode;
-        if (body.type !== "BlockStatement") return isInert(body, ctx, hops);
+        if (body.type !== "BlockStatement") return inert(body, ctx, hops, search);
         const results = collectDescendants(body, (x) => x.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null);
         return results.length > 0 && all(results);
       }
       // `dtSelect(DATE_COLUMNS)`: a module-level function of constants is a constant.
-      const values = returnedValues(n, null, ctx);
-      if (values === null || hops === 0) return false;
-      return (n.arguments.length > 0 && all(n.arguments)) || values.every((v) => isInert(v, ctx, hops - 1));
+      const found = hops > 0 ? returnedValues(n, null, ctx) : null;
+      if (!found) return false;
+      return (found.topLevel && n.arguments.length > 0 && all(n.arguments)) || found.values.every((v) => inert(v, found.ctx, hops - 1, search));
     }
     default:
       return isNumeric(n);
   }
 };
+
+/** Does every function handed this array put only fixed text into it? */
+const filledSafely = (array: Binding, ctx: RequestDataContext, hops: number, search: Search): boolean =>
+  callsGiven(array, ctx).every((call) => {
+    const found = functionBehind(call, ctx);
+    if (!found) return false;
+    const slots = (call.arguments as AstNode[]).flatMap((a, i) => (a.type === "Identifier" && ctx.scope.resolveIdentifier(a) === array ? [(found.fn.params as AstNode[])[i]] : []));
+    // The array is already being judged, so this asks only what the function adds.
+    return slots.every((p) => p?.type === "Identifier" && inert(p, found.ctx, hops - 1, search));
+  });
 
 /** `const { EXCEL_COUNT } = require("./limits")`, or the `import` form: a constant by name. */
 const isImportedConstant = (id: AstNode, binding: Binding | null): boolean => {
@@ -302,6 +439,8 @@ const isDefinedElsewhere = (call: AstNode, ctx: RequestDataContext): boolean => 
 
 /** Enough for clause → clauses array → spread sub-array → column constant. */
 export const MAX_HOPS = 5;
+/** Further, once other files can be read: a builder that calls a shared builder. */
+export const PROJECT_HOPS = 12;
 
 /** Calls that run SQL: sqlite's `all/get/run/each/prepare`, and any wrapper named for a query. */
 const RUNS_SQL_RE = /^(?:all|get|run|each|prepare|exec|execute|unsafe|raw|\w*(?:query|sql)|(?:exec|execute|run|raw|query|get)\w*)$/i;

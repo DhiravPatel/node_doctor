@@ -65,6 +65,15 @@ export const myRule = defineDiagnostic({
 });
 ```
 
+### When the answer is in another file
+
+A file-scope diagnostic sees one file. If a finding depends on what a function
+elsewhere does, add `refute(node, { module, graph, settles })`. It runs once the whole
+project has been read, gets each node the diagnostic reported, and returns `true` to
+drop the finding. It can only remove findings, and "I cannot tell" is `false`.
+`settles(call, module)` answers the usual question: does this call finish inside the
+process? See `no-unbounded-promise-all` and `no-sql-template-interpolation`.
+
 ## Non-negotiables (checked in CI)
 
 - **Determinism.** Identical input → byte-identical output. No `Date.now()`, no

@@ -8,7 +8,8 @@
 
 import type { ScopeResolver } from "./scope.ts";
 import type { TypeSource } from "./type-source.ts";
-import type { ProjectGraph } from "./graph.ts";
+import type { ModuleFacts, ProjectGraph } from "./graph.ts";
+import type { SettlesInProcess } from "./local-work.ts";
 import type { EffectSummary } from "./effects.ts";
 
 /** The plugin namespace prepended to every diagnostic id in output (`node-doctor/<id>`). */
@@ -225,6 +226,21 @@ export interface Diagnostic {
   recommendation: string;
   /** Build the visitor map for one file. */
   create(ctx: DiagnosticContext): Visitors;
+  /**
+   * A second look at a file-scope finding once other files can be read. True drops
+   * it: a function the rule could only see the name of turned out to be harmless.
+   * It can never add a finding, and an unanswered question must return false.
+   */
+  refute?(node: AstNode, project: RefuteContext): boolean;
+}
+
+/** What `refute` may ask about the project. */
+export interface RefuteContext {
+  /** The file the finding is in. */
+  module: ModuleFacts;
+  graph: ProjectGraph;
+  /** Does this call provably finish inside the process? */
+  settles: SettlesInProcess;
 }
 
 /**
