@@ -46,7 +46,8 @@ const emitsTypeMetadata = (member: AstNode): boolean =>
   ((member.value?.params as AstNode[] | undefined) ?? []).some((p) => hasDecorators(p) || hasDecorators(p.parameter)) ||
   (member.kind === "constructor" && hasDecorators(member.parent?.parent as AstNode | undefined));
 
-const MEMBER_RE = /^(?:MethodDefinition|PropertyDefinition|AccessorProperty)$/;
+const MEMBERS = new Set(["MethodDefinition", "PropertyDefinition", "AccessorProperty"]);
+const KEYED_MEMBERS = new Set([...MEMBERS, "TSAbstractMethodDefinition", "TSAbstractPropertyDefinition", "TSAbstractAccessorProperty"]);
 
 /** A name that is a label here, not a read: `x.name`, `{ name: 1 }`, `name() {}`. */
 const isLabel = (child: AstNode, parent: AstNode): boolean => {
@@ -54,7 +55,7 @@ const isLabel = (child: AstNode, parent: AstNode): boolean => {
   if (parent.type === "MemberExpression") return parent.property === child;
   if (parent.type === "Property") return parent.key === child && !parent.shorthand;
   if (parent.type === "TSEnumMember") return parent.id === child;
-  return /(?:MethodDefinition|PropertyDefinition|AccessorProperty)$/.test(parent.type) && parent.key === child;
+  return KEYED_MEMBERS.has(parent.type) && parent.key === child;
 };
 
 interface Position {
@@ -67,8 +68,20 @@ interface Position {
   called: boolean;
 }
 
+/** The project graph and the import-cycle rule ask the same question about each file. */
+const answered = new WeakMap<AstNode, { names: string; uses: ReadonlyMap<string, ImportUse> }>();
+
 /** Local name → its most demanding use. A name that is never mentioned is absent. */
-export const importUses = (program: AstNode, names: ReadonlySet<string>): Map<string, ImportUse> => {
+export const importUses = (program: AstNode, names: ReadonlySet<string>): ReadonlyMap<string, ImportUse> => {
+  const key = [...names].join();
+  const known = answered.get(program);
+  if (known?.names === key) return known.uses;
+  const uses = findUses(program, names);
+  answered.set(program, { names: key, uses });
+  return uses;
+};
+
+const findUses = (program: AstNode, names: ReadonlySet<string>): Map<string, ImportUse> => {
   const uses = new Map<string, ImportUse>();
   if (names.size === 0) return uses;
   const record = (name: string, use: ImportUse): void => {
@@ -85,7 +98,7 @@ export const importUses = (program: AstNode, names: ReadonlySet<string>): Map<st
       record(node.name, erased ? (metadata ? "load" : "type") : deferred ? "call" : "load");
     }
 
-    const inMetadata = MEMBER_RE.test(node.type) ? emitsTypeMetadata(node) : metadata;
+    const inMetadata = MEMBERS.has(node.type) ? emitsTypeMetadata(node) : metadata;
     const typeOnly =
       erased || TYPE_ONLY.has(node.type) || (node.type === "ExportNamedDeclaration" && node.exportKind === "type") || (node.type === "ExportSpecifier" && node.exportKind === "type");
     const isFunction = isFunctionLike(node);

@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { Binding } from "../../core/scope.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { looksCallerControlled, isFunctionLike, findAncestor, getMethodName, getStaticStringValue } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -39,6 +40,13 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * `_deepMergeInto` against `{"__proto__":{"pp_polluted":"yes"}}`: `({}).pp_polluted`
  * became `"yes"`. Not gated on taint — a merge helper is a gadget wherever its
  * input eventually comes from.
+ *
+ * Silent when the function returns a NEW object and only ever writes to that one:
+ *
+ *   const out = {}; for (const k of keys) out[k] = merge(a[k], b[k]); return out;
+ *
+ * Run with `{"__proto__":{"polluted":1}}` as input: `out` alone is re-parented, and
+ * `({}).polluted` stays `undefined`.
  *
  * CLAUSE 2 — AN ESCALATING WRITE. A computed, caller-controlled key with AT LEAST
  * ONE FURTHER member link after it: `obj[key].sub = v`, `obj[key][k2] = v`. The
@@ -98,6 +106,17 @@ const functionName = (fn: AstNode): string | null => {
   return null;
 };
 
+/** Is this a `const out = {}` made by this very call of `fn`? */
+const isOwnNewObject = (target: AstNode, fn: AstNode, ctx: DiagnosticContext): boolean => {
+  if (target.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(target);
+  return constInitializer(binding)?.type === "ObjectExpression" && findAncestor(binding!.declNode, isFunctionLike) === fn;
+};
+
+/** `Object.assign(out[key], …)` writes below a key without an assignment. */
+const writesByCall = (body: AstNode): boolean =>
+  findDescendant(body, (n) => n.type === "CallExpression" && ["assign", "defineProperty", "defineProperties", "set"].includes(getMethodName(n) ?? "")) !== null;
+
 /**
  * Does this function look like a recursive deep-merge gadget?
  *
@@ -105,7 +124,7 @@ const functionName = (fn: AstNode): string | null => {
  * as well as `fn.id`, because the corpus's only real instance is a class method
  * and a naive `fn.id` check finds nothing.
  */
-const isRecursiveMergeGadget = (fn: AstNode): boolean => {
+const isRecursiveMergeGadget = (fn: AstNode, ctx: DiagnosticContext): boolean => {
   const params = (fn.params as AstNode[] | undefined) ?? [];
   if (params.length < 2) return false;
   const body = fn.body as AstNode | undefined;
@@ -137,16 +156,9 @@ const isRecursiveMergeGadget = (fn: AstNode): boolean => {
   if (!walksKeys) return false;
 
   // … write a computed key into the target …
-  const writesComputed =
-    findDescendant(
-      body,
-      (n) =>
-        n.type === "AssignmentExpression" &&
-        (n.left as AstNode | undefined)?.type === "MemberExpression" &&
-        (n.left as AstNode).computed === true,
-      () => false,
-    ) !== null;
-  if (!writesComputed) return false;
+  const computedWrites = collectDescendants(body, (n) => n.type === "AssignmentExpression" && n.left?.type === "MemberExpression" && n.left.computed === true);
+  if (computedWrites.length === 0) return false;
+  if (computedWrites.every((w) => isOwnNewObject(w.left.object, fn, ctx)) && !writesByCall(body)) return false;
 
   // … and recurse into COMPUTED READS OF BOTH PARAMETERS. That last requirement
   // is the whole discriminator, and without it the clause is unusable.
@@ -361,7 +373,7 @@ export const noPrototypePollution = defineDiagnostic({
   create: (ctx) => {
     /** Report a merge gadget wherever the function is spelled. */
     const checkGadget = (node: AstNode): void => {
-      if (isRecursiveMergeGadget(node)) {
+      if (isRecursiveMergeGadget(node, ctx)) {
         ctx.report(
           node,
           "This is the recursive deep-merge shape behind most prototype-pollution CVEs: it walks a source object's keys and recurses into `target[key]`, so a `__proto__` key in the input reaches `Object.prototype` — the recursion supplies the second level a single write lacks. Skip `__proto__` and `constructor` while iterating, or merge onto `Object.create(null)`.",

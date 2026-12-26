@@ -14,6 +14,7 @@ import {
   RAW_SINKS,
   SQL_KEYWORD_RE,
   staticText,
+  textPieces,
   travelsWithItsParams,
 } from "../../core/sql-text.ts";
 
@@ -106,6 +107,8 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
     return parts.length > 0 && parts.every((p) => isInert(p, ctx, PROJECT_HOPS));
   },
   create: (ctx) => {
+    /** One tainted `where` can feed thirty queries. The fix is where the text is joined, so it is reported once. */
+    const reported = new Set<AstNode>();
     /** A driver's own method, given the interpolated string directly. True when reported. */
     const checkDriverCall = (node: AstNode, method: string): boolean => {
       const isRaw = RAW_SINKS.has(method);
@@ -132,7 +135,11 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         // Judge only the pieces that can carry data: a tainted `ids` array that
         // became a placeholder list does not taint the query beside it.
         const carriers = parts.filter((p) => !isSafe(p));
-        if (!carriers.some((p) => looksCallerControlled(p, ctx.taintedBindings))) return false;
+        // `where += " AND area IN (" + req.body.areas + ")"` taints the text it adds to.
+        const isCallers = (p: AstNode): boolean => looksCallerControlled(p, ctx.taintedBindings);
+        const takesIn = (p: AstNode): boolean =>
+          p.type === "Identifier" && textPieces(p, node, ctx).some((text) => interpolatedParts(text).some((q) => !isSafe(q) && isCallers(q)));
+        if (!carriers.some((p) => isCallers(p) || takesIn(p))) return false;
       }
       if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return false;
       ctx.report(
@@ -150,7 +157,8 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         if (method && checkDriverCall(node, method)) return;
         const name = method ?? (node.callee?.type === "Identifier" ? String(node.callee.name) : null);
         const part = name ? injectedPart(node, name, ctx) : null;
-        if (!part) return;
+        if (!part || reported.has(part)) return;
+        reported.add(part);
         const text = ctx.sourceText.slice(part.start, part.end).replace(/\s+/g, " ");
         ctx.report(
           (node.arguments as AstNode[])[0]!,

@@ -1,4 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
+import { isOnRequestPath } from "../../core/request-path.ts";
+import { SYNC_IO_METHODS } from "../../core/signals.ts";
 
 /**
  * A blocking synchronous call (`*Sync`) inside a **helper reachable from a
@@ -29,6 +31,8 @@ export const noSyncIoReachableFromHandler = defineDiagnostic({
       if (!ctx.graph) return;
       const sites = ctx.graph.reachableSyncIoSites().filter((s) => s.filePath === ctx.filePath);
       for (const s of sites) {
+        // Inside a handler it is `no-sync-io-in-request-path`'s finding; one line gets one.
+        if (SYNC_IO_METHODS.has(s.method) && isOnRequestPath(s.node, ctx.requestHandlers)) continue;
         ctx.report(
           s.node,
           `\`${s.method}\` runs synchronously in a helper reachable from a request handler — it blocks the event loop for every concurrent request, just as sync I/O written inside the handler would.`,

@@ -18,7 +18,7 @@ import fg from "fast-glob";
 
 import type { AstNode, Category, Finding, Diagnostic, DiagnosticContext, Severity, Confidence } from "./types.ts";
 import { PLUGIN, confidenceOf } from "./types.ts";
-import { parseSource } from "./parse.ts";
+import { parseSource, type ParseOutput } from "./parse.ts";
 import { attachParents, walk } from "./walk.ts";
 import { resolveScopes } from "./scope.ts";
 import { computeTaint } from "./taint.ts";
@@ -133,6 +133,8 @@ export interface ScanReport {
     files: Array<{ normalizedFilePath: string; lines: number }>;
     complete: boolean;
     parseFailures: ParseFailure[];
+    /** Files left out because they read as committed third-party or built code. Absent when there are none. */
+    thirdPartyFiles?: string[];
     /** Evidence keys silenced by inline `node-doctor-disable` directives. */
     suppressedKeys: string[];
   };
@@ -240,14 +242,24 @@ interface AnalyzeOptions {
   runScope: "file" | "project";
   graph?: import("./graph.ts").ProjectGraph;
   onRuleError?: (ruleId: string, err: unknown) => void;
-  /** The file's nearest manifest describes a browser app, not a Node one. */
-  browserPackage?: boolean;
+  /** The file's role, when the caller knows it. Read from its path and text otherwise. */
+  context?: FileContext;
   /** Cache hit: parse for facts but reuse these pending findings (skip diagnostics). */
   cachedPending?: PendingFinding[];
   /** §161 — suppressed evidence keys from the cache entry, when this is a hit. */
   cachedSuppressedKeys?: string[];
   /** When false, inline disable directives are ignored (audit mode). */
   respectInlineDisables?: boolean;
+  /** What the file phase already worked out about this very text. */
+  prepared?: PreparedFile;
+}
+
+/** One file, parsed and resolved. The project phase takes it as it is instead of parsing again. */
+export interface PreparedFile {
+  comments: ParseOutput["comments"];
+  parseFailed: boolean;
+  errors: string[];
+  facts: ModuleFacts;
 }
 
 interface AnalyzeResult {
@@ -259,29 +271,23 @@ interface AnalyzeResult {
    * regression when the directive is removed.
    */
   suppressedKeys: string[];
-  moduleFacts: ModuleFacts;
-  parseFailed: boolean;
-  errors: string[];
+  prepared: PreparedFile;
   totalLines: number;
 }
 
-/** What the project graph needs from a file that is not itself being analyzed. */
-const readModuleFacts = (filePath: string, normalizedFilePath: string, sourceText: string): ModuleFacts => {
-  const { program } = parseSource(filePath, sourceText);
+const prepareFile = (filePath: string, normalizedFilePath: string, sourceText: string): PreparedFile => {
+  const { program, comments, parseFailed, errors } = parseSource(filePath, sourceText);
   attachParents(program);
   const scope = resolveScopes(program);
-  return collectModuleFacts(filePath, normalizedFilePath, program, scope, collectRequestHandlers(program, scope), sourceText, computeTaint(program, scope));
+  const facts = collectModuleFacts(filePath, normalizedFilePath, program, scope, collectRequestHandlers(program, scope), sourceText, computeTaint(program, scope));
+  return { comments, parseFailed, errors, facts };
 };
 
 /** Parse one file, run the given diagnostics against it, apply inline suppressions. */
 const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
   const { filePath, normalizedFilePath, sourceText, diagnostics, capabilities, effectiveSeverity } = opts;
-  const parsed = parseSource(filePath, sourceText);
-  const program = parsed.program;
-  attachParents(program);
-  const scope = resolveScopes(program);
-  const tainted = computeTaint(program, scope);
-  const handlers = collectRequestHandlers(program, scope);
+  const prepared = opts.prepared ?? prepareFile(filePath, normalizedFilePath, sourceText);
+  const { program, scope, handlers, taintedBindings: tainted } = prepared.facts;
 
   // Cache hit: we still parse (the project graph needs the AST + facts), but the
   // file-scope diagnostic results are reused rather than recomputed.
@@ -291,9 +297,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
       // Content-addressed: an unchanged file has unchanged directives, so the
       // cached suppression set is still exactly right.
       suppressedKeys: opts.cachedSuppressedKeys ?? [],
-      moduleFacts: collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, tainted),
-      parseFailed: parsed.parseFailed,
-      errors: parsed.errors,
+      prepared,
       totalLines: countLines(sourceText),
     };
   }
@@ -309,7 +313,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
     normalizedFilePath,
     sourceText,
     program,
-    comments: parsed.comments,
+    comments: prepared.comments,
     taintedBindings: tainted,
     capabilities,
     hasCapability: (token) => capabilities.has(token),
@@ -378,10 +382,15 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
     }
   };
 
+  // Leaving the program is simply the last step; only an exit further in has to be
+  // met on the way, and a walk without one can read the file's node list.
+  const atEnd = exitMap.get("Program");
+  exitMap.delete("Program");
   walk(program, {
     enter: (node) => dispatch(enterMap.get(node.type), node),
-    exit: (node) => dispatch(exitMap.get(node.type), node),
+    ...(exitMap.size > 0 ? { exit: (node: AstNode) => dispatch(exitMap.get(node.type), node) } : {}),
   });
+  dispatch(atEnd, program);
 
   // Inline suppression (per file, using this file's comments). We track by index
   // so identical (diagnostic, line) findings are handled independently.
@@ -394,7 +403,7 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
   if (opts.respectInlineDisables === false) {
     finalPending = pending.slice();
   } else {
-    const directives = parseDirectives(parsed.comments, locate);
+    const directives = parseDirectives(prepared.comments, locate);
     const wrapped = pending.map((p, index) => ({ diagnostic: p.ruleId, line: p.line, index }));
     const { kept, reasonMissing } = applySuppressions(wrapped, directives);
     const keptIndices = new Set(kept.map((k) => k.index));
@@ -432,20 +441,17 @@ const analyzeFile = (opts: AnalyzeOptions): AnalyzeResult => {
     }
   }
 
-  const moduleFacts = collectModuleFacts(filePath, normalizedFilePath, program, scope, handlers, sourceText, tainted);
-
   // Auto-relax: drop diagnostics that are noise in this file's role (e.g. a
   // stray console.log is fine in a test or CLI script).
-  const context = classifyFileContext(normalizedFilePath, sourceText, opts.browserPackage);
+  const context =
+    finalPending.length === 0 ? "source" : (opts.context ?? classifyFileContext(normalizedFilePath, sourceText));
   const relaxedPending =
     context === "source" ? finalPending : finalPending.filter((p) => !isRelaxedInContext(p.ruleId, context));
 
   return {
     pending: relaxedPending,
     suppressedKeys,
-    moduleFacts,
-    parseFailed: parsed.parseFailed,
-    errors: parsed.errors,
+    prepared,
     totalLines: countLines(sourceText),
   };
 };
@@ -506,10 +512,10 @@ export const lintSource = (options: LintSourceOptions): LintSourceResult => {
   // Helpers in this same file can be read here too.
   const refutable = new Map(diagnostics.filter((d) => d.refute).map((d) => [d.id, d]));
   const refuted = result.pending.some((p) => refutable.has(p.ruleId))
-    ? findRefuted(result.pending, refutable, buildProjectGraph([result.moduleFacts]), options.onRuleError)
+    ? findRefuted(result.pending, refutable, buildProjectGraph([result.prepared.facts]), options.onRuleError)
     : new Set<PendingFinding>();
   const findings = sortFindings(result.pending.filter((p) => !refuted.has(p)).map(finalize));
-  return { findings, parseFailed: result.parseFailed, errors: result.errors };
+  return { findings, parseFailed: result.prepared.parseFailed, errors: result.prepared.errors };
 };
 
 // ---------------------------------------------------------------------------
@@ -570,7 +576,12 @@ export interface ScanProjectOptions {
    */
   externalModuleFacts?: ModuleFacts[];
   /** Receives this project's Phase A module facts (the workspace scanner reuses them). */
-  onModuleFacts?: (facts: ModuleFacts[]) => void;
+  onModuleFacts?: (facts: ModuleFacts[], prepared: readonly PreparedFile[]) => void;
+  /**
+   * Files an earlier scan of this project already prepared and ran the file rules on.
+   * Only the project rules run on them, so the report holds nothing else about them.
+   */
+  alreadyChecked?: readonly PreparedFile[];
 }
 
 /** Pool size: 1 when parallel is off, else CPU count (or NODE_DOCTOR_CONCURRENCY), capped by file count. */
@@ -664,7 +675,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   const pending: PendingFinding[] = [];
   const moduleRecords = new Map<string, ModuleRecord>();
   const parseFailures: ParseFailure[] = [];
-  const moduleFactsList: ModuleFacts[] = [];
+  const thirdPartyFiles: string[] = [];
+  const prepared: PreparedFile[] = [];
   let totalLines = 0;
   let analyzedFileCount = 0;
   const fileLines: Array<{ normalizedFilePath: string; lines: number }> = [];
@@ -697,8 +709,9 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     pending: PendingFinding[];
     /** §161 — evidence keys silenced by inline directives in this file. */
     suppressedKeys: string[];
-    moduleFacts?: ModuleFacts;
+    prepared?: PreparedFile;
     parseFailureMessage?: string;
+    thirdParty?: boolean;
     totalLines: number;
     cacheEntry?: CacheStore["files"][string];
     /** The file's own context and runtime imports, for the client-only-module pass. */
@@ -706,6 +719,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   }
 
   const inBrowserPackage = createBrowserPackageLookup(rootDirectory);
+  const alreadyChecked = new Map((options.alreadyChecked ?? []).map((p) => [p.facts.filePath, p]));
 
   // Analyze one file → a self-contained result (no shared-state mutation), so the
   // pool can run reads concurrently and we fan results in deterministically.
@@ -732,7 +746,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     // invisible to both. Measured: one CakePHP app reported 1,871 findings, ALL
     // of them from vendored copies, and none from its own code.
     if (looksVendoredLibrary(sourceText, normalizedFilePath)) {
-      return { filePath, normalizedFilePath, pending: [], suppressedKeys: [], totalLines: 0 };
+      return { filePath, normalizedFilePath, pending: [], suppressedKeys: [], totalLines: 0, thirdParty: true };
     }
 
     const browserPackage = await inBrowserPackage(filePath);
@@ -741,6 +755,10 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       context: classifyFileContext(normalizedFilePath, sourceText, browserPackage),
       specifiers: extractImportSpecifiers(sourceText),
     };
+    const checked = alreadyChecked.get(filePath);
+    if (checked) {
+      return { filePath, normalizedFilePath, pending: [], suppressedKeys: [], totalLines: countLines(sourceText), prepared: checked, module };
+    }
     // The nearest manifest is an input that neither the content hash nor the
     // project capabilities cover, so it is part of what must match.
     const hash = cacheEnabled ? hashContent(browserPackage ? `browser\n${sourceText}` : sourceText) : "";
@@ -769,7 +787,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       capabilities: project.capabilities,
       effectiveSeverity,
       runScope: "file",
-      browserPackage,
+      context: module.context,
       typeSource: options.typeSource,
       onRuleError: options.onRuleError,
       respectInlineDisables: options.respectInlineDisables,
@@ -783,9 +801,10 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       normalizedFilePath,
       pending: result.pending,
       suppressedKeys: result.suppressedKeys,
-      moduleFacts: result.moduleFacts,
+      // Without a project pass the tree can be freed as soon as its file is done.
+      prepared: needFacts ? result.prepared : undefined,
       totalLines: result.totalLines,
-      parseFailureMessage: result.parseFailed ? (result.errors[0] ?? "parse error") : undefined,
+      parseFailureMessage: result.prepared.parseFailed ? (result.prepared.errors[0] ?? "parse error") : undefined,
       module,
       cacheEntry: cacheEnabled
         ? {
@@ -794,8 +813,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
             pending: result.pending,
             suppressedKeys: result.suppressedKeys,
             totalLines: result.totalLines,
-            parseFailed: result.parseFailed,
-            errors: result.errors,
+            parseFailed: result.prepared.parseFailed,
+            errors: result.prepared.errors,
           }
         : undefined,
     };
@@ -828,7 +847,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     pending.push(...r.pending);
     if (r.module) moduleRecords.set(r.filePath, r.module);
     for (const key of r.suppressedKeys) suppressedKeys.add(key);
-    if (r.moduleFacts) moduleFactsList.push(r.moduleFacts);
+    if (r.prepared) prepared.push(r.prepared);
+    if (r.thirdParty) thirdPartyFiles.push(r.normalizedFilePath);
     if (r.parseFailureMessage !== undefined) {
       recordParseFailure(r.filePath, r.normalizedFilePath, r.parseFailureMessage);
     }
@@ -836,7 +856,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   }
 
   if (cacheEnabled) await saveCache(cacheDir, nextCache);
-  options.onModuleFacts?.(moduleFactsList);
+  const moduleFactsList = prepared.map((p) => p.facts);
+  options.onModuleFacts?.(moduleFactsList, prepared);
 
   // Phase B — project pass (only if project-scope diagnostics are active).
   const external = options.externalModuleFacts ?? [];
@@ -845,17 +866,13 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     buildProjectGraph([...moduleFactsList, ...external, ...extra], options.workspacePackages);
   if (projectDiagnostics.length > 0) {
     const graph = (projectGraph = graphOf());
-    for (const facts of moduleFactsList) {
-      let sourceText: string;
-      try {
-        sourceText = await readText(facts.filePath);
-      } catch {
-        continue;
-      }
+    for (const file of prepared) {
+      const { facts } = file;
       const result = analyzeFile({
         filePath: facts.filePath,
         normalizedFilePath: facts.normalizedFilePath,
-        sourceText,
+        sourceText: facts.sourceText,
+        prepared: file,
         diagnostics: projectDiagnostics,
         capabilities: project.capabilities,
         effectiveSeverity,
@@ -882,7 +899,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         read,
         known,
       );
-      if (unchanged.size > 0) graph = graphOf([...unchanged].map(([filePath, text]) => readModuleFacts(filePath, normalizePath(rootDirectory, filePath), text)));
+      if (unchanged.size > 0) graph = graphOf([...unchanged].map(([filePath, text]) => prepareFile(filePath, normalizePath(rootDirectory, filePath), text).facts));
     }
     const refuted = findRefuted(doubtful, refutable, graph ?? graphOf(), options.onRuleError);
     if (refuted.size > 0) {
@@ -1016,6 +1033,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       parseFailures: parseFailures.sort((a, b) =>
         a.normalizedFilePath < b.normalizedFilePath ? -1 : a.normalizedFilePath > b.normalizedFilePath ? 1 : 0,
       ),
+      ...(thirdPartyFiles.length > 0 ? { thirdPartyFiles: thirdPartyFiles.sort() } : {}),
     },
     diagnosticsRun: diagnostics.length + textDiagnosticsRun,
     diagnosticsAvailable: DIAGNOSTICS.length + ALL_TEXT_DIAGNOSTICS.length,

@@ -30,6 +30,7 @@ import { collectDescendants } from "../../core/walk.ts";
  * write uses a literal key, the number of entries is fixed by the code. A locale, a
  * currency or a table name is the same in practice: an app has a few dozen.
  *
+ * ✅ const cached = (key, load) => { …; store.set(key, v); };  // only ever cached("plans", …)
  * ✅ formatters.set(`${locale}|${currency}`, new Intl.NumberFormat(locale));
  * ✅ columns.set(this.tableName, names);
  */
@@ -84,6 +85,28 @@ const keyTypeOf = (declarator: AstNode): AstNode | null => {
 
 const isLiteralKey = (arg: AstNode | undefined): boolean =>
   arg?.type === "Literal" || (arg?.type === "TemplateLiteral" && (arg.expressions as AstNode[]).length === 0);
+
+/**
+ * `cached(key, load)`, private to this file, where every call names its key in the
+ * code. An export, or a reference that is not a call, could pass any key.
+ */
+const isAlwaysLiteralParam = (key: AstNode | undefined, program: AstNode, scope: ScopeResolver): boolean => {
+  const binding = key?.type === "Identifier" ? scope.resolveIdentifier(key) : null;
+  if (binding?.kind !== "param") return false;
+  const fn = findEnclosingFunction(binding.declNode);
+  const index = ((fn?.params as AstNode[] | undefined) ?? []).indexOf(binding.declNode);
+  const holder = fn?.type === "FunctionDeclaration" ? fn : (fn?.parent as AstNode | undefined);
+  if (index < 0 || (holder?.type !== "FunctionDeclaration" && holder?.type !== "VariableDeclarator") || holder.id?.type !== "Identifier") return false;
+  const statement = (holder.type === "FunctionDeclaration" ? holder : holder.parent) as AstNode;
+  if (String(statement.parent?.type).startsWith("Export")) return false;
+  // `key = other` inside would make the parameter hold something no caller wrote.
+  if (collectDescendants(fn!, (n) => n.type === "AssignmentExpression" && n.left?.type === "Identifier" && n.left.name === key!.name).length > 0) return false;
+  const uses = collectDescendants(program, (n) => n.type === "Identifier" && n.name === holder.id.name && n !== holder.id);
+  return (
+    uses.length > 0 &&
+    uses.every((use) => use.parent?.type === "CallExpression" && use.parent.callee === use && isLiteralKey((use.parent.arguments as AstNode[])[index]))
+  );
+};
 
 /** Names whose values an app has a few dozen of, however many requests it serves. */
 const SMALL_KEY_RE = /^(?:_?(?:locale|lang|language|currency|ns|namespace)|(?:table|collection|model)(?:Name)?)$/;
@@ -147,7 +170,7 @@ export const noUnboundedModuleCache = defineDiagnostic({
             // A write that runs while the module loads happens a fixed number of times.
             const fn = findEnclosingFunction(call);
             const key = (call.arguments as AstNode[])[0];
-            const literalKey = method !== "push" && (isLiteralKey(key) || isSmallKey(key, ctx.scope));
+            const literalKey = method !== "push" && (isLiteralKey(key) || isSmallKey(key, ctx.scope) || isAlwaysLiteralParam(key, ctx.program, ctx.scope));
             if (fn && !literalKey && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
           }
           if (EVICT_METHODS.has(method)) evicts.add(obj);

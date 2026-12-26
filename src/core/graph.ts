@@ -223,6 +223,49 @@ const isFirstUseOnly = (call: AstNode, scope: ScopeResolver): boolean => {
   return false;
 };
 
+/**
+ * File → a number shared by exactly the files that can all reach each other: Tarjan's
+ * strongly connected components, one pass over the edges. Asking each file what it can
+ * reach took files × edges. An explicit stack, since an import chain can be long.
+ */
+const importGroups = (edges: ReadonlyMap<string, ReadonlySet<string>>): Map<string, number> => {
+  const group = new Map<string, number>();
+  const order = new Map<string, number>();
+  const low = new Map<string, number>();
+  const open: string[] = [];
+  let groups = 0;
+  for (const start of edges.keys()) {
+    if (order.has(start)) continue;
+    const visiting: Array<{ file: string; targets: Iterator<string> }> = [];
+    const enter = (file: string): void => {
+      order.set(file, order.size);
+      low.set(file, order.get(file)!);
+      open.push(file);
+      visiting.push({ file, targets: (edges.get(file) ?? new Set<string>()).values() });
+    };
+    enter(start);
+    while (visiting.length > 0) {
+      const { file, targets } = visiting[visiting.length - 1]!;
+      const next = targets.next();
+      if (!next.done) {
+        if (!order.has(next.value)) enter(next.value);
+        else if (!group.has(next.value)) low.set(file, Math.min(low.get(file)!, order.get(next.value)!));
+        continue;
+      }
+      visiting.pop();
+      const above = visiting[visiting.length - 1]?.file;
+      if (above !== undefined) low.set(above, Math.min(low.get(above)!, low.get(file)!));
+      if (low.get(file) !== order.get(file)) continue;
+      for (let member = open.pop()!; ; member = open.pop()!) {
+        group.set(member, groups);
+        if (member === file) break;
+      }
+      groups++;
+    }
+  }
+  return group;
+};
+
 /** Build the project graph and compute reachability from handlers. */
 export const buildProjectGraph = (
   moduleFactsList: ModuleFacts[],
@@ -331,8 +374,7 @@ export const buildProjectGraph = (
       }
     }
   }
-  while (queue.length > 0) {
-    const fn = queue.shift()!;
+  for (const fn of queue) {
     const facts = fnModule.get(fn);
     if (!facts) continue;
     walk(fn.body ?? fn, {
@@ -397,29 +439,13 @@ export const buildProjectGraph = (
   const cycleEdges = (): Map<string, Set<string>> => {
     if (cycleEdgesCache) return cycleEdgesCache;
     const edges = runtimeEdges();
-    const reachableFrom = (start: string): Set<string> => {
-      const seen = new Set<string>();
-      const stack = [...(edges.get(start) ?? [])];
-      while (stack.length > 0) {
-        const n = stack.pop()!;
-        if (seen.has(n)) continue;
-        seen.add(n);
-        for (const m of edges.get(n) ?? []) stack.push(m);
-      }
-      return seen;
-    };
-    const reach = new Map<string, Set<string>>();
-    for (const from of edges.keys()) reach.set(from, reachableFrom(from));
-    // Edge from->to is on a cycle iff `to` can reach back to `from`.
+    const group = importGroups(edges);
+    // Edge from->to is on a cycle iff `to` can reach back to `from`, which is to say
+    // iff both are in one group.
     const out = new Map<string, Set<string>>();
     for (const [from, targets] of edges) {
-      for (const to of targets) {
-        if (reach.get(to)?.has(from)) {
-          const set = out.get(from) ?? new Set<string>();
-          set.add(to);
-          out.set(from, set);
-        }
-      }
+      const inCycle = [...targets].filter((to) => group.get(to) === group.get(from));
+      if (inCycle.length > 0) out.set(from, new Set(inCycle));
     }
     cycleEdgesCache = out;
     return out;

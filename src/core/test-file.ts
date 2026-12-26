@@ -121,6 +121,17 @@ export interface TestCase {
  * path convention, and in the path-only case also requires real test calls.
  */
 export const isTestFile = (program: AstNode, normalizedFilePath: string): boolean => {
+  const known = testFileAnswers.get(program);
+  if (known?.path === normalizedFilePath) return known.answer;
+  const answer = readsAsTestFile(program, normalizedFilePath);
+  testFileAnswers.set(program, { path: normalizedFilePath, answer });
+  return answer;
+};
+
+/** Many rules ask this about the same file, and most ask it before anything else. */
+const testFileAnswers = new WeakMap<AstNode, { path: string; answer: boolean }>();
+
+const readsAsTestFile = (program: AstNode, normalizedFilePath: string): boolean => {
   let importsRunner = false;
   let importsRunnerOnly = false;
   for (const stmt of (program.body as AstNode[] | undefined) ?? []) {

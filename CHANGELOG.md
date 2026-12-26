@@ -11,6 +11,70 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Speed: large projects scan in about a third of the CPU time
+
+Measured on one backend of the corpus, n8n's CLI and cal.com's features package:
+42–55 s of CPU time became 15–19 s, with reports that are the same byte for byte. Small projects gain
+little, because starting Node is most of their time. Covered by
+`tests/engine/phase24-speed.test.ts`.
+
+- Each file's syntax tree is listed once and read again by every rule. Project-wide rules
+  reuse the first parse, and the cross-package pass of a monorepo no longer repeats the
+  file rules.
+- Import cycles are found in one pass instead of a search from every file.
+- **A busy machine no longer changes the report.** Files with unusual nesting are first
+  parsed in a separate process, which had 3 seconds by the clock; under load, healthy
+  files were dropped. The limit is now 2 seconds of CPU time. After two files that use it
+  up, further files that need the check are refused, so a hostile folder stays cheap.
+
+### Accuracy: files that were skipped without a word
+
+Compared on 73 real projects. Covered by `tests/engine/phase24-coverage.test.ts`
+and the `tests/diagnostics/phase24-*.test.ts` files.
+
+- **Over 500 first-party files were skipped as third-party code** and are now read: a
+  licence header on TypeScript or on a file that imports others proves nothing, nor does
+  one very long line in a 22,000-line file. What is still left out is named in the
+  terminal and in `project.thirdPartyFiles`.
+- **SQL injection:** text joined into a fragment (`where += " AND area IN (" + ids + ")"`)
+  is followed into the query, and reported once however many queries use the fragment.
+  Inside `if (id > 0) { … }`, `id` cannot carry SQL and is no longer reported.
+- `no-error-response-with-success-status` knows AdonisJS's `response.ok`, more spellings of
+  failure, and a payload declared earlier in the `catch`.
+- `no-local-date-as-iso-datestring` follows a date through variables, `setHours(0, 0, 0, 0)`
+  and formatting helpers, and reports a UTC date joined to local hours.
+- `no-query-in-loop` knows Mongoose, Sequelize and MongoDB models. Chunked reads, values
+  loaded once, and a write that settles a row this pass has claimed are fine.
+- `express-missing-return-after-response` reports more branches that reply and carry on.
+- `require-fetch-timeout` reads options held in a variable, and a project's own `fetch`
+  is not the global one.
+- Fewer false alarms from `no-prototype-pollution`, `no-exec-with-interpolation`,
+  `no-open-redirect`, `no-ssrf-unvalidated-url`, `no-unbounded-module-cache`,
+  `no-unbounded-promise-all`, `require-pagination-limit`, `no-unclamped-month-shift` and
+  `secret-in-env-fallback`.
+
+### Accuracy: n8n and cal.com, read finding by finding
+
+Compared on 72 real projects: 67 of 2,426 findings were wrong or of no use and are gone,
+53 of them samples for another scanner. Two missed password bugs are now reported.
+Covered by `tests/diagnostics/phase23-accuracy.test.ts`.
+
+- **Missed before:** `no-weak-hash-for-password` follows a password into a helper in the
+  same file, so `legacyHash(password)` is reported where the fast hash is computed. It
+  also reports one round of SHA-256 or SHA-512 when the code shows that digest is the
+  stored password. A hash before bcrypt, a repeated hash and a breach lookup are fine.
+- `no-async-executor` is silent when the whole body is a `try` whose `catch` begins with
+  `reject(…)`: no failure can get past that promise.
+- `no-query-in-loop` no longer counts TypeORM's `repository.create(data)`, which builds
+  an object in memory. The `save` after it is the query, and is still reported.
+- `require-pagination-limit` skips a static method of the project's own class
+  (`CalendarRepository.findMany(…)`). The query inside that method is checked.
+- `no-timing-unsafe-secret-compare` knows that comparing with `hashedSecret` compares two
+  hashes, unless the hash is keyed or the caller sends the digest.
+- `no-unbounded-promise-all` does not count `import(file)` as outside work.
+- A file marked `// ruleid:` is a sample for Semgrep or Opengrep, vulnerable on purpose,
+  and is judged as test code. Six more attack-only rules stay quiet in tests.
+
 ### Accuracy: reading the helper before blaming it
 
 Compared on 72 real projects: 115 of 2,541 findings were wrong or of no use and are

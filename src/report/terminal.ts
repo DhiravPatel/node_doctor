@@ -110,8 +110,17 @@ export const renderReport = (raw: ScanReport, options: RenderOptions = {}): stri
       ),
     );
     for (const f of project.parseFailures.slice(0, verbose ? Infinity : 3)) {
-      lines.push(p.dim(`     ${f.normalizedFilePath}: ${f.message}`));
+      lines.push(p.dim(`     ${printable(f.normalizedFilePath)}: ${printable(f.message)}`));
     }
+  }
+
+  // Not a warning, but never silent: a wrong guess here would hide the project's own code.
+  const thirdParty = project.thirdPartyFiles ?? [];
+  if (thirdParty.length > 0) {
+    lines.push("");
+    lines.push(p.dim(`  ${thirdParty.length} file(s) not analyzed: they read as third-party or built code.`));
+    for (const f of thirdParty.slice(0, verbose ? Infinity : 3)) lines.push(p.dim(`     ${printable(f)}`));
+    if (!verbose && thirdParty.length > 3) lines.push(p.dim(`     … ${thirdParty.length - 3} more (--verbose)`));
   }
 
   if (findings.length === 0) {

@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, isFunctionLike, rootObjectName } from "../../core/ast.ts";
+import { findAncestor, getMethodName, isFunctionLike, rootObjectName } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -44,6 +45,11 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * returns real data on 200 is correct, and it is correct precisely because its
  * payload makes no failure claim.
  *
+ * AdonisJS names the status in the method: `response.ok({ status: false })` is a 200,
+ * exactly as `response.status(200).json({ status: false })` is. A payload declared in
+ * the catch and sent by name (`const body = { error: err.message }; res.json(body)`) is
+ * read through its declaration.
+ *
  * Excluded, each for a reason found in real code rather than imagined:
  *
  *   - **GraphQL.** `{ data, errors }` with HTTP 200 is what the spec requires. A
@@ -63,10 +69,14 @@ const RESPONSE_RECEIVERS = new Set(["res", "response", "reply"]);
 const BODY_SINKS = new Set(["json", "send"]);
 /** Status setters: Express `status`, Fastify `code`, both `.status(n)`-shaped. */
 const STATUS_SETTERS = new Set(["status", "code"]);
+/** AdonisJS helpers that send a body with the 2xx status they are named after. */
+const NAMED_SUCCESS = new Map([["ok", 200], ["created", 201], ["accepted", 202]]);
 /** Keys whose presence is the payload declaring its own failure. */
 const FAILURE_KEYS = new Set(["error", "errors", "err", "exception"]);
 /** Flags whose `false` value declares failure. */
 const SUCCESS_FLAGS = new Set(["success", "status", "ok", "succeeded", "isSuccess"]);
+/** The same flags, spelled as a word or a number: `status: "error"`, `success: 0`. */
+const FAILURE_WORDS = /^(?:error|fail|failed|failure)$/i;
 
 /**
  * Handlers where a 2xx on the error path is the intended behaviour: webhook
@@ -80,6 +90,13 @@ const isResponseCall = (node: AstNode, method: string, allowed: Set<string>): bo
   if (!allowed.has(method)) return false;
   const root = rootObjectName(node.callee as AstNode);
   return root !== null && RESPONSE_RECEIVERS.has(root);
+};
+
+/** `response.ok(body)`, called on the response itself. */
+const isNamedSuccess = (node: AstNode, method: string): boolean => {
+  const object = (node.callee as AstNode).object as AstNode | undefined;
+  const name = object?.type === "MemberExpression" ? object.property?.name : object?.name;
+  return NAMED_SUCCESS.has(method) && RESPONSE_RECEIVERS.has(String(name));
 };
 
 /**
@@ -170,7 +187,10 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
           if (FAILURE_KEYS.has(name) && carriesError(property.value as AstNode | undefined)) failed = true;
           if (SUCCESS_FLAGS.has(name)) {
             const value = property.value as AstNode | undefined;
-            if (value?.type === "Literal" && value.value === false) failed = true;
+            if (value?.type !== "Literal") continue;
+            if (value.value === false || (typeof value.value === "string" && FAILURE_WORDS.test(value.value))) failed = true;
+            // Not `status: 0`: that is a code, and some clients read it as "no error".
+            if (value.value === 0 && name !== "status") failed = true;
           }
         }
       }
@@ -180,6 +200,7 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
     return {
       Program: (root) => {
+        if (!ctx.sourceText.includes("catch")) return;
         graphqlFile = findDescendant(
           root,
           (n) =>
@@ -210,7 +231,7 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
               }
               continue;
             }
-            if (isResponseCall(call, method, BODY_SINKS)) {
+            if (isResponseCall(call, method, BODY_SINKS) || isNamedSuccess(call, method)) {
               inCatch.add(call);
               owningCatch.set(call, clause);
             }
@@ -223,8 +244,12 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         if (graphqlFile) return;
 
         const args = (node.arguments as AstNode[] | undefined) ?? [];
-        const payload = args[0];
-        if (!payload) return;
+        const sent = args[0];
+        if (!sent) return;
+        const declared = sent.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(sent)) : null;
+        // Built outside the catch, it is the answer as it was meant to be, not this failure.
+        const isBuiltHere = declared?.type === "ObjectExpression" && findAncestor(declared, (n) => n === owningCatch.get(node)) !== null;
+        const payload = isBuiltHere ? declared! : sent;
         // A string or template body is a page, not an API error envelope.
         if (payload.type === "Literal" && typeof payload.value === "string") return;
         if (payload.type === "TemplateLiteral") return;
@@ -236,7 +261,7 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         if (!failed || graphql) return;
 
         // The status must be PROVABLY 2xx, from the chain or from the block.
-        const chained = chainedStatus(node);
+        const chained = NAMED_SUCCESS.get(getMethodName(node) ?? "") ?? chainedStatus(node);
         if (chained === "dynamic") return;
         let status: number;
         if (typeof chained === "number") {

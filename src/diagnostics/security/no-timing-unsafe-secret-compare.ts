@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { enclosingFunctionName, findEnclosingFunction, getMethodName, staticMemberPath } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 import { isRawRequestData } from "../../core/request-data.ts";
 import { writesTo } from "../../core/sql-text.ts";
 
@@ -154,12 +154,34 @@ const isPasswordConfirmationPair = (left: AstNode, right: AstNode): boolean => {
  * comparing is itself a recognised defence: the attacker controls the token, not
  * its digest, so a matching prefix tells them nothing about the next byte. A name
  * that says signature or HMAC is excluded, because there the digest IS the secret.
+ *
+ * One side saying so is enough when it says "the hash of a secret": in
+ * `client.clientSecret !== hashedSecret` the two could never be equal unless the stored
+ * one is a hash as well. Not when the other side is read from the request, for then the
+ * caller chooses the digest itself; and not when the hash is keyed.
  */
-const comparesTokenHashes = (left: AstNode, right: AstNode): boolean =>
-  [left, right].every((n) => {
-    const name = operandName(n) ?? "";
-    return /hash/i.test(name) && !/hmac|signature/i.test(name) && !PASSWORD_WORD_RE.test(name);
-  });
+const HASH_OF_SECRET_RE = /^hashed\w*(?:secret|token|key)$|(?:secret|token|key)_?hash(?:ed)?$/i;
+
+const comparesTokenHashes = (left: AstNode, right: AstNode, ctx: DiagnosticContext): boolean => {
+  const names = [left, right].map((n) => operandName(n) ?? "");
+  if (names.some((name) => /hmac|signature/i.test(name) || PASSWORD_WORD_RE.test(name))) return false;
+  if (names.every((name) => /hash/i.test(name))) return true;
+  const hashed = names.findIndex((name) => HASH_OF_SECRET_RE.test(name));
+  if (hashed === -1) return false;
+  const [hash, other] = hashed === 0 ? [left, right] : [right, left];
+  if (other.type !== "MemberExpression" || isRequestValue(other)) return false;
+  const from = hash.type === "Identifier" ? ctx.scope.resolveIdentifier(hash)?.initNode : null;
+  return !!from && !/hmac/i.test(ctx.sourceText.slice(Number(from.start), Number(from.end)));
+};
+
+/** `req.body.token`, `headers["x-token"]`, `ctx.request.query.key`. */
+const isRequestValue = (n: AstNode): boolean => {
+  for (let at: AstNode | null = n; at; at = unwrapChain(at.type === "MemberExpression" ? (at.object as AstNode) : at.type === "CallExpression" ? (at.callee as AstNode) : null)) {
+    const name = at.type === "Identifier" ? at.name : at.type === "MemberExpression" ? operandName(at) : null;
+    if (name && /^(?:req|request|ctx|event|body|query|params|headers?|cookies|payload|input)$|headers?$/i.test(name)) return true;
+  }
+  return false;
+};
 
 /**
  * The double-submit CSRF check, `cookieToken !== csrfToken`. Both values come from
@@ -281,7 +303,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
       if (!isSecretCompare) return;
 
       // Two values the same submitter just supplied leak nothing to that submitter.
-      if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r) || comparesOwnState(l, r)) return;
+      if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r, ctx) || comparesOwnState(l, r)) return;
       if (isDoubleSubmitCsrf(l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 

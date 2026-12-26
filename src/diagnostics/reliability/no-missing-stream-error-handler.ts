@@ -2,7 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getCalleeName, getMethodName, getStaticStringValue, findEnclosingFunction, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { findDescendant } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * `a.pipe(b)` with no error handler anywhere near it. `.pipe()` does NOT forward
@@ -17,6 +17,7 @@ import { findDescendant } from "../../core/walk.ts";
  * look like a Node stream before anything is reported.
  *
  * ❌ fs.createReadStream(path).pipe(res);
+ * ❌ fs.createReadStream(path).pipe(csv()).on("error", reject);  // listens to the parser only
  * ✅ pipeline(fs.createReadStream(path), res, (err) => { if (err) next(err); });
  * ✅ const rs = fs.createReadStream(path); rs.on("error", next); rs.pipe(res);
  */
@@ -62,6 +63,30 @@ const looksLikeStream = (raw: AstNode | null | undefined, ctx: DiagnosticContext
   return receiver === null && STREAM_NAME_RE.test(method);
 };
 
+/**
+ * A file stream nothing can listen to: `createReadStream(p).pipe(…)`, or a `const`
+ * whose one use is this `.pipe`. A handler nearby is then on some other stream, and
+ * a missing file still crashes the process.
+ */
+const isUnheardFileStream = (raw: AstNode | null | undefined, ctx: DiagnosticContext): boolean => {
+  let node = unwrapChain(raw);
+  if (node?.type === "Identifier") {
+    const { name } = node;
+    const binding = ctx.scope.resolveIdentifier(node);
+    const init = constInitializer(binding);
+    const uses = init ? collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === name && n !== binding!.declNode) : [];
+    if (uses.length !== 1) return false;
+    node = unwrapChain(init);
+  }
+  while (node?.type === "CallExpression") {
+    const method = getMethodName(node) ?? getCalleeName(node);
+    if (method === "createReadStream") return true;
+    if ((method !== "on" && method !== "once") || getStaticStringValue((node.arguments as AstNode[])[0]) === "error") return false;
+    node = unwrapChain(unwrapChain(node.callee as AstNode)?.object as AstNode | undefined);
+  }
+  return false;
+};
+
 export const noMissingStreamErrorHandler = defineDiagnostic({
   id: "no-missing-stream-error-handler",
   title: "Stream pipe without an error handler",
@@ -101,7 +126,7 @@ export const noMissingStreamErrorHandler = defineDiagnostic({
         // handler or a pipeline() usage — either makes this safe.
         const scope = findEnclosingFunction(node) ?? ctx.program;
         const guarded = findDescendant(scope, (n) => isErrorHandler(n) || isPipeline(n));
-        if (guarded) return;
+        if (guarded && !isUnheardFileStream(source, ctx)) return;
 
         ctx.report(
           node,

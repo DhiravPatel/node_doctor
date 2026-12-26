@@ -13,7 +13,7 @@
 import type { AstNode, DiagnosticContext } from "./types.ts";
 import { getCalleeName, getMethodName, isFunctionLike, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
 import type { Binding } from "./scope.ts";
-import { walk } from "./walk.ts";
+import { findDescendant, walk } from "./walk.ts";
 
 /** What the question needs to know about a file. A rule's context already has it. */
 export interface RequestDataContext extends Pick<DiagnosticContext, "program" | "scope" | "sourceText" | "taintedBindings"> {
@@ -115,6 +115,39 @@ const isCheckedNearby = (value: AstNode, ctx: RequestDataContext): boolean => {
   return checked.has(textOf(value));
 };
 
+const RELATIONAL = new Set([">", ">=", "<", "<="]);
+
+const conjuncts = (test: AstNode): AstNode[] =>
+  test.type === "LogicalExpression" && test.operator === "&&" ? [...conjuncts(test.left), ...conjuncts(test.right)] : [test];
+
+/**
+ * Inside `if (x > 0) { … }`, `x` is a number or text that spells one: a comparison
+ * with a number is false for anything else, so `1 OR 1=1` never gets in.
+ */
+export const isNumberHere = (value: AstNode, ctx: RequestDataContext): boolean => {
+  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "");
+  const text = textOf(value);
+  const isNumber = (n: AstNode): boolean => n.type === "Literal" && typeof n.value === "number";
+  const proves = (test: AstNode): boolean =>
+    conjuncts(test).some((c) => c.type === "BinaryExpression" && RELATIONAL.has(c.operator) && ((isNumber(c.right) && textOf(c.left) === text) || (isNumber(c.left) && textOf(c.right) === text)));
+  let from = value;
+  for (let at = value.parent as AstNode | null | undefined; at && !isFunctionLike(at); from = at, at = at.parent as AstNode | null | undefined) {
+    const test = (at.type === "IfStatement" || at.type === "ConditionalExpression") && at.consequent === from ? at.test : at.type === "LogicalExpression" && at.operator === "&&" && at.right === from ? at.left : null;
+    if (!test || !proves(test)) continue;
+    // Written again inside the branch: the test spoke of the old value.
+    const root = text.split(/[.[]/)[0]!;
+    if (findDescendant(from, (n) => n.type === "AssignmentExpression" && textOf(n.left).split(/[.[]/)[0] === root && (textOf(n.left) === root || text.startsWith(textOf(n.left)))) === null) return true;
+  }
+  return false;
+};
+
+/** Text with only literals and proven numbers in it: a default, not the sanitised form of another write. */
+const isPlain = (n: AstNode, ctx: RequestDataContext): boolean =>
+  n.type === "Literal" ||
+  (n.type === "TemplateLiteral" && (n.expressions as AstNode[]).every((e) => isPlain(e, ctx))) ||
+  (n.type === "BinaryExpression" && n.operator === "+" && isPlain(n.left, ctx) && isPlain(n.right, ctx)) ||
+  ((n.type === "Identifier" || n.type === "MemberExpression") && isNumberHere(n, ctx));
+
 export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDataContext, writesTo: WritesTo, hops = MAX_HOPS): boolean => {
   const n = unwrapChain(raw);
   if (!n || hops === 0) return false;
@@ -139,7 +172,7 @@ export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDa
       const name = propertyName(n);
       if (name === "length") return false;
       const isPart = name !== null && CALLER_PARTS.has(name) && isRequestObject(n.object, ctx);
-      return (isPart || next(n.object)) && !isCheckedNearby(n, ctx);
+      return (isPart || next(n.object)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
     }
     case "CallExpression": {
       const args = n.arguments as AstNode[];
@@ -154,10 +187,10 @@ export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDa
       const binding = ctx.scope.resolveIdentifier(n);
       if (!binding) return false;
       const writes = writesTo(binding, ctx);
-      if (binding.kind === "param") return (!!ctx.rawParams?.has(binding) || isRequestParameter(binding.declNode)) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx);
+      if (binding.kind === "param") return (!!ctx.rawParams?.has(binding) || isRequestParameter(binding.declNode)) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
       if (!["const", "let", "var"].includes(binding.kind)) return false;
       // Another write may be the sanitised value, so every one has to be raw or a plain default.
-      return writes.some(next) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx);
+      return writes.some(next) && writes.every((w) => isPlain(w, ctx) || next(w)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
     }
     case "Property": {
       // `const { id } = req.body` — the pattern element stands for the value it takes.

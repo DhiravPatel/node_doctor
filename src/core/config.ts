@@ -414,15 +414,31 @@ export const settingsForFile = (
  *     CommonJS, AMD and a browser global. Application code has no reason to
  *     detect `define.amd` about itself.
  */
-const VENDORED_SIGNALS: readonly RegExp[] = [
+const LICENCE_BANNERS: readonly RegExp[] = [
   /^﻿?\s*\/\*!/,
-  /@license|@preserve/i,
+  // `\b`: n8n's `@Licensed("feature")` is a decorator, not a licence.
+  /@license\b|@preserve\b/i,
   /\(c\)\s*(?:19|20)\d\d|Copyright\s+(?:\(c\)\s*)?(?:19|20)\d\d/i,
-  // UMD, in the spellings bundlers and hand-rolled libraries actually emit.
+];
+/** UMD, in the spellings bundlers and hand-rolled libraries actually emit. */
+const UMD_PREAMBLES: readonly RegExp[] = [
   /typeof\s+exports\s*===?\s*["']object["'][\s\S]{0,200}?typeof\s+define\s*===?\s*["']function["']/,
   /typeof\s+module\s*===?\s*["']object["']\s*&&\s*typeof\s+module\.exports\s*===?\s*["']object["']/,
   /typeof\s+define\s*===?\s*["']function["']\s*&&\s*define\.amd/,
 ];
+
+/**
+ * A company's own files carry its copyright too. Measured: gemini-cli heads every file
+ * with `@license`, and all 488 of its core sources were skipped as vendored, so the
+ * report said clean about code nobody had read. A library copied into a repo is a
+ * finished JavaScript file that stands alone. TypeScript source, or a file that loads
+ * other modules at the top level, is part of a program, and its header proves nothing.
+ */
+const TYPESCRIPT_FILE = /\.[cm]?tsx?$/i;
+const LOADS_MODULES = /^(?:import\s*["'{*\w]|export\s[^;"'\n]*\bfrom\s*["']|(?:const|let|var)\s[^;=\n]*=\s*require\(\s*["'])/m;
+
+const hasVendorBanner = (sourceText: string, filePath: string, head: string): boolean =>
+  LICENCE_BANNERS.some((signal) => signal.test(head)) && !TYPESCRIPT_FILE.test(filePath) && !LOADS_MODULES.test(sourceText);
 
 /** How much of the file to inspect — a banner or UMD wrapper is always at the top. */
 const VENDORED_PROBE_BYTES = 4096;
@@ -443,9 +459,15 @@ const VENDORED_PROBE_BYTES = 4096;
  * reported as "there is nothing", so a file that cannot be analysed is surfaced
  * as a coverage gap rather than silently dropped, and only genuine machine output
  * is dropped. A real minified bundle is both one-lined AND large.
+ *
+ * One long line does not make a file a bundle either: a 22,000-line server file with a
+ * single long SQL string was skipped whole. Nearly all of a bundle is on such lines.
+ * Measured: 99% or more of the text in real ones, 71% at most in hand-written files,
+ * and that one is a page of SVG icons.
  */
 const MINIFIED_LINE_LENGTH = 2000;
 const MINIFIED_MIN_BYTES = 50_000;
+const MACHINE_TEXT_SHARE = 0.9;
 
 /**
  * `landing-CeHXhRNP.js`, `index.Bx16ehp1.js` — the content hash rollup, vite and
@@ -455,13 +477,19 @@ const MINIFIED_MIN_BYTES = 50_000;
  */
 const HASHED_BUNDLE_NAME = /[-.](?=[\w-]*(?:\d|[a-z][A-Z]))[\w-]{8,20}\.m?js$/;
 
+/** Helpers and marks a bundler writes at the top of its output, minified or not. */
+const BUNDLER_HELPERS = /\bvar __(?:create|defProp|getOwnPropDesc|commonJS\w*|esm\w*|toESM)(?:\$\d+)?\s*=|^\/\/#region |\/\* @__PURE__ \*\//m;
+
 const hasMachineLengthLine = (sourceText: string, filePath: string): boolean => {
   if (sourceText.length < MINIFIED_MIN_BYTES && !HASHED_BUNDLE_NAME.test(filePath)) return false;
-  const head = sourceText.slice(0, VENDORED_PROBE_BYTES * 2);
-  // No newline at all within the probe window means the first line is at least
-  // this long already.
-  if (!head.includes("\n")) return head.length >= MINIFIED_LINE_LENGTH;
-  return head.split("\n").some((line) => line.length >= MINIFIED_LINE_LENGTH);
+  let onLongLines = 0;
+  for (let start = 0; start < sourceText.length; ) {
+    const newline = sourceText.indexOf("\n", start);
+    const end = newline === -1 ? sourceText.length : newline;
+    if (end - start >= MINIFIED_LINE_LENGTH) onLongLines += end - start;
+    start = end + 1;
+  }
+  return onLongLines >= MACHINE_TEXT_SHARE * sourceText.length;
 };
 
 /**
@@ -489,8 +517,10 @@ const hasSourceMapTrailer = (sourceText: string): boolean =>
 export const looksVendoredLibrary = (sourceText: string, filePath = ""): boolean => {
   const head = sourceText.slice(0, VENDORED_PROBE_BYTES);
   return (
-    VENDORED_SIGNALS.some((signal) => signal.test(head)) ||
+    hasVendorBanner(sourceText, filePath, head) ||
+    UMD_PREAMBLES.some((signal) => signal.test(head)) ||
     hasMachineLengthLine(sourceText, filePath) ||
+    (HASHED_BUNDLE_NAME.test(filePath) && BUNDLER_HELPERS.test(head)) ||
     hasSourceMapTrailer(sourceText)
   );
 };

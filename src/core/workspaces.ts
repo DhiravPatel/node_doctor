@@ -10,7 +10,7 @@
 
 import { join, dirname, basename, resolve, relative, sep } from "node:path";
 import fg from "fast-glob";
-import { scanProject, sortFindings, type ScanReport, type ScanProjectOptions } from "./scan.ts";
+import { scanProject, sortFindings, type PreparedFile, type ScanReport, type ScanProjectOptions } from "./scan.ts";
 import { loadConfig, mergeConfig, type NodeDoctorConfig } from "./config.ts";
 import { calculateScore, type ScoreResult } from "./score.ts";
 import { mapPool } from "./pool.ts";
@@ -155,6 +155,7 @@ const addCrossPackageFindings = async (
   projects: WorkspaceProjectReport[],
   workspacePackages: Map<string, string>,
   factsByRoot: Map<string, ModuleFacts[]>,
+  preparedByRoot: ReadonlyMap<string, readonly PreparedFile[]>,
   rootConfig: NodeDoctorConfig,
   options: ScanWorkspacesOptions,
 ): Promise<void> => {
@@ -226,6 +227,8 @@ const addCrossPackageFindings = async (
       workspacePackages,
       externalModuleFacts: external,
       onModuleFacts: undefined, // facts are already captured; do not re-notify the caller
+      // Only a project rule can find more now that the importers are known.
+      alreadyChecked: preparedByRoot.get(root),
       // Phase C re-runs nothing new, and a partial file list must never rewrite
       // the member's cache.
       secrets: false,
@@ -272,6 +275,7 @@ export const scanWorkspaces = async (rootDirectory: string, options: ScanWorkspa
 
   // §96 — Phase A facts per member, kept for the cross-package pass below.
   const factsByRoot = new Map<string, ModuleFacts[]>();
+  const preparedByRoot = new Map<string, readonly PreparedFile[]>();
 
   const projects = await mapPool(roots, options.projectConcurrency ?? 4, async (root): Promise<WorkspaceProjectReport> => {
     const projectConfig = await loadConfig(root);
@@ -280,7 +284,10 @@ export const scanWorkspaces = async (rootDirectory: string, options: ScanWorkspa
       rootDirectory: root,
       config: mergeConfig(rootConfig, projectConfig),
       workspacePackages,
-      onModuleFacts: (facts) => factsByRoot.set(root, facts),
+      onModuleFacts: (facts, prepared) => {
+        factsByRoot.set(root, facts);
+        preparedByRoot.set(root, prepared);
+      },
     });
     return {
       name: await readPackageName(root),
@@ -290,7 +297,7 @@ export const scanWorkspaces = async (rootDirectory: string, options: ScanWorkspa
     };
   });
 
-  await addCrossPackageFindings(projects, workspacePackages, factsByRoot, rootConfig, options);
+  await addCrossPackageFindings(projects, workspacePackages, factsByRoot, preparedByRoot, rootConfig, options);
 
   // Worst-of: the lowest project score is the workspace headline.
   let worst: WorkspaceProjectReport | null = null;

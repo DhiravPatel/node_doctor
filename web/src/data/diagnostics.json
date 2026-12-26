@@ -3137,7 +3137,7 @@
     },
     {
       "id": "no-weak-hash-for-password",
-      "title": "Weak hash (MD5/SHA-1) for password storage",
+      "title": "Fast hash (MD5, SHA-1, SHA-256) for password storage",
       "category": "Security",
       "severity": "error",
       "scope": "file",
@@ -3149,7 +3149,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Use a slow, salted, memory-hard KDF for passwords: `argon2.hash(pw)`, `scrypt`, or `bcrypt`. MD5/SHA-1 are GPU-crackable at billions of guesses per second."
+      "recommendation": "Use a slow, salted, memory-hard KDF for passwords: `argon2.hash(pw)`, `scrypt`, or `bcrypt`. A single round of MD5, SHA-1 or SHA-2 can be guessed billions of times per second on one GPU, with or without a fixed salt. Re-hash each user's password at their next login."
     },
     {
       "id": "no-weak-password-hash-cost",

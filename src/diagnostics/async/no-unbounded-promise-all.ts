@@ -18,6 +18,7 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ for (const batch of chunk(ids, 50)) await Promise.all(batch.map(load));
  * ✅ const page = await db.order.findMany({ take: 50 }); await Promise.all(page.map(load));
  * ✅ await Promise.all(ids.map((id) => decryptToken(id)));  // in-process, opens nothing
+ * ✅ await Promise.all(files.map(async (file) => await import(file)));  // the program's own modules
  * ✅ await Promise.all(keys.map((key) => getSignedUrl(s3, get(key))));  // signing is local too
  *
  * A helper written elsewhere in the project is read before it is blamed: an `async`
@@ -39,16 +40,42 @@ const BATCH_NAME_RE = /^(?:batch|chunk|slice)$|(?:Batch|Chunk|Slice)$/;
 
 const GROWING_METHODS = new Set(["push", "unshift", "splice"]);
 
+/** `for (let i = 0; i < 10; i++)`, or up to a `const CODES = 10`: a count the code fixes. */
+const countsToConstant = (loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const { test, update } = loop;
+  if (loop.type !== "ForStatement" || test?.type !== "BinaryExpression" || (test.operator !== "<" && test.operator !== "<=")) return false;
+  if (update?.type !== "UpdateExpression" || update.operator !== "++") return false;
+  const right = test.right as AstNode;
+  const limit = right.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(right)) : right;
+  return limit?.type === "Literal" && typeof limit.value === "number" && limit.value <= 100;
+};
+
+/** `for (let i = 0; i < 10; i++) codes.push(code());` beside the array itself: at most ten. */
+const pushesFixedCount = (push: AstNode, list: AstNode, ctx: DiagnosticContext): boolean => {
+  if (getMethodName(push) !== "push" || (push.arguments as AstNode[]).some((a) => a.type === "SpreadElement")) return false;
+  const block = list.parent?.parent?.parent as AstNode | null | undefined; // declarator, declaration, block
+  for (let n = push.parent as AstNode | null | undefined; n; n = n.parent as AstNode | null | undefined) {
+    if (n === block) return true;
+    if (isFunctionLike(n) || (/^(?:For|While|DoWhile)/.test(n.type) && !countsToConstant(n, ctx))) return false;
+  }
+  return false;
+};
+
 /** `const jobs = []; for (…) jobs.push(…)` — the literal says nothing about the final size. */
-const growsLater = (name: string, ctx: DiagnosticContext): boolean =>
-  findDescendant(
-    ctx.program,
-    (n) =>
-      n.type === "CallExpression" &&
-      GROWING_METHODS.has(getMethodName(n) ?? "") &&
-      n.callee?.object?.type === "Identifier" &&
-      n.callee.object.name === name,
-  ) !== null;
+const growsLater = (id: AstNode, ctx: DiagnosticContext): boolean => {
+  const list = ctx.scope.resolveIdentifier(id)?.declNode;
+  return (
+    findDescendant(
+      ctx.program,
+      (n) =>
+        n.type === "CallExpression" &&
+        GROWING_METHODS.has(getMethodName(n) ?? "") &&
+        n.callee?.object?.type === "Identifier" &&
+        n.callee.object.name === id.name &&
+        !(list && pushesFixedCount(n, list, ctx)),
+    ) !== null
+  );
+};
 
 const PAGE_SIZE_KEYS = new Set(["take", "limit", "pageSize", "perPage", "$limit"]);
 
@@ -105,7 +132,7 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: DiagnosticCon
   if (node.type === "Identifier") {
     if (BATCH_NAME_RE.test(node.name)) return true;
     const init = hops > 0 ? heldValue(node, ctx) : null;
-    return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node.name, ctx);
+    return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node, ctx);
   }
   if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return false;
   const args = (node.arguments as AstNode[]) ?? [];
@@ -132,7 +159,7 @@ const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolea
     case "CallExpression":
       return !isLocal(node);
     case "AwaitExpression":
-      return !isLocal(node.argument);
+      return node.argument?.type !== "ImportExpression" && !isLocal(node.argument);
     case "NewExpression":
       return true;
     case "ParenthesizedExpression":
@@ -157,7 +184,7 @@ const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolea
 const producesWork = (mapper: AstNode, isLocal: IsLocal): boolean => {
   const body = (mapper.body ?? mapper) as AstNode;
   const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
-  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || !isLocal(n.argument))) return true;
+  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || (n.argument?.type !== "ImportExpression" && !isLocal(n.argument)))) return true;
   if (body.type !== "BlockStatement") return mayBePromise(body, isLocal);
   // A call made as a statement is started and not waited for — `sendWebhook(s);`
   // still opens one request per element, so it counts as work too.

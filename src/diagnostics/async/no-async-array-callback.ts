@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { containsOwnAwait, getMethodName, isFunctionLike, isResultDiscarded, unwrapChain } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -19,6 +20,9 @@ import { findDescendant } from "../../core/walk.ts";
  * A floating callback with no `await` in it (`forEach(async (t) => { test(…); })`)
  * has done all its work by the time the method returns: `async` is only
  * superfluous there. One that RETURNS a call hands back a promise and still fires.
+ *
+ * The same function passed by name (`events.filter(isMine)`, `const isMine = async …`)
+ * is the same bug, and harder to see: nothing at the call says the function is async.
  */
 
 const FLOATING = new Set(["forEach"]);
@@ -37,6 +41,15 @@ const leavesWorkPending = (fn: AstNode): boolean => {
   return findDescendant(body, (n) => n.type === "ReturnStatement" && !!n.argument && n.argument.type !== "Literal", isFunctionLike) !== null;
 };
 
+/** The function an argument stands for: written in place, or a local one passed by name. */
+const callbackFunction = (arg: AstNode | undefined, ctx: DiagnosticContext): AstNode | null => {
+  if (!arg || isFunctionLike(arg)) return arg ?? null;
+  if (arg.type !== "Identifier") return null;
+  const binding = ctx.scope.resolveIdentifier(arg);
+  const fn = binding?.kind === "function" ? binding.initNode : constInitializer(binding);
+  return isFunctionLike(fn) ? fn : null;
+};
+
 export const noAsyncArrayCallback = defineDiagnostic({
   id: "no-async-array-callback",
   title: "Async callback passed to a synchronous array method",
@@ -51,10 +64,13 @@ export const noAsyncArrayCallback = defineDiagnostic({
       if (!method) return;
       if (!isArrayMethodCall(node)) return;
 
-      const callback = (node.arguments as AstNode[])[0];
-      if (!isFunctionLike(callback) || !callback.async) return;
+      if (!FLOATING.has(method) && !COERCING.has(method) && !MAPPING.has(method)) return;
 
-      if (!COERCING.has(method) && !leavesWorkPending(callback)) return;
+      const callback = (node.arguments as AstNode[])[0];
+      const fn = callbackFunction(callback, ctx);
+      if (!callback || !fn?.async || fn.generator) return;
+
+      if (!COERCING.has(method) && !leavesWorkPending(fn)) return;
 
       if (FLOATING.has(method)) {
         ctx.report(

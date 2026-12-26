@@ -122,7 +122,7 @@ const REFERENCE_SUFFIXES: ReadonlySet<string> = new Set([
   "storage", "cookie", "regex", "pattern", "length", "policy", "hint", "placeholder", "input",
   "route", "endpoint", "query", "attr", "attribute", "file", "filename", "dir", "env", "var",
   "variable", "mode", "format", "schema", "table", "collection", "scope", "scopes", "permission",
-  "permissions", "provider",
+  "permissions", "provider", "mechanism", "scheme", "strategy", "algorithm",
 ]);
 
 const SECRET_WORDS: ReadonlySet<string> = new Set([

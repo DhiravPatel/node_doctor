@@ -110,7 +110,7 @@ export class ScopeResolver {
   /** Map from a scope-owning node (Program/function) to its Scope. */
   private readonly scopes = new Map<AstNode, Scope>();
   /** node → its owning scope, memoized (see `enclosingScope`). */
-  private readonly enclosingCache = new WeakMap<AstNode, Scope>();
+  private readonly enclosingCache = new Map<AstNode, Scope>();
 
   constructor(program: AstNode) {
     this.moduleScope = { kind: "module", node: program, parent: null, bindings: new Map() };
@@ -119,7 +119,8 @@ export class ScopeResolver {
   }
 
   private build(program: AstNode): void {
-    // Pass 1: create a Scope for every function, catch clause and block; wire parents.
+    // Parents come before children, so by the time a binding is placed every scope
+    // around it exists: one walk creates the scopes and fills them.
     walk(program, {
       enter: (node, parent) => {
         const block = isBlockScope(node, parent);
@@ -132,12 +133,7 @@ export class ScopeResolver {
             bindings: new Map(),
           });
         }
-      },
-    });
 
-    // Pass 2: place bindings in their owning scope.
-    walk(program, {
-      enter: (node) => {
         switch (node.type) {
           case "VariableDeclaration": {
             const kind = node.kind as BindingKind;

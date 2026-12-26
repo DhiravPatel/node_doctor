@@ -29,7 +29,7 @@
  */
 
 import type { AstNode, TaintLookup } from "./types.ts";
-import { walk, findDescendant } from "./walk.ts";
+import { walk, childNodes } from "./walk.ts";
 import { REQUEST_ROOTS, isFunctionLike } from "./ast.ts";
 import type { Binding, ScopeResolver } from "./scope.ts";
 
@@ -173,6 +173,9 @@ export class TaintSet implements TaintLookup {
 export const computeTaint = (program: AstNode, scope: ScopeResolver): TaintSet => {
   const tainted = new TaintSet(scope);
 
+  /** The statements that can pass taint on, in source order. */
+  const carriers: AstNode[] = [];
+
   /**
    * Seed the NAME view with this file's genuine request roots. The binding view
    * needs no seeding — `hasRef` recognizes a request-root parameter directly,
@@ -180,14 +183,35 @@ export const computeTaint = (program: AstNode, scope: ScopeResolver): TaintSet =
    */
   walk(program, {
     enter: (node) => {
-      if (node.type === "Identifier" && tainted.hasRef(node)) tainted.taint(node, node.name);
+      if (node.type === "Identifier") {
+        if (tainted.hasRef(node)) tainted.taint(node, node.name);
+      } else if (node.type === "VariableDeclarator" || node.type === "AssignmentExpression" || node.type === "ForOfStatement") {
+        carriers.push(node);
+      }
     },
   });
+  // Every read in the file was just asked. With no source there is nothing to spread.
+  if (tainted.size === 0) return tainted;
+
+  /** The names an expression reads, outside nested functions. The tree does not change between rounds. */
+  const readsOf = new Map<AstNode, AstNode[]>();
+  const readsIn = (expr: AstNode): AstNode[] => {
+    let reads = readsOf.get(expr);
+    if (reads) return reads;
+    readsOf.set(expr, (reads = []));
+    const stack = [expr];
+    while (stack.length > 0) {
+      const n = stack.pop()!;
+      if (n.type === "Identifier") reads.push(n);
+      if (n !== expr && isFunctionLike(n)) continue;
+      for (const child of childNodes(n)) stack.push(child);
+    }
+    return reads;
+  };
 
   const referencesCaller = (expr: AstNode | null | undefined): boolean => {
     if (!expr) return false;
-    if (tainted.hasRef(expr)) return true;
-    return findDescendant(expr, (n) => tainted.hasRef(n), isFunctionLike) !== null;
+    return readsIn(expr).some((n) => tainted.hasRef(n));
   };
 
   // Propagate across statements and through assignments to a fixpoint:
@@ -199,45 +223,43 @@ export const computeTaint = (program: AstNode, scope: ScopeResolver): TaintSet =
       patternNames(pattern, names);
       for (const [declNode, name] of names) grew = tainted.taint(declNode, name) || grew;
     };
-    walk(program, {
-      enter: (node) => {
-        if (
-          node.type === "VariableDeclarator" &&
-          node.init &&
-          // A function VALUE is never caller data, whatever its body reads.
-          // Without this, `const esc = (v) => v.replace(…)` becomes tainted the
-          // moment `v` does, and then every `esc(x)` in the file reads as
-          // caller-controlled — including `new RegExp(esc(input))`, which is
-          // the escaping the rules explicitly document as the SAFE pattern.
-          !isFunctionLike(node.init) &&
-          referencesCaller(node.init)
-        ) {
-          taintPattern(node.id);
-        } else if (
-          node.type === "AssignmentExpression" &&
-          node.operator === "=" &&
-          node.left?.type === "Identifier" &&
-          referencesCaller(node.right)
-        ) {
-          grew = tainted.taint(node.left, node.left.name) || grew;
-        } else if (node.type === "ForOfStatement" && referencesCaller(node.right)) {
-          // `for (const id of req.body.ids)` binds a caller-controlled element.
-          // The loop variable has no initializer, so the VariableDeclarator arm
-          // above never reached it; the file-global name set used to cover the
-          // gap by accident, whenever some other function happened to declare
-          // the same name from a request. Keyed by binding, that accident is
-          // gone, so the propagation has to be real.
-          //
-          // `for…in` is deliberately NOT here. Its binding is a KEY, and over
-          // the corpus the objects reached this way are overwhelmingly DB rows
-          // that are "tainted" only because the QUERY mentioned caller input —
-          // `for (let x in rows.data)` binds "0", "1", "2". Propagating there
-          // added 75 false `no-prototype-pollution` findings in one file.
-          const left = node.left as AstNode;
-          taintPattern(left.type === "VariableDeclaration" ? (left.declarations as AstNode[])?.[0]?.id : left);
-        }
-      },
-    });
+    for (const node of carriers) {
+      if (
+        node.type === "VariableDeclarator" &&
+        node.init &&
+        // A function VALUE is never caller data, whatever its body reads.
+        // Without this, `const esc = (v) => v.replace(…)` becomes tainted the
+        // moment `v` does, and then every `esc(x)` in the file reads as
+        // caller-controlled — including `new RegExp(esc(input))`, which is
+        // the escaping the rules explicitly document as the SAFE pattern.
+        !isFunctionLike(node.init) &&
+        referencesCaller(node.init)
+      ) {
+        taintPattern(node.id);
+      } else if (
+        node.type === "AssignmentExpression" &&
+        node.operator === "=" &&
+        node.left?.type === "Identifier" &&
+        referencesCaller(node.right)
+      ) {
+        grew = tainted.taint(node.left, node.left.name) || grew;
+      } else if (node.type === "ForOfStatement" && referencesCaller(node.right)) {
+        // `for (const id of req.body.ids)` binds a caller-controlled element.
+        // The loop variable has no initializer, so the VariableDeclarator arm
+        // above never reached it; the file-global name set used to cover the
+        // gap by accident, whenever some other function happened to declare
+        // the same name from a request. Keyed by binding, that accident is
+        // gone, so the propagation has to be real.
+        //
+        // `for…in` is deliberately NOT here. Its binding is a KEY, and over
+        // the corpus the objects reached this way are overwhelmingly DB rows
+        // that are "tainted" only because the QUERY mentioned caller input —
+        // `for (let x in rows.data)` binds "0", "1", "2". Propagating there
+        // added 75 false `no-prototype-pollution` findings in one file.
+        const left = node.left as AstNode;
+        taintPattern(left.type === "VariableDeclaration" ? (left.declarations as AstNode[])?.[0]?.id : left);
+      }
+    }
     if (!grew) break;
   }
 

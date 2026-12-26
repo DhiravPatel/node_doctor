@@ -97,6 +97,9 @@ const isScalarValue = (n: AstNode): boolean => {
   const v = unwrap(n);
   if (v.type === "Identifier") return v.name !== "undefined";
   if (v.type === "Literal") return v.value !== null;
+  if (v.type === "UnaryExpression") return v.operator === "-" && v.argument?.type === "Literal";
+  // `userId ?? -1` is one value whichever side it takes.
+  if (v.type === "LogicalExpression" && v.operator !== "&&") return isScalarValue(v.left as AstNode) && isScalarValue(v.right as AstNode);
   return v.type === "MemberExpression" || v.type === "TemplateLiteral";
 };
 
@@ -127,11 +130,27 @@ const scopedToOneOwner = (where: AstNode): boolean =>
     return selectsOneRow(is?.type === "ObjectExpression" ? is : value, name);
   });
 
+/** `[orgId, teamId]`, `[teamId, ...(orgId ? [orgId] : [])]`: a list whose longest form is written out. */
+const isWrittenOutList = (raw: AstNode | null | undefined): boolean => {
+  const list = raw && unwrap(raw);
+  if (list?.type === "ConditionalExpression") return isWrittenOutList(list.consequent) && isWrittenOutList(list.alternate);
+  return (
+    list?.type === "ArrayExpression" &&
+    (list.elements as (AstNode | null)[]).every((e) => e !== null && (e.type === "SpreadElement" ? isWrittenOutList(e.argument) : isScalarValue(e)))
+  );
+};
+
+/** `{ in: [orgId, teamId] }`: two owners, as bounded as one. */
+const isFewValues = (value: AstNode): boolean => {
+  const v = unwrap(value);
+  return v.type === "ObjectExpression" && isWrittenOutList(getObjectProperty(v, "in")?.value as AstNode | undefined);
+};
+
 /** `userId: user.id`: a foreign key to an owner, with a concrete value. */
 const hasOwnerKey = (where: AstNode): boolean =>
   (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
-    return name !== null && FOREIGN_KEY_RE.test(name) && !CATEGORY_KEY_RE.test(name) && isScalarValue(p.value as AstNode);
+    return name !== null && FOREIGN_KEY_RE.test(name) && !CATEGORY_KEY_RE.test(name) && (isScalarValue(p.value as AstNode) || isFewValues(p.value as AstNode));
   });
 
 /** `{ id: teamId }`: exactly one parent row, by a concrete value. */
@@ -168,6 +187,18 @@ const isOwnMethod = (options: AstNode): boolean => {
   return props.length > 0 && props.every((p) => p.type === "Property" && !p.computed && !PRISMA_OPTIONS.has(keyName(p) ?? "where"));
 };
 
+/**
+ * `CalendarRepository.findMany({ where })`: a static method of the project's own class.
+ * Prisma's methods hang off a client (`prisma.calendar`), never off a class. An import
+ * has to say what it is by name: `import { User } from "./models"` may be a delegate.
+ */
+const isOwnStaticMethod = (call: AstNode, ctx: DiagnosticContext): boolean => {
+  const object = unwrapChain(unwrapChain(call.callee as AstNode)?.object as AstNode);
+  if (object?.type !== "Identifier") return false;
+  const kind = ctx.scope.resolveIdentifier(object)?.kind;
+  return kind === "class" || (kind === "import" && /^[A-Z]\w*(?:Repository|Repo|Service|Dao|DAO)$/.test(object.name));
+};
+
 /** The filter itself, or the object a `const where = { … }` holds. */
 const resolveFilter = (raw: AstNode | null | undefined, ctx: DiagnosticContext): AstNode | null => {
   if (!raw) return null;
@@ -198,7 +229,7 @@ export const requirePaginationLimit = defineDiagnostic({
 
       // A `take`/`limit` anywhere in the options means it is already bounded.
       if (findDescendant(arg0, isBoundProp) !== null) return;
-      if (isOwnMethod(arg0)) return;
+      if (isOwnMethod(arg0) || isOwnStaticMethod(node, ctx)) return;
       if (isBoundedFilter(resolveFilter(getObjectProperty(arg0, "where")?.value as AstNode | undefined, ctx), receiver)) return;
 
       ctx.report(

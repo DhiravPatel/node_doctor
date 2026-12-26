@@ -18,6 +18,14 @@ export type FileContext = "test" | "tooling" | "one-off" | "script" | "browser" 
  */
 const TEST_PATH =
   /(^|\/)(__tests__|__mocks__|__specs__|e2e|playwright|cypress)(\/|$)|\.(test|spec|e2e|e2e-spec|integration-test)\.[cm]?[jt]sx?$|(^|\/)tests?\//i;
+
+/**
+ * `// ruleid: my-rule` above a line is how Semgrep and Opengrep mark the code a rule
+ * must catch. A file with that mark is a sample for another scanner, vulnerable on
+ * purpose and never run. Measured: 54 of 63 findings in one security tool.
+ */
+const SCANNER_SAMPLE = /^[ \t]*(?:\/\/|\/\*|\{\/\*)[ \t]*(?:todo)?ruleid:[ \t]*[\w.-]+/m;
+
 const SCRIPT_PATH = /(^|\/)(bin|cli|scripts?)\//i;
 const CLI_FILE = /(^|\/)cli\.[cm]?[jt]s$/i;
 
@@ -75,6 +83,8 @@ const STAYS_ALIVE =
   /\.(?:listen|consume|subscribe|schedule)\(|\bSIG(?:TERM|INT)\b|\bsetInterval\(|new (?:Worker|CronJob)\(|\bserve\(/;
 
 const isOneOffProgram = (sourceText: string): boolean =>
+  // Most files hold neither word, and finding that out is far cheaper than the patterns.
+  (sourceText.includes("process.exit(") || sourceText.includes("finally")) &&
   EXITS_WHEN_DONE.test(sourceText) && RUNS_ITSELF.test(sourceText) && !STAYS_ALIVE.test(sourceText);
 
 /** Static assets a server hands to browsers: `public/js/app.js`. */
@@ -104,7 +114,7 @@ export const classifyFileContext = (
   sourceText: string,
   browserPackage = false,
 ): FileContext => {
-  if (TEST_PATH.test(normalizedPath)) return "test";
+  if (TEST_PATH.test(normalizedPath) || (sourceText.includes("ruleid:") && SCANNER_SAMPLE.test(sourceText))) return "test";
   if (TOOL_CONFIG.test(normalizedPath)) return "tooling";
   if (isOneOffProgram(sourceText)) return "one-off";
   if (sourceText.startsWith("#!") || SCRIPT_PATH.test(normalizedPath) || CLI_FILE.test(normalizedPath)) {
@@ -143,6 +153,12 @@ const SHARED_EVENT_LOOP_RULES = ["no-sync-io-in-request-path", "no-sync-io-reach
 const ATTACK_ONLY_RULES = [
   "no-sql-template-interpolation",
   "no-exec-with-interpolation",
+  "no-shell-command-from-input",
+  "no-nosql-object-injection",
+  "no-ssrf-unvalidated-url",
+  "no-unsafe-archive-extraction",
+  "no-unsafe-deserialization",
+  "no-xss-in-html-response",
   "no-tainted-sink-via-helper",
   "no-path-traversal",
   "no-eval-with-input",
@@ -189,6 +205,7 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     "no-nondeterministic-stable-key",
     // Fixture setup creates rows one by one; there is no request to slow down.
     "no-query-in-loop",
+    "no-findmany-then-filter-in-js",
     ...SERVER_PROCESS_RULES,
     ...SHARED_EVENT_LOOP_RULES,
     ...ATTACK_ONLY_RULES,

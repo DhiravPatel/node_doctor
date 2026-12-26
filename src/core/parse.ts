@@ -175,7 +175,7 @@ const exceedsNestingLimit = (sourceText: string): boolean => {
  * the parser takes quadratic time over stray ones.
  *
  * On 21,440 first-party files of four large projects, about 1 in 1,000 reaches the
- * limit, and those are only checked (`survivesParsing`), not refused.
+ * limit, and those are only checked (`refusedByTrial`), not refused.
  */
 const RECURSION_LIMIT = 12_000;
 const RECURSION_WORD_RE = /\b(?:extends|keyof|new|do|yield|else|infer|typeof|await)\b/g;
@@ -198,39 +198,96 @@ const mayOverflowParser = (sourceText: string): boolean => {
   return total > RECURSION_LIMIT;
 };
 
-/** A second after the first file that fails or takes that long: a folder full of such files is one attack, not many accidents. */
-let trialTimeoutMs = 3_000;
+/**
+ * What a trial may use. The limit is on CPU time, because a busy machine stretches wall
+ * time without end: with a wall limit of 3 seconds, healthy files of a few thousand
+ * lines came and went from the report with the load. A healthy trial needs a few tenths
+ * of a second, most of it to start Node. The wall limit only stops waiting for a
+ * process that is getting no CPU at all, and it proves nothing about the file.
+ */
+export const TRIAL_LIMITS = { cpuMs: 2_000, wallMs: 60_000, overruns: 2 };
 /** Several passes read the same file; one that failed its trial must not cost the wait again. */
-const failedTrials = new Set<string>();
+const failedTrials = new Map<string, string>();
+/**
+ * A folder full of files that each use up the limit is one attack, not many accidents.
+ * After this many, a file that needs a trial is refused without one: the total cost is
+ * bounded, and no file is ever judged by a shorter limit than another. An editor
+ * session can last for days, so ten quiet minutes start a new count.
+ */
+let overruns = { count: 0, last: 0 };
+const OVERRUNS_FORGOTTEN_AFTER_MS = 600_000;
 
-/** Parses stdin with some of the stack already used, as it will be in the real run. */
+/**
+ * Parses stdin with some of the stack already used, as it will be in the real run. The
+ * parser cannot be interrupted, so a second thread watches the CPU time. Each answer is
+ * a word on stdout: an exit code alone also says "this process never got to the file".
+ */
 const TRIAL_SCRIPT = `
-const [entry, name, lang, sourceType] = process.argv.slice(1);
+const [entry, name, lang, sourceType, cpuMs] = process.argv.slice(1);
 const { parseSync } = await import(entry);
+const { Worker } = await import("node:worker_threads");
+const { writeSync } = await import("node:fs");
 const chunks = [];
 for await (const chunk of process.stdin) chunks.push(chunk);
 const text = Buffer.concat(chunks).toString("utf8");
+const watch = new Worker(\`
+  const { writeSync } = require("node:fs");
+  const { parentPort, workerData } = require("node:worker_threads");
+  setInterval(() => {
+    const { user, system } = process.cpuUsage();
+    if ((user + system) / 1000 < workerData) return;
+    writeSync(1, "slow");
+    process.kill(process.pid, "SIGKILL");
+  }, 50);
+  parentPort.postMessage("watching");
+\`, { eval: true, execArgv: [], workerData: Number(cpuMs) });
+await new Promise((resolve, reject) => watch.once("message", resolve).once("error", reject));
 const deeper = (n) => (n === 0 ? parseSync(name, text, { lang, sourceType, preserveParens: false }) : [deeper(n - 1)][0]);
-deeper(2000);
+try { deeper(2000); } catch {} // the real parse reports an error of its own
+writeSync(1, "done");
+process.exit(0);
 `;
 
-/** Parse in a throwaway process. A crash or a hang there is an answer, not the end of the scan. */
-const survivesParsing = (filePath: string, sourceText: string, lang: string, sourceType: string): boolean => {
-  if (failedTrials.has(sourceText)) return false;
-  const started = performance.now();
+/** Sent from outside: the wall limit, a user, a system out of memory. A crash is another signal. */
+const STOPPED_FROM_OUTSIDE = new Set(["SIGTERM", "SIGKILL", "SIGINT", "SIGHUP"]);
+
+type Trial = "fine" | "crash" | "slow" | "unknown";
+
+const runTrial = (filePath: string, sourceText: string, lang: string, sourceType: string, wallMs: number): Trial => {
   const trial = spawnSync(
     process.execPath,
-    ["--input-type=module", "-e", TRIAL_SCRIPT, "--", import.meta.resolve("oxc-parser"), filePath, lang, sourceType],
-    { input: sourceText, cwd: tmpdir(), env: { ...process.env, NODE_OPTIONS: "" }, timeout: trialTimeoutMs, stdio: ["pipe", "ignore", "ignore"], windowsHide: true },
+    ["--input-type=module", "-e", TRIAL_SCRIPT, "--", import.meta.resolve("oxc-parser"), filePath, lang, sourceType, String(TRIAL_LIMITS.cpuMs)],
+    { input: sourceText, cwd: tmpdir(), env: { ...process.env, NODE_OPTIONS: "" }, timeout: wallMs, stdio: ["pipe", "pipe", "ignore"], windowsHide: true },
   );
-  // A JavaScript error (exit 1) is one the real parse reports itself.
-  const survived = trial.signal === null && (trial.status === 0 || trial.status === 1);
-  if (performance.now() - started > 1_000) trialTimeoutMs = 1_000;
-  if (!survived) {
-    if (failedTrials.size >= 50) failedTrials.clear(); // an editor session can last for days
-    failedTrials.add(sourceText);
+  const said = trial.stdout?.toString() ?? "";
+  if (said.includes("slow")) return "slow";
+  if (said.includes("done")) return "fine";
+  if (trial.signal !== null) return STOPPED_FROM_OUTSIDE.has(trial.signal) ? "unknown" : "crash";
+  // Not started at all, or a JavaScript error before the file was reached.
+  return trial.status === null || trial.status === 1 ? "unknown" : "crash";
+};
+
+/** Parse in a throwaway process. Why the file must not be parsed here, or null when it is safe. */
+const refusedByTrial = (filePath: string, sourceText: string, lang: string, sourceType: string): string | null => {
+  const known = failedTrials.get(sourceText);
+  if (known !== undefined) return known;
+  if (performance.now() - overruns.last > OVERRUNS_FORGOTTEN_AFTER_MS) overruns.count = 0;
+  if (overruns.count >= TRIAL_LIMITS.overruns) return `not analyzed: ${overruns.count} other files already kept the parser busy past its limit`;
+
+  let trial = runTrial(filePath, sourceText, lang, sourceType, TRIAL_LIMITS.wallMs);
+  if (trial === "unknown") trial = runTrial(filePath, sourceText, lang, sourceType, TRIAL_LIMITS.wallMs * 2);
+  if (trial === "fine") return null;
+  // Says nothing about the file, so it is not remembered against it.
+  if (trial === "unknown") return "not analyzed: the check that it is safe to parse could not finish, which happens on a machine short of CPU or memory — run the scan again";
+
+  let reason = "code nested so deeply that the parser cannot handle it — not analyzed";
+  if (trial === "slow") {
+    overruns = { count: overruns.count + 1, last: performance.now() };
+    reason = `the parser needs more than ${TRIAL_LIMITS.cpuMs / 1000} s of CPU time for it — not analyzed`;
   }
-  return survived;
+  if (failedTrials.size >= 50) failedTrials.clear(); // an editor session can last for days
+  failedTrials.set(sourceText, reason);
+  return reason;
 };
 
 /**
@@ -276,8 +333,9 @@ export const parseSource = (filePath: string, sourceText: string): ParseOutput =
       `nesting deeper than ${MAX_NESTING_DEPTH} brackets — not analyzed (the parser cannot handle it without crashing the process)`,
     );
   }
-  if (mayOverflowParser(sourceText) && !survivesParsing(filePath, sourceText, lang, sourceType)) {
-    return notAnalyzed(lang, "code nested so deeply that the parser cannot handle it — not analyzed");
+  if (mayOverflowParser(sourceText)) {
+    const refused = refusedByTrial(filePath, sourceText, lang, sourceType);
+    if (refused !== null) return notAnalyzed(lang, refused);
   }
 
   try {

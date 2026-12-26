@@ -395,7 +395,9 @@ Each file is parsed with [`oxc-parser`](https://oxc.rs), a Rust-based
 JavaScript/TypeScript parser that produces a standard ESTree AST an order of
 magnitude faster than JavaScript-based parsers. A file that fails to parse is
 recorded as a **coverage gap**, never silently reported as clean — the JSON
-report's `complete` flag and `parseFailures` list make this explicit.
+report's `complete` flag and `parseFailures` list make this explicit. A committed
+third-party library or built bundle is left out on purpose, and named in
+`thirdPartyFiles`.
 
 ### 4. The request-path primitive
 
@@ -1321,7 +1323,8 @@ authz-shaped field.
 
 **Security · error**
 
-MD5/SHA-1 used in a password-storage context.
+MD5/SHA-1 used in a password-storage context, directly or through a helper in the same
+file, or one round of SHA-2 whose digest is compared with or saved as the password.
 
 **Why it matters.** MD5 and SHA-1 are *fast*, which is exactly what makes them
 wrong for passwords: a commodity GPU does billions of guesses a second. Password

@@ -61,7 +61,15 @@ import type { Binding } from "../../core/scope.ts";
  *     controller. Followed one hop through a copy, because the month-boundary
  *     idiom is written `monthStart.setDate(1); const monthEnd = new
  *     Date(monthStart); monthEnd.setMonth(monthEnd.getMonth() + 1)`.
+ *   - **React state that only ever holds a first of the month.** A calendar keeps
+ *     `useState(() => new Date(y, m, 1))` and every `setCurrentMonth(…)` in the file
+ *     passes another first, or the same date shifted. All of them are read: one
+ *     `setCurrentMonth(new Date())` and the shift is reported again.
  *   - **Test and fixture paths**, where a date two days off misreports nothing.
+ *
+ * The same overflow without a variable to shift is reported too:
+ * `new Date(today).setMonth(today.getMonth() + n)`, and the constructor form
+ * `new Date(d.getFullYear(), d.getMonth() + n, d.getDate())`.
  *
  * Deliberately NOT covered, each measured rather than assumed:
  *
@@ -87,6 +95,11 @@ import type { Binding } from "../../core/scope.ts";
 const MONTH_SET = new Set(["setMonth", "setUTCMonth"]);
 const MONTH_GET = new Set(["getMonth", "getUTCMonth"]);
 const DAY_SET = new Set(["setDate", "setUTCDate"]);
+
+const DAY_GET = new Set(["getDate", "getUTCDate"]);
+
+const OVERFLOWS =
+  "`setMonth` writes the month and leaves the day where it was, so a date on the 29th–31st overflows into the month AFTER the one intended — Jan 31 plus one month is Mar 2, and March 31 minus one month is also Mar 2. Nothing here bounds the day, so this shift is wrong for three days of most months.";
 
 /** Paths where an off-by-two calendar date misreports nothing. */
 const TEST_OR_FIXTURE =
@@ -126,6 +139,10 @@ const stringLiteralDay = (node: AstNode | null | undefined): number | null => {
   return match ? Number.parseInt(match[1]!, 10) : null;
 };
 
+/** `useState(…)` or `React.useState(…)`. */
+const isUseState = (node: AstNode | null | undefined): boolean =>
+  node?.type === "CallExpression" && (node.callee?.name === "useState" || memberMethod(node.callee as AstNode) === "useState");
+
 interface DayWrite {
   call: AstNode;
   argument: AstNode | undefined;
@@ -157,6 +174,7 @@ export const noUnclampedMonthShift = defineDiagnostic({
     const provesSafeDay = (binding: Binding | null, depth: number): boolean => {
       if (!binding || depth > 2) return false;
       const init = binding.initNode;
+      if (isUseState(init)) return stateIsFirstOfMonth(binding);
       if (!init || init.type !== "NewExpression") return false;
       const callee = init.callee as AstNode | undefined;
       if (callee?.type !== "Identifier" || callee.name !== "Date") return false;
@@ -179,9 +197,76 @@ export const noUnclampedMonthShift = defineDiagnostic({
       return false;
     };
 
+    /** `new Date(y, m, 1)`, or an arrow that returns one: `useState(() => { …; return new Date(y, m, 1); })`. */
+    const buildsSafeDay = (value: AstNode | null | undefined): boolean => {
+      if (isFunctionLike(value)) {
+        const body = value!.body as AstNode;
+        if (body.type !== "BlockStatement") return buildsSafeDay(body);
+        const returns = collectDescendants(body, (n) => n.type === "ReturnStatement", isFunctionLike);
+        return returns.length > 0 && returns.every((r) => !!r.argument && !isFunctionLike(r.argument) && buildsSafeDay(r.argument as AstNode));
+      }
+      const args = value?.type === "NewExpression" && value.callee?.name === "Date" ? (value.arguments as AstNode[]) : [];
+      return args.length >= 3 && isSafeDay(literalNumber(args[2]));
+    };
+
+    const stateIsFirstOfMonth = (state: Binding): boolean => {
+      const pattern = state.declNode.parent;
+      if (pattern?.type !== "ArrayPattern" || pattern.elements[0] !== state.declNode) return false;
+      if (!buildsSafeDay((state.initNode!.arguments as AstNode[])[0])) return false;
+      if (dayWrites.has(state)) return false;
+      const setter = pattern.elements[1] as AstNode | null;
+      if (!setter) return true;
+      if (setter.type !== "Identifier") return false;
+      const setterBinding = ctx.scope.resolveIdentifier(setter);
+      /** `new Date(month.setMonth(month.getMonth() + 1))`: the same day, moved by months. */
+      const shiftsItself = (value: AstNode | undefined): boolean => {
+        const only = value?.type === "NewExpression" && value.callee?.name === "Date" && value.arguments.length === 1 ? (value.arguments[0] as AstNode) : null;
+        if (only?.type !== "CallExpression" || !MONTH_SET.has(memberMethod(only.callee as AstNode) ?? "") || only.arguments.length !== 1) return false;
+        const from = only.callee.object as AstNode;
+        return from.type === "Identifier" && ctx.scope.resolveIdentifier(from) === state;
+      };
+      // Handed to a child component, or called with anything else, it may hold any day.
+      return collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === setter.name && n !== setter).every((use) => {
+        if (ctx.scope.resolveIdentifier(use) !== setterBinding) return true;
+        const call = use.parent as AstNode;
+        // `month.setMonth(…)` is the method of a date, not a setter of the same name.
+        if (call.type === "MemberExpression" && call.property === use && !call.computed) return true;
+        if (call.type !== "CallExpression" || call.callee !== use) return false;
+        const value = (call.arguments as AstNode[])[0];
+        return !isFunctionLike(value) && (buildsSafeDay(value) || shiftsItself(value));
+      });
+    };
+
+    /** The variable whose own month or day this reads: `d` in `d.getMonth()`. */
+    const readFrom = (node: AstNode | null | undefined, getters: Set<string>): Binding | null => {
+      if (node?.type !== "CallExpression" || !getters.has(memberMethod(node.callee as AstNode) ?? "")) return null;
+      const from = (node.callee as AstNode).object as AstNode | undefined;
+      return from?.type === "Identifier" ? ctx.scope.resolveIdentifier(from) : null;
+    };
+
+    /** The variable whose month `x.getMonth() + n` starts from. */
+    const shiftedFrom = (shift: AstNode | undefined): Binding | null =>
+      shift?.type === "BinaryExpression" && (shift.operator === "+" || shift.operator === "-")
+        ? (readFrom(shift.left as AstNode, MONTH_GET) ?? readFrom(shift.right as AstNode, MONTH_GET))
+        : null;
+
+    /** Is the variable that ends up holding this expression given a day afterwards? */
+    const isRepairedLater = (node: AstNode): boolean => {
+      const holder = findAncestor(node, (n) => n.type === "VariableDeclarator" || n.type === "AssignmentExpression" || isFunctionLike(n));
+      const target = (holder?.type === "VariableDeclarator" ? holder.id : holder?.type === "AssignmentExpression" ? holder.left : null) as AstNode | null;
+      const binding = target?.type === "Identifier" ? ctx.scope.resolveIdentifier(target) : null;
+      return binding !== null && (dayWrites.get(binding) ?? []).some((w) => w.call.start > node.start);
+    };
+
+    /** Was the day of the date these parts come from pinned before they were read? */
+    const startsOnSafeDay = (source: Binding, node: AstNode): boolean =>
+      provesSafeDay(source, 0) ||
+      (dayWrites.get(source) ?? []).some((w) => w.call.start < node.start && ownerOf(w.call) === ownerOf(node) && isSafeDay(literalNumber(w.argument)));
+
     return {
       Program: (root) => {
-        inert = isTestFile(ctx.program, ctx.normalizedFilePath) || TEST_OR_FIXTURE.test(ctx.normalizedFilePath);
+        // Every form this judges reads a month.
+        inert = !ctx.sourceText.includes("Month") || isTestFile(ctx.program, ctx.normalizedFilePath) || TEST_OR_FIXTURE.test(ctx.normalizedFilePath);
         if (inert) return;
         for (const call of collectDescendants(
           root,
@@ -213,6 +298,14 @@ export const noUnclampedMonthShift = defineDiagnostic({
         if (shift.operator !== "+" && shift.operator !== "-") return;
 
         const receiver = (callee as AstNode).object as AstNode | undefined;
+        // `new Date(today).setMonth(today.getMonth() + n)`: a copy, shifted where it is made.
+        if (receiver?.type === "NewExpression" && receiver.callee?.name === "Date" && receiver.arguments.length === 1) {
+          const copied = receiver.arguments[0] as AstNode;
+          const source = copied.type === "Identifier" ? ctx.scope.resolveIdentifier(copied) : null;
+          if (!source || shiftedFrom(shift) !== source || startsOnSafeDay(source, node) || isRepairedLater(node)) return;
+          ctx.report(node, OVERFLOWS);
+          return;
+        }
         if (receiver?.type !== "Identifier") return;
         const binding = ctx.scope.resolveIdentifier(receiver);
         if (!binding) return;
@@ -238,9 +331,20 @@ export const noUnclampedMonthShift = defineDiagnostic({
 
         if (provesSafeDay(binding, 0)) return;
 
+        ctx.report(node, OVERFLOWS);
+      },
+
+      // `new Date(d.getFullYear(), d.getMonth() + n, d.getDate())` asks for the same missing day.
+      NewExpression: (node) => {
+        if (inert !== false || node.callee?.type !== "Identifier" || node.callee.name !== "Date") return;
+        const args = node.arguments as AstNode[];
+        if (args.length < 3) return;
+        const source = shiftedFrom(args[1]);
+        if (!source || readFrom(args[2], DAY_GET) !== source) return;
+        if (startsOnSafeDay(source, node) || isRepairedLater(node)) return;
         ctx.report(
           node,
-          "`setMonth` writes the month and leaves the day where it was, so a date on the 29th–31st overflows into the month AFTER the one intended — Jan 31 plus one month is Mar 2, and March 31 minus one month is also Mar 2. Nothing here bounds the day, so this shift is wrong for three days of most months.",
+          "This asks for the same day number in another month, and `Date` rolls a day that does not exist into the month AFTER: from Jan 31, one month on is Mar 2 or 3, not the end of February. Bound the day to the length of the target month.",
         );
       },
     };

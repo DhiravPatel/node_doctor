@@ -178,6 +178,8 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
   };
 
   let pending = new Set(files);
+  /** Files holding a parameter in `raw`. Any other file reads the same with it as without. */
+  const reached = new Set<string>();
   for (let round = 0; round < MAX_ROUNDS && pending.size > 0; round++) {
     const next = new Set<string>();
     for (const file of files) {
@@ -197,6 +199,7 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
         }
         if (!grew) continue;
         next.add(callee.filePath);
+        reached.add(callee.filePath);
         if (!pathTo.has(fn)) {
           const caller = enclosingFunction(call);
           pathTo.set(fn, [...(caller ? (pathTo.get(caller) ?? [{ fn: caller, facts }]) : []), { fn, facts: callee }]);
@@ -209,6 +212,7 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
 
   const sites: TaintedSinkSite[] = [];
   for (const file of files) {
+    if (!reached.has(file)) continue;
     const facts = graph.modules.get(file)!;
     const alone = contexts.get(file)!;
     for (const call of [...calls.get(file)!, ...created.get(file)!]) {

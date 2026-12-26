@@ -401,8 +401,15 @@ export const collectRequestHandlers = (program: AstNode, scope: ScopeResolver): 
 
   collectExportedHandlers(program, handlers);
 
+  // Asked last, below: the order handlers are added in is the order they are followed in.
+  const functions: AstNode[] = [];
+
   walk(program, {
     enter: (node) => {
+      if (isFunctionLike(node)) {
+        functions.push(node);
+        return;
+      }
       // Method-call registrations and object-route form.
       if (node.type === "CallExpression") {
         const method = getMethodName(node);
@@ -486,27 +493,24 @@ export const collectRequestHandlers = (program: AstNode, scope: ScopeResolver): 
   });
 
   // Signature fallback for split-file controllers and middleware.
-  walk(program, {
-    enter: (node) => {
-      if (!isFunctionLike(node)) return;
-      if (looksLikeExpressHandler(node)) {
-        handlers.add(node);
-        return;
-      }
-      // Koa's `(ctx, next)` is a generic middleware shape, so the signature needs
-      // PER-FUNCTION proof: a parameter whose type resolves to a koa import, or a
-      // koa import in the file plus this function's own body touching a
-      // distinctive Koa context member. File-level evidence alone leaked across
-      // unrelated functions — see the note above.
-      if (!looksLikeKoaMiddleware(node)) return;
-      const params = (node.params as AstNode[]) ?? [];
-      const contextName = paramName(params[0]);
-      const proven =
-        hasKoaTypeAnnotation(params, koaNames) ||
-        (koaNames.size > 0 && contextName !== null && touchesKoaContext(node, contextName));
-      if (proven) handlers.add(node);
-    },
-  });
+  for (const node of functions) {
+    if (looksLikeExpressHandler(node)) {
+      handlers.add(node);
+      continue;
+    }
+    // Koa's `(ctx, next)` is a generic middleware shape, so the signature needs
+    // PER-FUNCTION proof: a parameter whose type resolves to a koa import, or a
+    // koa import in the file plus this function's own body touching a
+    // distinctive Koa context member. File-level evidence alone leaked across
+    // unrelated functions — see the note above.
+    if (!looksLikeKoaMiddleware(node)) continue;
+    const params = (node.params as AstNode[]) ?? [];
+    const contextName = paramName(params[0]);
+    const proven =
+      hasKoaTypeAnnotation(params, koaNames) ||
+      (koaNames.size > 0 && contextName !== null && touchesKoaContext(node, contextName));
+    if (proven) handlers.add(node);
+  }
 
   return handlers;
 };

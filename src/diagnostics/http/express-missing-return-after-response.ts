@@ -41,6 +41,11 @@ import { findDescendant } from "../../core/walk.ts";
  * deliberately excluded: it THROWS, so it really does stop the handler and needs
  * no `return`.
  *
+ * The other branch shape is the same bug: `if (order) { … } else { res.send(notFound); }`
+ * followed by the work and a second `res.send(…)`. An `if` with an `else` is not a guard
+ * by itself, so there it takes proof: the later response must be one that always runs
+ * after this one, with no way out in between.
+ *
  * The gate is now `requiresAny: ["express", "fastify", "adonis"]` — the family
  * form added for exactly this, since `requires` is ALL and dropping the gate
  * entirely would let the rule run on projects with no HTTP framework at all.
@@ -87,6 +92,36 @@ const containingBody = (node: AstNode): AstNode[] | null => {
   return null;
 };
 
+const EXITS = new Set(["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"]);
+
+/**
+ * The response that is certain to follow this one, or null. Climbs out of the branches
+ * around it and reads what comes next in each block. Stops at a loop, a function, and at
+ * any statement that might leave first.
+ */
+const certainSecondResponse = (statement: AstNode, adonis: boolean): AstNode | null => {
+  const root = rootObjectName(statement.expression.callee);
+  let node = statement;
+  while (node.parent) {
+    const parent: AstNode = node.parent;
+    if (parent.type === "BlockStatement") {
+      const body = parent.body as AstNode[];
+      for (const next of body.slice(body.indexOf(node) + 1)) {
+        const value = (next.type === "ExpressionStatement" ? next.expression : next.type === "ReturnStatement" ? next.argument : null) as AstNode | null;
+        if (value && isResponseTerminalCall(value, adonis) && rootObjectName(value.callee) === root) {
+          // `res.end()` with nothing to add is harmless on a response already sent.
+          return getMethodName(value) === "end" && (value.arguments as AstNode[]).length === 0 ? null : value;
+        }
+        if (EXITS.has(next.type) || findDescendant(next, (n) => EXITS.has(n.type), isFunctionLike)) return null;
+      }
+    } else if (!["IfStatement", "TryStatement", "CatchClause"].includes(parent.type)) {
+      return null;
+    }
+    node = parent;
+  }
+  return null;
+};
+
 export const expressMissingReturnAfterResponse = defineDiagnostic({
   id: "express-missing-return-after-response",
   title: "Response sent in a guard without a return",
@@ -96,37 +131,54 @@ export const expressMissingReturnAfterResponse = defineDiagnostic({
   tags: ["express", "fastify", "adonis"],
   recommendation:
     "Prefix the guard's response with `return` (`return res.status(400).json(...)`, `return reply.code(400).send(...)`, `return response.unauthorized(...)`). A response call does not stop the handler — without `return`, the 'rejected' request runs the protected logic anyway. Express then responds twice (`ERR_HTTP_HEADERS_SENT`); Fastify 5 silently keeps the first response; AdonisJS discards the handler's return value once the response has a lazy body, so the caller sees the 401 while everything below the guard has already run. In none of the three does anything appear in the logs.",
-  create: (ctx) => ({
-    IfStatement: (node) => {
-      const adonis = ctx.hasCapability("adonis");
-      if (node.alternate) return; // has else → not a fall-through guard
+  create: (ctx) => {
+    const reported = new Set<AstNode>();
+    return {
+      IfStatement: (node) => {
+        const adonis = ctx.hasCapability("adonis");
+        if (node.alternate) return; // has else → not a fall-through guard
 
-      const consequent = node.consequent;
-      const stmts = consequent.type === "BlockStatement" ? (consequent.body as AstNode[]) : [consequent];
-      const last = stmts[stmts.length - 1];
-      if (!last || last.type !== "ExpressionStatement") return;
-      if (!isResponseTerminalCall(last.expression, adonis)) return;
+        const consequent = node.consequent;
+        const stmts = consequent.type === "BlockStatement" ? (consequent.body as AstNode[]) : [consequent];
+        const last = stmts[stmts.length - 1];
+        if (!last || last.type !== "ExpressionStatement") return;
+        if (!isResponseTerminalCall(last.expression, adonis)) return;
 
-      // There must be code after the guard for the fall-through to bite.
-      const body = containingBody(node);
-      if (!body) return;
-      const idx = body.indexOf(node);
-      if (idx === -1 || idx === body.length - 1) return;
+        // There must be code after the guard for the fall-through to bite.
+        const body = containingBody(node);
+        if (!body) return;
+        const idx = body.indexOf(node);
+        if (idx === -1 || idx === body.length - 1) return;
 
-      // Logging after the response is fine; answering twice is not.
-      if (onlyIfStillOpen(node.test)) {
-        const answers = (n: AstNode): boolean => isResponseTerminalCall(n, adonis);
-        if (!body.slice(idx + 1).some((s) => findDescendant(s, answers, isFunctionLike) !== null)) return;
-      }
+        // Logging after the response is fine; answering twice is not.
+        if (onlyIfStillOpen(node.test)) {
+          const answers = (n: AstNode): boolean => isResponseTerminalCall(n, adonis);
+          if (!body.slice(idx + 1).some((s) => findDescendant(s, answers, isFunctionLike) !== null)) return;
+        }
 
-      // The consequence differs by framework, and the message says the one that
-      // actually happens rather than Express's for all three.
-      ctx.report(
-        last.expression,
-        adonis
-          ? "This guard sends a response but does not `return` — execution falls through into the protected code, which runs with every write it performs. AdonisJS then DISCARDS whatever the handler returns, because the response already has a lazy body (`use_return_value.ts` sends the returned value only `if (!ctx.response.hasLazyBody)`), so the caller sees the guard's status and never learns the rest of the handler ran."
-          : "This guard sends a response but does not `return` — execution falls through into the protected code and responds twice.",
-      );
-    },
-  }),
+        reported.add(last);
+        // The consequence differs by framework, and the message says the one that
+        // actually happens rather than Express's for all three.
+        ctx.report(
+          last.expression,
+          adonis
+            ? "This guard sends a response but does not `return` — execution falls through into the protected code, which runs with every write it performs. AdonisJS then DISCARDS whatever the handler returns, because the response already has a lazy body (`use_return_value.ts` sends the returned value only `if (!ctx.response.hasLazyBody)`), so the caller sees the guard's status and never learns the rest of the handler ran."
+            : "This guard sends a response but does not `return` — execution falls through into the protected code and responds twice.",
+        );
+      },
+
+      ExpressionStatement: (node) => {
+        const adonis = ctx.hasCapability("adonis");
+        if (reported.has(node) || !isResponseTerminalCall(node.expression, adonis)) return;
+        const second = certainSecondResponse(node, adonis);
+        // Two in a row in one block is not a branch that forgot to return.
+        if (!second || second.parent?.parent === node.parent) return;
+        const line = ctx.sourceText.slice(0, second.start).split("\n").length;
+        ctx.report(
+          node.expression,
+          `This response is sent without a \`return\`, so the handler carries on past it, does the work below, and answers again on line ${line}. If this branch was refusing the request, the refused work still runs.`,
+        );
+      },
+    };
+  },
 });

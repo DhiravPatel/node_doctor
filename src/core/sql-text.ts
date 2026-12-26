@@ -9,7 +9,7 @@
 import type { AstNode } from "./types.ts";
 import type { Binding } from "./scope.ts";
 import { getCalleeName, getMethodName, getPropertyValue, isFunctionLike, hasInterpolation } from "./ast.ts";
-import { isRawRequestData, type PassedValue, type RequestDataContext } from "./request-data.ts";
+import { isNumberHere, isRawRequestData, type PassedValue, type RequestDataContext } from "./request-data.ts";
 import { collectDescendants, walk } from "./walk.ts";
 
 // Always-SQL Prisma raw sinks — no keyword heuristic needed.
@@ -345,8 +345,9 @@ const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: num
     case "BinaryExpression":
       return n.operator === "+" ? all([n.left, n.right]) : isNumeric(n);
     case "MemberExpression":
-      return isNumeric(n) || isConstantMember(n);
+      return isNumeric(n) || isConstantMember(n) || isNumberHere(n, ctx);
     case "Identifier": {
+      if (isNumberHere(n, ctx)) return true;
       const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
       if (isImportedConstant(n, binding)) return true;
       if (!binding || !["const", "let", "var", "param"].includes(binding.kind)) return false;
@@ -499,9 +500,26 @@ export const injectedPart = (call: AstNode, name: string, ctx: RequestDataContex
   if (!sql) return null;
   const pieces = textPieces(sql, call, ctx);
   if (pieces.length === 0 || !STATEMENT_RE.test(pieces.map(staticText).join(" "))) return null;
+  return rawPartOf(pieces, call, ctx, MAX_FRAGMENTS);
+};
+
+/** `sql` ← `where` ← `filters`: how many named fragments deep to look for the caller's text. */
+const MAX_FRAGMENTS = 2;
+
+const rawPartOf = (pieces: AstNode[], use: AstNode, ctx: RequestDataContext, fragments: number): AstNode | null => {
+  const inside: AstNode[] = [];
   for (const piece of pieces) {
     if (!hasInterpolation(piece) && piece.type !== "BinaryExpression") continue;
-    const found = interpolatedParts(piece).find((p) => !isInert(p, ctx, MAX_HOPS) && isRawRequestData(p, ctx, writesTo));
+    for (const part of interpolatedParts(piece)) {
+      if (isInert(part, ctx, MAX_HOPS)) continue;
+      if (isRawRequestData(part, ctx, writesTo)) return part;
+      if (part.type === "Identifier") inside.push(part);
+    }
+  }
+  // `where` as a whole is not the caller's text, but `where += "… IN (" + ids + ")"` joined some into it.
+  if (fragments === 0) return null;
+  for (const part of inside) {
+    const found = rawPartOf(textPieces(part, use, ctx), use, ctx, fragments - 1);
     if (found) return found;
   }
   return null;

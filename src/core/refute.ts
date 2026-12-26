@@ -45,9 +45,11 @@ export const findRefuted = <F extends Refutable>(
   for (const [filePath, own] of byFile) {
     const module = graph.modules.get(filePath)!;
     const wanted = new Set(own.map((f) => keyOf(f.node!)));
+    const starts = new Set(own.map((f) => f.node!.start));
     const nodes = new Map<string, AstNode>();
     walk(module.program, {
       enter: (n) => {
+        if (!starts.has(n.start)) return;
         const key = keyOf(n);
         if (wanted.has(key)) nodes.set(key, n);
       },

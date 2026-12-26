@@ -8,6 +8,7 @@ import {
 } from "../../core/ast.ts";
 import { getCalleeName } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
+import { writesTo } from "../../core/sql-text.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -130,13 +131,24 @@ const isFieldOfFetchedRecord = (n: AstNode, ctx: DiagnosticContext): boolean => 
   );
 };
 
+/** Everything a `let` or `var` is ever given, or null when one of those is not a plain expression. */
+const plainValues = (id: AstNode, ctx: DiagnosticContext): AstNode[] | null => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  if (binding?.kind !== "let" && binding?.kind !== "var") return null;
+  const writes = writesTo(binding, ctx);
+  const isPlain = (w: AstNode): boolean =>
+    (w.parent?.type === "VariableDeclarator" && w.parent.init === w) ||
+    (w.parent?.type === "AssignmentExpression" && w.parent.operator === "=" && w.parent.right === w && w.parent.left.type === "Identifier");
+  return writes.length > 0 && writes.every(isPlain) ? writes : null;
+};
+
 /**
  * Can the caller steer this destination? Branches of `??`/`||`/`?:` are judged
  * separately, and a `const` is followed to its initializer, so
  * `getSafeRedirectUrl(state.returnTo) ?? getInstalledAppPath(config)` and
  * `const back = \`/admin/credentials/${id}\`` are both recognized as safe.
  */
-const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
+export const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
   if (!n) return false;
   if (n.type === "ParenthesizedExpression") return isSteerable(n.expression, ctx, hops);
   if (isSanitizerCall(n) || isFieldOfFetchedRecord(n, ctx)) return false;
@@ -156,6 +168,8 @@ const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops
   if (n.type === "Identifier" && hops > 0) {
     const init = constInitializer(ctx.scope.resolveIdentifier(n));
     if (init) return isSteerable(init, ctx, hops - 1);
+    const assigned = plainValues(n, ctx);
+    if (assigned) return assigned.some((value) => isSteerable(value, ctx, hops - 1));
   }
   return looksCallerControlled(n, ctx.taintedBindings);
 };
