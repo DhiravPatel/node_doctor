@@ -22,7 +22,8 @@
 import type { AstNode } from "./types.ts";
 import type { ScopeResolver } from "./scope.ts";
 import { walk, findDescendant } from "./walk.ts";
-import { getMethodName, getReceiverName, getStaticStringValue, isFunctionLike, findAncestor } from "./ast.ts";
+import { getMethodName, getReceiverName, getStaticStringValue, isFunctionLike, findAncestor, unwrapChain } from "./ast.ts";
+import { importedName } from "./import-source.ts";
 
 /** Router/app method names that register a request handler. */
 const HTTP_METHODS = new Set([
@@ -142,9 +143,12 @@ const ITERATION_METHODS = new Set(["map", "filter", "forEach", "reduce", "flatMa
  * `cache.get(key, loader)` and sqlite's `db.all("SELECT …", cb)`. A callback
  * genuinely inside a handler is still found, through its enclosing function.
  */
-const isRouteRegistration = (call: AstNode): boolean => {
+const isRouteRegistration = (call: AstNode, scope: ScopeResolver): boolean => {
   const receiver = getReceiverName(call);
   if (receiver !== null && NON_ROUTER_RECEIVER.test(receiver.split(".").pop() ?? "")) return false;
+  // `const fetcher = require("request")`: a client by another name.
+  const module = importedName(unwrapChain(call.callee as AstNode)?.object as AstNode | undefined, scope)?.module;
+  if (module && NON_ROUTER_RECEIVER.test(module)) return false;
   // A route path never contains whitespace or a scheme; SQL and URLs do.
   const first = getStaticStringValue(((call.arguments as AstNode[]) ?? [])[0]);
   return first === null || !/\s|:\/\//.test(first);
@@ -413,7 +417,7 @@ export const collectRequestHandlers = (program: AstNode, scope: ScopeResolver): 
       if (node.type === "CallExpression") {
         const method = getMethodName(node);
         if (method && HTTP_METHODS.has(method)) {
-          if (isRouteRegistration(node)) {
+          if (isRouteRegistration(node, scope)) {
             for (const arg of (node.arguments as AstNode[]) ?? []) handlersFromArg(arg, scope, handlers);
           }
         } else if (method === "route") {

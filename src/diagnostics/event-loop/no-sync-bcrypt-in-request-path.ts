@@ -3,8 +3,8 @@ import { getMethodName, getReceiverName } from "../../core/ast.ts";
 import { isOnRequestPath } from "../../core/request-path.ts";
 
 /**
- * Synchronous bcrypt (`hashSync` / `compareSync` / `genSaltSync`) on a request
- * path.
+ * Synchronous bcrypt (`hashSync` / `compareSync`) on a request path. Not
+ * `genSaltSync`: it only draws sixteen random bytes, and the cost is in the hash.
  *
  * Why it matters: bcrypt is a deliberately slow, CPU-bound KDF — that slowness is
  * the security property. The synchronous variants run that work inline on the
@@ -18,7 +18,7 @@ import { isOnRequestPath } from "../../core/request-path.ts";
  */
 
 /** Distinctive bcrypt synchronous method names. */
-const SYNC_METHODS = new Set(["hashSync", "compareSync", "genSaltSync"]);
+const SYNC_METHODS = new Set(["hashSync", "compareSync"]);
 /** Names distinctive enough to flag even without a `bcrypt`-shaped receiver. */
 const BARE_OK = new Set(["hashSync", "compareSync"]);
 

@@ -1,8 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { findEnclosingFunction, getMethodName, isFunctionLike } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
 import { isTestFile } from "../../core/test-file.ts";
+import { constInitializer } from "../../core/scope.ts";
 import type { Binding } from "../../core/scope.ts";
 
 /**
@@ -219,6 +220,22 @@ const truncatesToDatePart = (isoCall: AstNode): boolean => {
   return false;
 };
 
+const DAY_MS = 86_400_000;
+
+/** `7 * 86400000`, `weeks * 7 * DAY_MS`: a whole number of days, whatever the names in it hold. */
+const isWholeDays = (node: AstNode, scope: DiagnosticContext["scope"]): boolean => {
+  let fixed = 1;
+  const read = (n: AstNode): void => {
+    const held = n.type === "Identifier" ? constInitializer(scope.resolveIdentifier(n)) : n;
+    if (held?.type === "BinaryExpression" && held.operator === "*") {
+      read(held.left);
+      read(held.right);
+    } else fixed *= held ? (literalNumber(held) ?? 1) : 1;
+  };
+  read(node);
+  return fixed !== 0 && fixed % DAY_MS === 0;
+};
+
 export const noLocalDateAsIsoDatestring = defineDiagnostic({
   id: "no-local-date-as-iso-datestring",
   title: "Local-midnight Date rendered as a UTC calendar date, giving the previous day",
@@ -270,33 +287,48 @@ export const noLocalDateAsIsoDatestring = defineDiagnostic({
      * it again? Moving the DAY afterwards keeps it at midnight. The reset has to sit in
      * a block around the read, or it may not have run.
      */
-    const zeroedBefore = (binding: Binding, read: AstNode): boolean => {
+    const zeroedBefore = (binding: Binding, read: AstNode, hops: number): boolean => {
       const all = writes!.get(binding) ?? [];
       const fn = findEnclosingFunction(read);
       const reset = all.findLast((w) => {
-        if (!w.midnight || w.node.type !== "CallExpression" || w.node.start > read.start) return false;
-        if (w.node.parent?.type !== "ExpressionStatement" || findEnclosingFunction(w.node) !== fn) return false;
-        const block = w.node.parent.parent as AstNode;
+        if (w.node.start > read.start || findEnclosingFunction(w.node) !== fn) return false;
+        // `const monday = new Date(today)` starts where `today` stands.
+        const isCopy = w.node.type === "VariableDeclarator" && w.node.init && !w.midnight && isLocalMidnight(w.node.init as AstNode, hops);
+        if (!isCopy && (!w.midnight || w.node.type !== "CallExpression" || w.node.parent?.type !== "ExpressionStatement")) return false;
+        const block = w.node.parent!.parent as AstNode;
         for (let n: AstNode | null | undefined = read; n; n = n.parent) if (n === block) return true;
         return false;
       });
       if (!reset) return false;
       return !all.some((w) => {
-        if (w.midnight || w.node.start < reset.node.start) return false;
+        if (w === reset || w.midnight || w.node.start < reset.node.start) return false;
         return !/^set(?:UTC)?(?:Date|Month|FullYear)$/.test(getMethodName(w.node) ?? "");
       });
     };
 
+    /** The date that `new Date(…)` copies: `today`, `today.getTime()`, or either moved by whole days. */
+    const midnightCopied = (raw: AstNode): AstNode | null => {
+      if (raw.type === "BinaryExpression" && (raw.operator === "+" || raw.operator === "-")) {
+        return isWholeDays(raw.right, ctx.scope) && raw.left.type === "CallExpression" ? midnightCopied(raw.left) : null;
+      }
+      if (raw.type === "CallExpression") return getMethodName(raw) === "getTime" ? receiverIdentifier(raw) : null;
+      return raw.type === "Identifier" ? raw : null;
+    };
+
     /** Is this expression provably a date at local midnight? */
-    const isLocalMidnight = (node: AstNode | null | undefined): boolean => {
+    const isLocalMidnight = (node: AstNode | null | undefined, hops = 4): boolean => {
       // A shadowed `Date` is not the built-in.
-      if (!node || ctx.scope.getBinding("Date", node)) return false;
+      if (!node || hops === 0 || ctx.scope.getBinding("Date", node)) return false;
       if (isLocalMidnightConstruction(node)) return true;
+      if (node.type === "NewExpression" && node.callee?.name === "Date" && node.arguments.length === 1) {
+        const from = midnightCopied(node.arguments[0] as AstNode);
+        return from !== null && isLocalMidnight(from, hops - 1);
+      }
       if (node.type !== "Identifier") return false;
       const binding = ctx.scope.resolveIdentifier(node);
       if (!binding) return false;
       writes ??= collectWrites();
-      if (zeroedBefore(binding, node)) return true;
+      if (zeroedBefore(binding, node, hops - 1)) return true;
       // A parameter, or one name of a destructuring, is whatever the caller passed.
       if (binding.declNode.parent?.type !== "VariableDeclarator" || binding.declNode.parent.id !== binding.declNode) return false;
       const all = writes.get(binding) ?? [];

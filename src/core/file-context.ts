@@ -216,6 +216,9 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
     "require-pagination-limit",
     "secret-in-env-fallback",
     "no-substring-host-check",
+    // One small body or one short line, written by the test itself.
+    "no-large-json-parse-in-request-path",
+    "no-chunk-string-concat",
     // A mock is `async` because the thing it stands in for is. Measured: 3,835
     // of 4,937 corpus findings were test callbacks and fixtures.
     "no-dead-async",
@@ -228,7 +231,7 @@ const RELAXED_IN_CONTEXT: Record<FileContext, ReadonlySet<string>> = {
   // A rejected promise in a tab logs an error; it does not take a process down.
   // An `async` click handler that never awaits is a style remark about a UI, and the
   // page works the same without it. Measured: 65 of 100 corpus findings were these.
-  browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife", "no-dead-async"]),
+  browser: new Set([...SERVER_PROCESS_RULES, "no-missing-catch-on-async-iife", "no-dead-async", "no-uncleared-module-interval"]),
   source: new Set<string>(),
 };
 

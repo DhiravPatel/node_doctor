@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { staticMemberPath } from "../../core/ast.ts";
+import { findDescendant } from "../../core/walk.ts";
 import { isReferenceName } from "../../core/secret-patterns.ts";
 
 /**
@@ -41,6 +42,18 @@ export const envSecretFallback = (node: AstNode): { name: string; value: string 
 /** Is the fallback a working key, rather than something too short or an announced placeholder? */
 export const isWorkingFallback = (value: string): boolean => value.length >= 8 && !PLACEHOLDER_RE.test(value.trim());
 
+/**
+ * `if (isProduction && config.secret === "dev-secret-123") throw …`: the app refuses to
+ * start with the fallback, so it does fail loudly.
+ */
+const isRefusedAtStartup = (fallback: string, program: AstNode): boolean =>
+  findDescendant(program, (n) => {
+    if (n.type !== "IfStatement") return false;
+    const compares = findDescendant(n.test, (t) => t.type === "BinaryExpression" && /^===?$/.test(t.operator) && [t.left, t.right].some((side: AstNode) => side.type === "Literal" && side.value === fallback));
+    const last = n.consequent.type === "BlockStatement" ? (n.consequent.body as AstNode[]).at(-1) : n.consequent;
+    return compares !== null && (last?.type === "ThrowStatement" || (last?.type === "ExpressionStatement" && staticMemberPath(last.expression?.callee) === "process.exit"));
+  }) !== null;
+
 export const secretInEnvFallback = defineDiagnostic({
   id: "secret-in-env-fallback",
   title: "Secret env var with a hardcoded fallback",
@@ -52,7 +65,7 @@ export const secretInEnvFallback = defineDiagnostic({
   create: (ctx) => ({
     LogicalExpression: (node) => {
       const fallback = envSecretFallback(node);
-      if (!fallback || !isWorkingFallback(fallback.value)) return;
+      if (!fallback || !isWorkingFallback(fallback.value) || isRefusedAtStartup(fallback.value, ctx.program)) return;
 
       ctx.report(
         node,

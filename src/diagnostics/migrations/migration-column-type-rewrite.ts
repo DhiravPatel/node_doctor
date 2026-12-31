@@ -8,6 +8,7 @@ import {
   normalizeIdentifier,
   positionOf,
   splitStatements,
+  type SqlUnit,
 } from "./context.ts";
 
 /**
@@ -87,6 +88,18 @@ const ALTER_TABLE_RE = /\bALTER\s+TABLE\s+(?:ONLY\s+)?(?:IF\s+EXISTS\s+)?([^\s(;
 const ALTER_TYPE_RE =
   /\bALTER\s+(?:COLUMN\s+)?("(?:[^"]|"")*"|[A-Za-z_][\w$]*)\s+(?:SET\s+DATA\s+)?TYPE\s+([A-Za-z][\w ]*?)\s*(?:\(|USING\b|COLLATE\b|,|;|$)/i;
 
+const ADDED_COLUMN_RE = /\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?("(?:[^"]|"")*"|[A-Za-z_][\w$]*)\s+([A-Za-z]\w*(?: precision)?)/gi;
+
+/** Did this migration add the column, with this very type, before `offset`? */
+const addedWithType = (units: readonly SqlUnit[], table: string, column: string, type: string, offset: number): boolean =>
+  units.some((unit) =>
+    splitStatements(unit.text).some((stmt) => {
+      const alter = ALTER_TABLE_RE.exec(stmt.text);
+      if (!alter || unit.base + stmt.start >= offset || normalizeIdentifier(alter[1] ?? "") !== table) return false;
+      return [...stmt.text.matchAll(ADDED_COLUMN_RE)].some((m) => normalizeIdentifier(m[1]!) === column && m[2]!.toLowerCase() === type);
+    }),
+  );
+
 export const migrationColumnTypeRewrite = defineTextDiagnostic({
   id: "migration-column-type-rewrite",
   title: "Column type change that rewrites the table under an exclusive lock",
@@ -121,6 +134,10 @@ export const migrationColumnTypeRewrite = defineTextDiagnostic({
         // A target carrying a modifier — `varchar(100)`, `numeric(12,2)` — is
         // free or not depending on the CURRENT type, which is not in this file.
         if (!ALWAYS_REWRITES.has(target)) continue;
+
+        // `ADD COLUMN IF NOT EXISTS n smallint;` above it: the column has the type already.
+        const column = normalizeIdentifier(change[1] ?? "");
+        if (addedWithType(file.units, table, column, target, abs(0))) continue;
 
         const at = positionOf(file.lineStarts, abs(change.index));
         ctx.report({

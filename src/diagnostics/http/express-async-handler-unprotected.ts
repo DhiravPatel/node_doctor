@@ -117,10 +117,9 @@ export const expressAsyncHandlerUnprotected = defineDiagnostic({
   tags: ["async", "express", "lifecycle"],
   recommendation:
     "Wrap the handler (`asyncHandler(fn)` / express-async-errors), or add a `try/catch` that calls `next(error)`, or upgrade to Express 5. A rejection after the first `await` otherwise escapes Express 4 error handling and the request hangs.",
-  // Only a named handler has a second look: an inline one is seen with its route.
+  // An inline handler is seen with its route; a named one needs a route that uses it.
   refute: (fn, { module, graph }) => {
-    if (!hasName(fn)) return false;
-    if (!bareHandlersOf(graph).has(fn)) return true;
+    if (hasName(fn) && !bareHandlersOf(graph).has(fn)) return true;
     const rejections = rejectionsIn(graph);
     // An `async` function turns what it throws into a rejection too, and so what a helper throws.
     const throws = (call: AstNode): boolean => {

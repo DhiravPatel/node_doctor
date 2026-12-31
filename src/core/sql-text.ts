@@ -601,6 +601,26 @@ export type InjectedPart = Text;
 
 /** The caller's own text, joined into a statement that this call runs. Parts in `seen` were reported already. */
 export const injectedPart = (call: AstNode, name: string, ctx: RequestDataContext, seen: ReadonlySet<AstNode> = NOTHING_SEEN): InjectedPart | null => {
+  const found = partJoinedInto(call, name, ctx, seen);
+  return found && neverRuns(call) ? null : found;
+};
+
+/** Does a plain `return` or `throw` stand before this node in one of the blocks around it? */
+export const neverRuns = (node: AstNode): boolean => {
+  for (let n = node, by = node.parent; by; n = by, by = by.parent) {
+    if (by.type === "BlockStatement") {
+      for (const s of by.body as AstNode[]) {
+        if (s === n) break;
+        if (s.type === "ReturnStatement" || s.type === "ThrowStatement") return n.type !== "FunctionDeclaration";
+      }
+    }
+    // A function declared above the `return` runs when it is called.
+    if (by.type === "FunctionDeclaration") return false;
+  }
+  return false;
+};
+
+const partJoinedInto = (call: AstNode, name: string, ctx: RequestDataContext, seen: ReadonlySet<AstNode>): InjectedPart | null => {
   if (isRawFragment(call, name)) {
     const text = { node: call.arguments[0] as AstNode, ctx };
     return rawPartOf(piecesOf(text, call), call, seen, MAX_FRAGMENTS) ?? (isRawRequestData(text.node, ctx, writesTo) && !TYPEORM_FRAGMENTS.has(name) && !seen.has(text.node) ? text : null);
@@ -685,7 +705,7 @@ const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fra
       let clean = asked.get(ctx);
       if (!clean) asked.set(ctx, (clean = new Map()));
       if ((clean.get(part) ?? -1) >= fragments) continue;
-      if (isInert(part, ctx, MAX_HOPS)) continue;
+      if (isInert(part, ctx, MAX_HOPS) || isPagedBy(part, node, ctx)) continue;
       const inside = fragments > 0 ? fragmentPieces(part, use, ctx) : [];
       const isFragment = inside.length > 1 || isListJoin(part) || inside.some((p) => p.node !== part && SQL_PIECE_RE.test(staticText(p.node)));
       const deeper = isFragment ? rawPartOf(inside, use, NOTHING_SEEN, fragments - 1, isListJoin(part), asked) : null;
@@ -703,6 +723,33 @@ const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fra
 /** Parts already found to hold nothing of the caller's, with how deep the search went, for one query. */
 type Asked = Map<RequestDataContext, Map<AstNode, number>>;
 const NOTHING_SEEN: ReadonlySet<AstNode> = new Set();
+
+/** The text and the values of a template or concatenation, in order. */
+const inOrder = (n: AstNode): (string | AstNode)[] => {
+  if (n.type === "TemplateLiteral") return (n.quasis as AstNode[]).flatMap((q, i) => [String(q.value?.cooked ?? ""), ...(n.expressions[i] ? [n.expressions[i] as AstNode] : [])]);
+  if (n.type === "BinaryExpression" && n.operator === "+") return [...inOrder(n.left), ...inOrder(n.right)];
+  return [n.type === "Literal" ? String(n.value) : n];
+};
+
+/**
+ * The second half of `LIMIT ${start},${size}` where `start = page * size`. Text in `size`
+ * makes `start` NaN, which stands first and which no database reads as a number, so the
+ * statement is refused as a whole. In `LIMIT ${size} OFFSET ${start}` the text comes first.
+ */
+const isPagedBy = (part: AstNode, joined: AstNode, ctx: RequestDataContext): boolean => {
+  if (part.type !== "Identifier") return false;
+  const pieces = inOrder(joined);
+  const at = pieces.indexOf(part);
+  const [before, start, comma] = pieces.slice(Math.max(0, at - 3), at);
+  if (at < 3 || typeof before !== "string" || !/\blimit\s*$/i.test(before) || typeof comma !== "string" || comma.trim() !== ",") return false;
+  const size = ctx.scope.resolveIdentifier(part);
+  const multiplies = (n: AstNode): boolean =>
+    n.type === "BinaryExpression" && n.operator === "*" && [n.left, n.right].some((x: AstNode) => x.type === "Identifier" && ctx.scope.resolveIdentifier(x) === size);
+  const from = typeof start === "object" && start.type === "Identifier" ? ctx.scope.resolveIdentifier(start) : null;
+  if (!from) return typeof start === "object" && multiplies(start);
+  const writes = writesTo(from, ctx);
+  return writes.some(multiplies) && writes.every((w) => multiplies(w) || w.type === "Literal");
+};
 
 /** What a named fragment, or a list joined into one, is made of. */
 const fragmentPieces = (part: AstNode, use: AstNode, ctx: RequestDataContext): Text[] => {

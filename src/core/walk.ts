@@ -52,20 +52,19 @@ export const attachParents = (root: AstNode): void => {
 };
 
 /**
- * Every node of one file, in the order `walk` enters them. Dozens of rules each go
- * through the whole file in turn, so the list is made once and read again. Only the
- * latest file is kept: files are analyzed one after the other, and a list per file
- * would hold the whole project in memory twice.
+ * Every node of a file, in the order `walk` enters them. Dozens of rules each go through
+ * the whole file, and the project-wide steps go back to files listed long before, so the
+ * list is made once. It is dropped together with the tree it belongs to.
  */
-let listedProgram: AstNode | null = null;
-let listedNodes: readonly AstNode[] = [];
+const listed = new WeakMap<AstNode, readonly AstNode[]>();
 
 const nodesOfProgram = (program: AstNode): readonly AstNode[] => {
-  if (program === listedProgram) return listedNodes;
-  const nodes: AstNode[] = [];
-  walkTree(program, { enter: (node) => nodes.push(node) });
-  listedProgram = program;
-  listedNodes = nodes;
+  let nodes = listed.get(program);
+  if (!nodes) {
+    const found: AstNode[] = [];
+    walkTree(program, { enter: (node) => found.push(node) });
+    listed.set(program, (nodes = found));
+  }
   return nodes;
 };
 

@@ -1,9 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, getObjectProperty, getReceiverName, unwrapChain } from "../../core/ast.ts";
-import { constInitializer } from "../../core/scope.ts";
+import { getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { constInitializer, destructuredMember } from "../../core/scope.ts";
 import { DB_RECEIVER_HINTS } from "../../core/signals.ts";
-import { findDescendant } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * A Prisma-style `findMany({...})` with no `take`/`limit` — an unbounded result
@@ -80,7 +80,8 @@ const FOREIGN_KEY_RE = /^(?:[a-z][A-Za-z0-9]*(?:Id|Uid|Uuid|UUID)|[a-z][a-z0-9]*
  * app type, a feature flag, or a role spans the whole table, not one account.
  */
 const CATEGORY_KEY_RE =
-  /(?:app|feature|role|permission|type|kind|category|plan|provider|country|region|locale|language|currency|status|tag)(?:_?(?:id|uid|uuid))$/i;
+  // An event type (`eventTypeId`) is a thing one person made, not a kind of thing.
+  /(?:app|feature|role|permission|(?<!event_?)type|kind|category|plan|provider|country|region|locale|language|currency|status|tag)(?:_?(?:id|uid|uuid))$/i;
 
 const unwrap = (n: AstNode): AstNode =>
   n.type === "TSNonNullExpression" || n.type === "TSAsExpression" || n.type === "TSSatisfiesExpression"
@@ -115,8 +116,8 @@ const CATEGORY_RELATION_RE = /^(?:app|feature|role|permission|type|kind|category
  * two: `eventType: { teamId }` selects every booking of every event type of a team,
  * and those multiply.
  */
-const scopedToOneOwner = (where: AstNode): boolean =>
-  hasOwnerKey(where) ||
+const scopedToOneOwner = (where: AstNode, model: string): boolean =>
+  hasOwnerKey(where, model) ||
   (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
     if (name === null || CATEGORY_KEY_RE.test(name) || CATEGORY_RELATION_RE.test(name)) return false;
@@ -146,11 +147,18 @@ const isFewValues = (value: AstNode): boolean => {
   return v.type === "ObjectExpression" && isWrittenOutList(getObjectProperty(v, "in")?.value as AstNode | undefined);
 };
 
+/** `rolePermission` by `roleId`: the parts of one role, where `user` by `roleId` is everyone who has it. */
+const isPartOf = (model: string, key: string): boolean => {
+  const noun = key.replace(/_?(?:id|uid|uuid)$/i, "");
+  const last = model.split(".").pop() ?? "";
+  return last.length > noun.length && last.startsWith(noun) && /[A-Z_]/.test(last[noun.length]!);
+};
+
 /** `userId: user.id`: a foreign key to an owner, with a concrete value. */
-const hasOwnerKey = (where: AstNode): boolean =>
+const hasOwnerKey = (where: AstNode, model = ""): boolean =>
   (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
-    return name !== null && FOREIGN_KEY_RE.test(name) && !CATEGORY_KEY_RE.test(name) && (isScalarValue(p.value as AstNode) || isFewValues(p.value as AstNode));
+    return name !== null && FOREIGN_KEY_RE.test(name) && (!CATEGORY_KEY_RE.test(name) || isPartOf(model, name)) && (isScalarValue(p.value as AstNode) || isFewValues(p.value as AstNode));
   });
 
 /** `{ id: teamId }`: exactly one parent row, by a concrete value. */
@@ -164,7 +172,7 @@ const selectsOneRow = (relation: AstNode, relationName = ""): boolean =>
 /** Is this filter limited by its own terms? An `OR` is when every branch is, an `AND` when any is. */
 const isBoundedFilter = (filter: AstNode | null | undefined, model: string): boolean => {
   if (filter?.type !== "ObjectExpression") return false;
-  if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter)) return true;
+  if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter, model)) return true;
   // `...(id ? { id } : { userId })`: whichever is spread in, it limits the rows.
   const spreads = (filter.properties as AstNode[]).filter((p) => p.type === "SpreadElement").map((p) => unwrap(p.argument as AstNode));
   if (spreads.some((s) => s.type === "ConditionalExpression" && isBoundedFilter(unwrap(s.consequent), model) && isBoundedFilter(unwrap(s.alternate), model))) return true;
@@ -200,11 +208,47 @@ const isOwnStaticMethod = (call: AstNode, ctx: DiagnosticContext): boolean => {
 };
 
 /** The filter itself, or the object a `const where = { … }` holds. */
-const resolveFilter = (raw: AstNode | null | undefined, ctx: DiagnosticContext): AstNode | null => {
+const resolveFilter = (raw: AstNode | null | undefined, ctx: Pick<DiagnosticContext, "scope">): AstNode | null => {
   if (!raw) return null;
   const node = unwrap(raw);
   const init = node.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(node)) : null;
   return init ? unwrap(init) : node;
+};
+
+/** `where.id = id;` as the property it adds, when it is written to the variable `id` names. */
+const addedProperty = (statement: AstNode, name: string): AstNode | null => {
+  const set = statement.type === "ExpressionStatement" ? unwrap(statement.expression as AstNode) : null;
+  if (set?.type !== "AssignmentExpression" || set.operator !== "=" || set.left.type !== "MemberExpression" || set.left.computed) return null;
+  const on = unwrap(set.left.object as AstNode);
+  return on.type === "Identifier" && on.name === name ? { type: "Property", computed: false, key: set.left.property, value: set.right, start: set.start, end: set.end } : null;
+};
+
+/**
+ * `const where = {}; if (id) where.id = id; else where.slug = slug;`: bounded when what is
+ * always added bounds it, counting an `if` only when each of its branches does.
+ */
+const isBoundedByAdding = (statements: AstNode[], name: string, model: string): boolean => {
+  const added = statements.map((s) => addedProperty(s, name)).filter((p): p is AstNode => p !== null);
+  if (added.length > 0 && isBoundedFilter({ type: "ObjectExpression", properties: added, start: 0, end: 0 }, model)) return true;
+  const inside = (s: AstNode): AstNode[] => (s.type === "BlockStatement" ? (s.body as AstNode[]) : [s]);
+  return statements.some((s) => s.type === "IfStatement" && !!s.alternate && isBoundedByAdding(inside(s.consequent), name, model) && isBoundedByAdding(inside(s.alternate), name, model));
+};
+
+/** Is the filter bounded, written out or put together in steps before the query? */
+const isBoundedWhere = (raw: AstNode | null | undefined, query: AstNode, model: string, ctx: Pick<DiagnosticContext, "scope">): boolean => {
+  if (isBoundedFilter(resolveFilter(raw, ctx), model)) return true;
+  const id = raw && unwrap(raw);
+  const declared = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id)?.declNode.parent?.parent : null;
+  if (declared?.type !== "VariableDeclaration" || declared.parent?.type !== "BlockStatement") return false;
+  const steps = (declared.parent.body as AstNode[]).filter((s) => s.start > declared.start && s.end < query.start);
+  return isBoundedByAdding(steps, id!.name, model);
+};
+
+/** What each `return` of a function gives back, or null when one gives nothing. */
+const returnedBy = (fn: AstNode): AstNode[] | null => {
+  if (fn.body?.type !== "BlockStatement") return fn.body ? [fn.body as AstNode] : null;
+  const results = collectDescendants(fn.body as AstNode, (n) => n.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null);
+  return results.length > 0 && results.every(Boolean) ? (results as AstNode[]) : null;
 };
 
 export const requirePaginationLimit = defineDiagnostic({
@@ -216,6 +260,23 @@ export const requirePaginationLimit = defineDiagnostic({
   requires: ["prisma"],
   recommendation:
     "Always pass a `take` (or SQL `LIMIT`) and paginate with a cursor/offset. An unbounded `findMany` grows with the table and eventually drains the pool, the heap, and the event loop.",
+  // `const where = await this.filterFor(userId)`: bounded when everything that helper returns is.
+  refute: (node, { module, graph }) => {
+    const raw = getObjectProperty((node.arguments as AstNode[])[0]!, "where")?.value as AstNode | undefined;
+    const id = raw && unwrap(raw);
+    const binding = id?.type === "Identifier" ? module.scope.resolveIdentifier(id) : null;
+    const taken = destructuredMember(binding);
+    const from = taken?.object ?? constInitializer(binding) ?? (id?.type === "CallExpression" || id?.type === "AwaitExpression" ? id : null);
+    const call = from?.type === "AwaitExpression" ? (from.argument as AstNode) : from;
+    const found = call?.type === "CallExpression" ? graph.resolveCall(call, module.filePath) : null;
+    const returned = found && returnedBy(found.fn);
+    if (!returned) return false;
+    return returned.every((result) => {
+      const whole = resolveFilter(result, found.module);
+      const part = taken && whole ? (whole.type === "ObjectExpression" ? (getObjectProperty(whole, taken.key)?.value as AstNode | undefined) : null) : result;
+      return isBoundedWhere(part, result, getReceiverName(node) ?? "", found.module);
+    });
+  },
   create: (ctx) => ({
     CallExpression: (node) => {
       if (getMethodName(node) !== "findMany") return;
@@ -230,7 +291,7 @@ export const requirePaginationLimit = defineDiagnostic({
       // A `take`/`limit` anywhere in the options means it is already bounded.
       if (findDescendant(arg0, isBoundProp) !== null) return;
       if (isOwnMethod(arg0) || isOwnStaticMethod(node, ctx)) return;
-      if (isBoundedFilter(resolveFilter(getObjectProperty(arg0, "where")?.value as AstNode | undefined, ctx), receiver)) return;
+      if (isBoundedWhere(getObjectProperty(arg0, "where")?.value as AstNode | undefined, node, receiver, ctx)) return;
 
       ctx.report(
         node,

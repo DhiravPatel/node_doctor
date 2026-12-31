@@ -2,7 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { isClosedType, type TypeFile } from "../../core/closed-type.ts";
 import type { ProjectGraph } from "../../core/graph.ts";
-import { enclosingFunctionName, findEnclosingFunction, getCalleeName, isShortLivedAceCommand } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getCalleeName, getMethodName, isShortLivedAceCommand, REQUEST_ROOTS, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import type { ScopeResolver } from "../../core/scope.ts";
 import { isModuleScopePosition } from "../../core/request-path.ts";
@@ -40,6 +40,12 @@ import { collectDescendants } from "../../core/walk.ts";
  * `type SystemKey = (typeof SYSTEM_KEYS)[number]` in a constants file, or a
  * `Map<string, …>` that is only written with a parameter of such a type. The second
  * look follows it there. A type that some file casts request input to is not trusted.
+ *
+ * It also asks what the key is. Measured: 7 of the 8 last findings on 73 projects were
+ * keyed by something the business has a fixed number of (an outlet, a tenant, a server
+ * in the settings, a rate-limit budget named in the routes). So a finding needs a key
+ * that comes with use, such as a user, a token, a URL or anything off the request, or
+ * a name like `key` or `id` that says nothing about its size.
  */
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
@@ -108,6 +114,55 @@ const isSmallKey = (key: AstNode | null | undefined, scope: ScopeResolver, depth
   return isSmallKey(constInitializer(scope.getBinding(String(key.name), key)), scope, depth + 1);
 };
 
+/** Things there are more of the longer an app is used. */
+const GROWS_WITH_USE_RE =
+  /(?:^|_)(?:users?|uid|customers?|sessions?|tokens?|emails?|phone|mobile|ip|orders?|req|request|sockets?|conn|connection|messages?|jobs?|url|uri|query|search|visitor|guest|accounts?|members?|contacts?|leads?|uuid|nonce|devices?|clients?|invoice|payment|transaction|cart|chat|thread|products?|items?|posts?|articles?|sku|hash)(?=_|$)/;
+/** Names that do not say what they hold. */
+const SAYS_NOTHING_RE = /^(?:\w|_?(?:key|id|name|value|text|str|input|data|slug|path)|(?:cache|map|lookup|unique)_?key)$/i;
+
+const isOpenName = (name: string): boolean =>
+  SAYS_NOTHING_RE.test(name) || REQUEST_ROOTS.has(name) || GROWS_WITH_USE_RE.test(name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase());
+
+/** Calls that give back the text they were handed, or were called on. */
+const KEEPS_TEXT = new Set(["toString", "toLowerCase", "toUpperCase", "trim"]);
+
+/** Can this key take ever more values as the app is used? Yes, when nothing tells. */
+const growsWithUse = (raw: AstNode | null | undefined, scope: ScopeResolver, hops = 6): boolean => {
+  const n = unwrapChain(raw);
+  if (!n || hops === 0) return true;
+  const also = (part: AstNode): boolean => growsWithUse(part, scope, hops - 1);
+  switch (n.type) {
+    case "Literal":
+      return false;
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+      return also(n.expression);
+    case "TemplateLiteral":
+      return (n.expressions as AstNode[]).some(also);
+    case "BinaryExpression":
+    case "LogicalExpression":
+      return also(n.left) || also(n.right);
+    case "ConditionalExpression":
+      return also(n.consequent) || also(n.alternate);
+    case "CallExpression": {
+      if (getCalleeName(n) === "String" || getCalleeName(n) === "Number") return also((n.arguments as AstNode[])[0]!);
+      return !KEEPS_TEXT.has(getMethodName(n) ?? "") || n.callee?.type !== "MemberExpression" || also(n.callee.object);
+    }
+    case "MemberExpression": {
+      if (n.computed) return true;
+      let root = n as AstNode | null;
+      while (root?.type === "MemberExpression") root = unwrapChain(root.object as AstNode);
+      return (root?.type === "Identifier" && REQUEST_ROOTS.has(root.name)) || isOpenName(String(n.property?.name));
+    }
+    case "Identifier": {
+      const init = constInitializer(scope.resolveIdentifier(n));
+      return init ? also(init) : isOpenName(String(n.name));
+    }
+    default:
+      return true;
+  }
+};
+
 /** Every write that can add an entry nobody foresaw, by the name of the cache it writes to. */
 const openWrites = (file: { program: AstNode; scope: ScopeResolver }): Map<string, AstNode[]> => {
   const writes = new Map<string, AstNode[]>();
@@ -151,7 +206,11 @@ export const noUnboundedModuleCache = defineDiagnostic({
   recommendation:
     "Give the cache an eviction story: a TTL sweep (`setInterval(() => cache.clear(), ...)`), a bounded `LRUCache({ max })`, or a `WeakMap` that self-evicts. A write-only module-scope Map/Set grows without bound.",
   // The key's type may be declared in another file.
-  refute: (id, { module, graph }) => !!id.parent && hasClosedKeys(id.parent, openWrites(module).get(String(id.name)) ?? [], module, graph),
+  refute: (id, { module, graph }) => {
+    const writes = openWrites(module).get(String(id.name)) ?? [];
+    if (writes.length > 0 && !writes.some((call) => call.callee.property.name === "push" || growsWithUse(call.arguments[0], module.scope))) return true;
+    return !!id.parent && hasClosedKeys(id.parent, writes, module, graph);
+  },
   create: (ctx) => {
     const caches = new Map<string, AstNode>(); // name → id node of the declaration
 

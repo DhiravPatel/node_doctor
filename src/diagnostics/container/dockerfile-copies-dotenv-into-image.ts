@@ -1,5 +1,5 @@
 import { defineTextDiagnostic } from "../../core/text-scan.ts";
-import { DOCKERFILE_GLOBS, columnOf, isTemplated, parseDockerfile } from "./dockerfile.ts";
+import { DOCKERFILE_GLOBS, columnOf, isTemplated, parseDockerfile, parseStages } from "./dockerfile.ts";
 
 /**
  * A real dotenv file copied into an image layer.
@@ -95,7 +95,18 @@ export const dockerfileCopiesDotenvIntoImage = defineTextDiagnostic({
     const instructions = parseDockerfile(ctx.content);
     if (!instructions) return;
 
+    // `COPY --from=builder … .env` is reported where it is written. The copy into that
+    // builder is the same leak, and leaves with it.
+    const carriedOn = new Set(
+      instructions.flatMap((i) => {
+        const from = /^COPY$/.test(i.keyword) ? /(?:^|\s)--from=(\S+)/i.exec(i.args)?.[1] : undefined;
+        return from && operandsOf(i.args).slice(0, -1).some((source) => !isTemplated(source) && REAL_DOTENV_RE.test(basename(source))) ? [from.toLowerCase()] : [];
+      }),
+    );
+    const covered = new Set(parseStages(instructions).filter((s, i) => carriedOn.has(s.name ?? "") || carriedOn.has(String(i))).flatMap((s) => s.instructions));
+
     for (const instruction of instructions) {
+      if (covered.has(instruction)) continue;
       if (instruction.keyword !== "COPY" && instruction.keyword !== "ADD") continue;
 
       const operands = operandsOf(instruction.args);

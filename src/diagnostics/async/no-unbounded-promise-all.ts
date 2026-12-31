@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { declarationOf, isClosedType } from "../../core/closed-type.ts";
 import { isTransactionHandle } from "../../core/db-receiver.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
@@ -31,6 +31,7 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  *
  * ❌ const requests = ids.map((id) => axios.post(url, { id })); await Promise.all(requests);
  * ❌ await Promise.all(rows.map(loadOne));  // `loadOne` is read if it is in this file
+ * ❌ const jobs = []; ids.forEach((id) => jobs.push(db.row.delete({ id }))); await Promise.all(jobs);
  *
  * A helper written elsewhere in the project is read before it is blamed: an `async`
  * function that only builds a string opens nothing (`refute`, `core/local-work.ts`). So
@@ -40,6 +41,9 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * Queries on the connection of one transaction run one after another, so a stored list of
  * them opens nothing at once and is not reported.
  */
+
+/** Run by hand, by one person: a slow fan-out there harms nobody else. */
+const ONE_OFF_PATH = /(?:^|\/)(?:scripts?|commands)\//i;
 
 /** What the checks below read from a file, in either pass. */
 interface FileView extends Pick<DiagnosticContext, "program" | "scope"> {
@@ -107,8 +111,9 @@ const hasPageSizeOption = (options: AstNode | null | undefined): boolean =>
     (p) =>
       p.type === "Property" &&
       !p.computed &&
-      PAGE_SIZE_KEYS.has(String(p.key?.name ?? p.key?.value)) &&
-      !(p.value?.type === "Identifier" && p.value.name === "undefined"),
+      // `axios.get(url, { params: { limit: 10 } })`: the size has to be written out there.
+      ((p.key?.name === "params" && p.value?.type === "ObjectExpression" && (p.value.properties as AstNode[]).some((q) => q.type === "Property" && PAGE_SIZE_KEYS.has(String(q.key?.name ?? q.key?.value)) && typeof q.value?.value === "number")) ||
+        (PAGE_SIZE_KEYS.has(String(p.key?.name ?? p.key?.value)) && !(p.value?.type === "Identifier" && p.value.name === "undefined"))),
   );
 
 /** One page of rows: `.find(q).limit(n)`, `findMany({ take })`, `aggregate([…, { $limit }])`. */
@@ -184,6 +189,12 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: FileView, hop
     const init = hops > 0 ? heldValue(node, ctx) : null;
     return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node, ctx);
   }
+  // `res.data.items`, from a request that asked for ten.
+  if (node.type === "MemberExpression" && !node.computed) {
+    const root = rootOf(node);
+    const answer = root?.type === "Identifier" && hops > 0 ? heldValue(root, ctx) : null;
+    return answer?.type === "AwaitExpression" && isPageOfRows(answer);
+  }
   if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return false;
   const args = (node.arguments as AstNode[]) ?? [];
   const method = getMethodName(node);
@@ -258,8 +269,16 @@ const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolea
  * and `users.map(async (u) => ({ id: u.id }))` both call things, and settle
  * every element synchronously — there is nothing in flight to bound.
  */
-const producesWork = (mapper: AstNode, isLocal: IsLocal): boolean => {
+const producesWork = (mapper: AstNode, isLocal: IsLocal, ctx: FileView): boolean => {
   const body = (mapper.body ?? mapper) as AstNode;
+  // `const found = db.row.findMany(…); jobs.push(found);`, with `jobs` waited for later.
+  if (mapper.parent?.type === "CallExpression" && getMethodName(mapper.parent) === "forEach") {
+    const isStoredPromise = (n: AstNode): boolean => {
+      const made = getMethodName(n) === "push" && n.arguments[0]?.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n.arguments[0])) : null;
+      return made?.type === "CallExpression" && mayBePromise(made, isLocal);
+    };
+    if (findDescendant(body, (n) => n.type === "CallExpression" && isStoredPromise(n), isFunctionLike)) return true;
+  }
   const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
   if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || (n.argument?.type !== "ImportExpression" && !isLocal(n.argument)))) return true;
   if (body.type !== "BlockStatement") return mayBePromise(body, isLocal);
@@ -272,12 +291,29 @@ const producesWork = (mapper: AstNode, isLocal: IsLocal): boolean => {
   ).length > 0;
 };
 
+/** `const jobs = []; ids.forEach((id) => jobs.push(remove(id)));`: the `.forEach` call, when nothing else fills the list. */
+const filledByForEach = (list: AstNode, ctx: FileView): AstNode | null => {
+  const binding = ctx.scope.resolveIdentifier(list);
+  const init = constInitializer(binding);
+  if (init?.type !== "ArrayExpression" || (init.elements as unknown[]).length > 0) return null;
+  const fills = collectDescendants(
+    ctx.program,
+    (n) => n.type === "CallExpression" && GROWING_METHODS.has(getMethodName(n) ?? "") && n.callee?.object?.type === "Identifier" && ctx.scope.resolveIdentifier(n.callee.object) === binding,
+  );
+  const fn = fills.length === 1 && getMethodName(fills[0]!) === "push" ? findEnclosingFunction(fills[0]!) : null;
+  const call = fn?.parent;
+  return call?.type === "CallExpression" && call.arguments[0] === fn && getMethodName(call) === "forEach" ? call : null;
+};
+
 /** `Promise.all(xs.map(fn))`, or `const tasks = xs.map(fn); Promise.all(tasks)`: the `.map` call. */
 const mappedCollection = (node: AstNode, ctx: FileView): AstNode | null => {
   const callee = getCalleeName(node);
   if (!callee || !COMBINATORS.has(callee)) return null;
   let list = unwrapChain((node.arguments as AstNode[])[0]);
-  if (list?.type === "Identifier" && !growsLater(list, ctx)) list = unwrapChain(constInitializer(ctx.scope.resolveIdentifier(list)));
+  if (list?.type === "Identifier") {
+    if (growsLater(list, ctx)) return filledByForEach(list, ctx);
+    list = unwrapChain(constInitializer(ctx.scope.resolveIdentifier(list)));
+  }
   return list?.type === "CallExpression" && getMethodName(list) === "map" ? list : null;
 };
 
@@ -350,7 +386,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       if (!mapper) return settles(call, module) || onlyHoldsValues(call, isLocal, view);
       if (open.has(mapper)) return false;
       open.add(mapper);
-      const local = !producesWork(mapper, isLocal);
+      const local = !producesWork(mapper, isLocal, view);
       open.delete(mapper);
       return local;
     };
@@ -359,6 +395,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
   },
   create: (ctx) => ({
     CallExpression: (node) => {
+      if (ONE_OFF_PATH.test(ctx.normalizedFilePath)) return;
       const arg0 = mappedCollection(node, ctx);
       if (!arg0) return;
 
@@ -372,7 +409,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       if (!mapper) return;
 
       const isLocal: IsLocal = (call) => isLocalCall(call) || (unwrapChain(call)?.type === "CallExpression" && onlyHoldsValues(unwrapChain(call)!, isLocal, ctx));
-      if (!producesWork(mapper, isLocal)) return;
+      if (!producesWork(mapper, isLocal, ctx)) return;
 
       if (usesConcurrencyLimiter(mapper)) return;
       const isStored = unwrapChain((node.arguments as AstNode[])[0]) !== arg0;

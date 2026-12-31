@@ -529,9 +529,13 @@ const LICENCE_BANNERS: readonly RegExp[] = [
 ];
 /** UMD, in the spellings bundlers and hand-rolled libraries actually emit. */
 const UMD_PREAMBLES: readonly RegExp[] = [
+  // Closure Compiler output: nobody writes this name by hand.
+  /^\s*var \$jscomp\s*=/,
   /typeof\s+exports\s*===?\s*["']object["'][\s\S]{0,200}?typeof\s+define\s*===?\s*["']function["']/,
   /typeof\s+module\s*===?\s*["']object["']\s*&&\s*typeof\s+module\.exports\s*===?\s*["']object["']/,
   /typeof\s+define\s*===?\s*["']function["']\s*&&\s*define\.amd/,
+  // The same test as a minifier writes it, with the text first.
+  /["']function["']\s*===?\s*typeof\s+define\s*&&\s*define\.amd/,
 ];
 
 /**

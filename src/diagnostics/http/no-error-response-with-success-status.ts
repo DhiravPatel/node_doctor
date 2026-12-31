@@ -192,6 +192,9 @@ const fieldsOf = (object: AstNode): Field[] => {
 const consequences =
   "Every layer that reads the status instead of the body then agrees nothing went wrong: `res.ok` is true and axios resolves, so the client's error branch never runs; APM, load balancers and uptime checks record a success, so the endpoint shows a 100% success rate while it is failing and no alert fires; retry and circuit-breaker middleware treat 200 as terminal. The `success: false` in the body is read by none of them. Return 500 for an unexpected failure, or a 4xx the caller can act on.";
 
+/** A comment that gives the 200 as a choice. `// TODO: this should not be 200` does not. */
+const CHOSEN_200_RE = /\b(?:returned? (?:as|with)|answer(?:ed)? with|always|keep|deliberately|intentionally)\s+(?:a |an |http |status )*200\b|\b200\b[^.\n]*\b(?:on purpose|by design|deliberate(?:ly)?|intentional(?:ly)?)\b/i;
+
 export const noErrorResponseWithSuccessStatus = defineDiagnostic({
   id: "no-error-response-with-success-status",
   title: "Caught error returned to the client with a 2xx status",
@@ -316,7 +319,14 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
     // Webhook acknowledgements and OAuth callbacks return 2xx on purpose.
     const isDeliberate = (node: AstNode): boolean =>
-      DELIBERATE_2XX_CONTEXT.test(`${ctx.normalizedFilePath} ${functionNameAround(node)}`);
+      DELIBERATE_2XX_CONTEXT.test(`${ctx.normalizedFilePath} ${functionNameAround(node)}`) || isExplained(node);
+
+    /** `// Returned as 200 so the message reaches the UI`, in the catch and before the reply. */
+    const isExplained = (node: AstNode): boolean => {
+      const clause = findAncestor(node, (n) => n.type === "CatchClause");
+      const before = clause ? ctx.sourceText.slice(clause.start, node.start) : "";
+      return (before.match(/\/\/.*|\/\*[\s\S]*?\*\//g) ?? []).some((c) => CHOSEN_200_RE.test(c));
+    };
 
     /** Bodies filled in by assignment, reported together at the end of the file. */
     const filledIn: Array<{ node: AstNode; name: string; status: number }> = [];

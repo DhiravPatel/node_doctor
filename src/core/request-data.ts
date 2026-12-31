@@ -940,6 +940,9 @@ const isBlankDefault = (raw: AstNode): boolean => {
 const replacesWithOwn = (w: AstNode): boolean =>
   w.parent?.type === "AssignmentExpression" && w.parent.operator === "=" && w.parent.right === w && !isBlankDefault(w);
 
+/** `where += other`: whatever `other` is, what `where` held is still in it. */
+const isAppended = (w: AstNode): boolean => w.parent?.type === "AssignmentExpression" && w.parent.operator === "+=" && w.parent.right === w;
+
 /**
  * `if (hold > 0) id = hold;`: the test is about `hold`, and when it fails `id` still has
  * what it had. `if (id === "x") id = other` is different, because there `id` was looked at.
@@ -1028,6 +1031,7 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
   const deeper: Search = { ...s, hops: s.hops - 1 };
 
   let holds: Holds | null = null;
+  let doubt = false;
   if (isPart) holds = RAW;
   else if (isParam) holds = judgeParameter(binding, path, deeper);
   // Another write may be the sanitised value, so every one has to be raw or a plain default.
@@ -1038,9 +1042,14 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
       if (!touches(at, path) || (isPart && at.length === 0)) continue;
       let value = at.length <= path.length ? judgeWrite(w, binding, path.slice(at.length), deeper) : judge(w, [], deeper);
       if (value === PLAIN && holds !== null && replacesWithOwn(w) && !isTakenOnlySometimes(w, deeper)) value = UNKNOWN;
+      if (value === UNKNOWN && isAppended(w)) {
+        doubt = true;
+        continue;
+      }
       holds = holds === null || value === UNKNOWN || value > holds ? value : holds;
       if (value === UNKNOWN) break;
     }
+    if (doubt && holds !== RAW) holds = UNKNOWN;
   }
   const indirect = holds !== null && holds > UNKNOWN ? indirectTo(binding, ctx, s.writesTo) : undefined;
   if (indirect?.cleaned || indirect?.writes.some((w) => touches(w.path, path) && judge(w.value, path.slice(w.path.length), deeper) < SAME)) holds = UNKNOWN;

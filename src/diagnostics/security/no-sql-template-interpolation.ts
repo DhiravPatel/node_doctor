@@ -7,6 +7,7 @@ import { getMethodName, hasInterpolation, isStringConcatWithVariable, looksCalle
 import {
   AMBIGUOUS_SINKS,
   injectedPart,
+  neverRuns,
   interpolatedParts,
   isInert,
   MAX_HOPS,
@@ -140,7 +141,7 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
       if (!isRaw && !isAmbiguous) return false;
 
       const passed = (node.arguments as AstNode[])[0];
-      if (!passed) return false;
+      if (!passed || neverRuns(node)) return false;
       const built = passed.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(passed)) : null;
       const arg0 = built ?? passed;
       if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return false;

@@ -51,13 +51,23 @@ const jwtPayload = (part: string): Record<string, unknown> | null => {
   }
 };
 
+const DAY_SECONDS = 86_400;
+/** Issued for a day or less: whoever finds the file finds it dead. Read off the token, not the clock. */
+const isShortLived = (claims: Record<string, unknown>): boolean => {
+  const issued = claims.iat ?? claims.orig_iat;
+  return typeof claims.exp === "number" && typeof issued === "number" && claims.exp - issued <= DAY_SECONDS;
+};
+
+/** Firebase's client files. Google documents the `AIza` key in them as an identifier that ships in every app. */
+const FIREBASE_CLIENT_RE = /(?:^|\/)google-services\.json$/i;
+
 /** Where a signed token somebody could still use starts, or -1. */
 const committedJwt = (line: string): number => {
   // Minified JSON holds many fields on one line.
   for (const m of line.matchAll(JWT_FIELD_RE)) {
     if (!/(?:token|secret)$/i.test(m[1]!) || OPEN_KEY_RE.test(m[1]!)) continue;
     const claims = jwtPayload(m[2]!);
-    if (claims && claims.role !== "anon" && String(claims.sub) !== "1234567890") return line.indexOf("eyJ", m.index);
+    if (claims && claims.role !== "anon" && !isShortLived(claims) && String(claims.sub) !== "1234567890") return line.indexOf("eyJ", m.index);
   }
   return -1;
 };
@@ -122,6 +132,7 @@ export const noSecretInConfigFile = defineTextDiagnostic({
     if (content.length > MAX_BYTES && !/\.json$/i.test(path)) return;
     const lines = content.split("\n");
     const isTest = TEST_PATH_RE.test(path);
+    const isFirebaseClient = FIREBASE_CLIENT_RE.test(path);
     const isSample = isTest || SAMPLE_PATH_RE.test(path) || API_DESCRIPTION_RE.test(content.slice(0, 2_000));
     let wanted = isSample ? [] : ONCE_PER_FILE.filter((shape) => content.includes(shape.hint));
     for (let i = 0; i < lines.length; i++) {
@@ -129,7 +140,7 @@ export const noSecretInConfigFile = defineTextDiagnostic({
       // A presigned URL carries the access key ID in `X-Amz-Credential=`. The ID
       // identifies the key and is public by design; the secret never appears there.
       const m = [...line.matchAll(PROVIDER_KEY_ALL)].find(
-        (hit) => !/Credential(?:=|%3D)$/i.test(line.slice(Math.max(0, hit.index - 20), hit.index)),
+        (hit) => !(isFirebaseClient && hit[0].includes("AIza")) && !/Credential(?:=|%3D)$/i.test(line.slice(Math.max(0, hit.index - 20), hit.index)),
       );
       if (m) {
         ctx.report({

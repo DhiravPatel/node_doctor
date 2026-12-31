@@ -610,6 +610,9 @@ const holdsAnswerOf = (id: AstNode, methods: RegExp, loop: AstNode, ctx: Diagnos
   return false;
 };
 
+const alwaysLeaves = (branch: AstNode): boolean =>
+  /^(?:Return|Throw|Continue|Break)Statement$/.test((branch.type === "BlockStatement" ? (branch.body as AstNode[]).at(-1) : branch)?.type ?? "");
+
 /** Shape 12: does this write finish a row this pass claimed, or follow from what its own write changed? */
 const recordsClaim = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
   const method = getMethodName(node) ?? "";
@@ -619,19 +622,25 @@ const recordsClaim = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boo
     const key = (getObjectProperty(filter, "_id") ?? getObjectProperty(filter, "id"))?.value as AstNode | undefined;
     if (key?.type === "MemberExpression" && holdsAnswerOf(key.object as AstNode, CLAIMS, loop, ctx)) return true;
   }
-  for (let n = node; n !== loop && n.parent; n = n.parent as AstNode) {
-    const branch = n.parent as AstNode;
-    if (branch.type !== "IfStatement" || branch.test === n) continue;
-    const counts = collectDescendants(
-      branch.test as AstNode,
+  const readsCount = (test: AstNode): boolean =>
+    collectDescendants(
+      test,
       (m) =>
         m.type === "MemberExpression" &&
         CHANGED_COUNT.test(String(m.property?.name)) &&
         holdsAnswerOf(m.object as AstNode, COUNTED_WRITES, loop, ctx),
       undefined,
       true,
-    );
-    if (counts.length > 0) return true;
+    ).length > 0;
+  for (let n = node; n !== loop && n.parent; n = n.parent as AstNode) {
+    const at = n.parent as AstNode;
+    if (at.type === "IfStatement" && at.test !== n && readsCount(at.test as AstNode)) return true;
+    // `if (claimed.modifiedCount === 0) continue;` and then the write.
+    if (at.type !== "BlockStatement") continue;
+    for (const earlier of at.body as AstNode[]) {
+      if (earlier === n) break;
+      if (earlier.type === "IfStatement" && !earlier.alternate && alwaysLeaves(earlier.consequent as AstNode) && readsCount(earlier.test as AstNode)) return true;
+    }
   }
   return false;
 };

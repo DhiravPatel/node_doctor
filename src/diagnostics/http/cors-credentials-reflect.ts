@@ -7,6 +7,7 @@ import {
   isLiteralTrue,
   isFunctionLike,
 } from "../../core/ast.ts";
+import type { ProjectGraph } from "../../core/graph.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { constInitializer } from "../../core/scope.ts";
 import type { ScopeResolver } from "../../core/scope.ts";
@@ -20,7 +21,28 @@ import type { ScopeResolver } from "../../core/scope.ts";
  * ❌ app.use(cors({ origin: true, credentials: true }));
  * ❌ defineConfig({ origin: true, credentials: true });   // @adonisjs/cors
  * ✅ app.use(cors({ origin: ["https://app.example.com"], credentials: true }));
+ * ✅ the AdonisJS form in an app whose cookies are all `sameSite: "lax"` or `"strict"`
  */
+
+const SAME_SITE_RE = /\bsameSite\s*:\s*([^\s,;})]+)/gi;
+const ADONIS_COOKIE_CONFIG_RE = /(?:^|\/)config\/(?:app|session)\.[cm]?[jt]s$/;
+
+/**
+ * AdonisJS writes the cookie setting down, in `config/app.ts` and `config/session.ts`, and
+ * every cookie it sets uses it. With `lax` or `strict` everywhere, the browser leaves the
+ * cookies out of a request another site makes, so there is nothing for `credentials` to
+ * send. One `none`, or one value that is not a literal, keeps the finding.
+ */
+const sendsNoCookieAcrossSites = (graph: ProjectGraph): boolean => {
+  let configured = false;
+  for (const module of graph.modules.values()) {
+    for (const [, value] of module.sourceText.matchAll(SAME_SITE_RE)) {
+      if (!/^["'](?:lax|strict)["']$/i.test(value!)) return false;
+      configured ||= ADONIS_COOKIE_CONFIG_RE.test(module.normalizedFilePath);
+    }
+  }
+  return configured;
+};
 
 /** Does an origin *function* unconditionally allow (no validation branch)? */
 const originFnAlwaysAllows = (fn: AstNode): boolean => {
@@ -76,6 +98,8 @@ export const corsCredentialsReflect = defineDiagnostic({
   tags: ["cors", "auth"],
   recommendation:
     "Do not combine `credentials: true` with a reflected origin. Use an explicit allowlist (`origin: ['https://app.example.com']`) or a validating function that only calls back `true` for known origins.",
+  refute: (call, { module, graph }) =>
+    call.type === "CallExpression" && getCalleeName(call) === "defineConfig" && importsFrom(module.program, "defineConfig", "@adonisjs/cors") && sendsNoCookieAcrossSites(graph),
   create: (ctx) => {
     const adonisDefineConfig = importsFrom(ctx.program, "defineConfig", "@adonisjs/cors");
 

@@ -11,6 +11,38 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: a random sample checked by hand, and what it got wrong fixed
+
+750 findings were drawn at random from the reports on 73 real projects and read against
+the code: 559 of them (75%) were right and worth acting on. The causes that came up more
+than once were fixed. About 120 findings went away, all of them listed, and 9 new ones
+appeared. Covered by `tests/diagnostics/phase26-*.test.ts`.
+
+- **SQL injection.** Text appended with `+=` never hides what was there before it, which
+  found more injections. In `LIMIT start,size` with `start = size * page` the size cannot
+  carry SQL, and a query after an unconditional `return` never runs; neither is reported.
+- `no-unbounded-module-cache` asks what the key is. A tenant, an outlet or a server name
+  is not reported; a user, a token, a URL or anything off the request is.
+- `no-sync-io-in-request-path`: a single `existsSync`, `mkdirSync` and the like is one
+  warning per function, and none beside a heavier call. In a loop it is still an error.
+- `cors-credentials-reflect` is silent for AdonisJS when every cookie in the project is
+  `sameSite: "lax"` or `"strict"`. `no-disabled-tls-verification` knows that
+  `@clickhouse/client` never reads `tls.rejectUnauthorized`.
+- `require-pagination-limit` reads a `where` that is built in steps or by a helper, and
+  knows more owner keys. `no-unbounded-promise-all` reads page sizes in `params`, skips
+  one-off scripts, and now reports a list of promises filled by `forEach`.
+- `no-local-date-as-iso-datestring` follows copies of a local-midnight date.
+- `express-async-handler-unprotected` checks whether an inline handler can fail at all.
+- `no-query-in-loop` and `no-error-response-with-success-status` recognise a claimed
+  record, and a comment that explains the 200.
+- Dockerfiles: a `.env` carried from one stage to the next is one finding. Migrations:
+  `"public"."users"` is read as `users`, and a type the column was just added with is no
+  rewrite. Secrets: Firebase's client file, tokens issued for a day or less, and a fallback
+  the app refuses to start with are not reported.
+- Smaller fixes in `no-prototype-pollution`, `no-unreachable-code`,
+  `no-broken-sort-comparator`, `no-sync-bcrypt-in-request-path` and
+  `no-uncleared-module-interval`, and in telling bundled libraries from your own code.
+
 ### Accuracy: about 700 more real problems found, 52 findings gone
 
 Compared on 73 real projects: every finding that went away was read, and those of the

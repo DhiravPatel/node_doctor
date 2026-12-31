@@ -244,6 +244,9 @@ export const inRegions = (regions: readonly Region[], offset: number): boolean =
 /** Strip quoting/schema from an identifier and case-fold it. */
 export const normalizeIdentifier = (raw: string): string => {
   let id = raw.trim().replace(/[;,()]+$/, "");
+  // `"public"."users"`: the last quoted part is the name, dots inside it and all.
+  const quoted = /(?:^|\.)(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\])$/.exec(id);
+  if (quoted) return (quoted[1] ?? quoted[2] ?? quoted[3])!.toLowerCase();
   const dot = id.lastIndexOf(".");
   // Only split on a dot that is not inside quotes — good enough for `public.users`.
   if (dot !== -1 && !/["`\]]/.test(id.slice(dot))) id = id.slice(dot + 1);

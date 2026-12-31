@@ -1,5 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { importedName } from "../../core/import-source.ts";
+import { collectDescendants } from "../../core/walk.ts";
 import { findAncestor, isFunctionLike, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 
 /**
@@ -74,6 +76,32 @@ const asksForUnverified = (test: AstNode, negated: boolean): boolean => {
   return !negated && ASKS_FOR_UNVERIFIED_RE.test(name);
 };
 
+/**
+ * `createClient({ tls: { rejectUnauthorized: false } })` from `@clickhouse/client`. Its
+ * `tls` option is read for `ca_cert`, `cert` and `key` only, so the setting never reaches
+ * the connection and certificates are still checked. Its `http_agent` is a real agent.
+ */
+const isIgnoredByClickHouse = (property: AstNode, { program, scope }: Pick<DiagnosticContext, "program" | "scope">): boolean => {
+  const isTlsOption = (value: AstNode, hops = 3): boolean => {
+    if (hops === 0) return false;
+    let at = value;
+    while (["ConditionalExpression", "LogicalExpression", "TSAsExpression", "TSSatisfiesExpression"].includes(at.parent?.type ?? "")) at = at.parent!;
+    const option = at.parent;
+    if (option?.type === "VariableDeclarator" && option.init === at && option.id?.type === "Identifier") {
+      const binding = scope.resolveIdentifier(option.id);
+      const uses = collectDescendants(program, (n) => n.type === "Identifier" && n !== option.id && n.name === option.id.name && scope.resolveIdentifier(n) === binding);
+      const values = uses.filter((n) => !(n.parent?.type === "Property" && n.parent.key === n && n.parent.value !== n));
+      return binding?.kind === "const" && values.length > 0 && values.every((n) => isTlsOption(n, hops - 1));
+    }
+    if (option?.type !== "Property" || option.value !== at || option.computed || (option.key?.name ?? option.key?.value) !== "tls") return false;
+    const call = option.parent?.parent;
+    if (call?.type !== "CallExpression" || call.arguments[0] !== option.parent) return false;
+    const from = importedName(call.callee, scope);
+    return from?.module === "@clickhouse/client" && from.name === "createClient";
+  };
+  return property.parent?.type === "ObjectExpression" && isTlsOption(property.parent);
+};
+
 export const noDisabledTlsVerification = defineDiagnostic({
   id: "no-disabled-tls-verification",
   title: "TLS certificate verification disabled",
@@ -88,7 +116,7 @@ export const noDisabledTlsVerification = defineDiagnostic({
       const key = node.key;
       const keyName = key?.type === "Identifier" ? key.name : key?.type === "Literal" ? key.value : null;
       if (keyName !== "rejectUnauthorized" && keyName !== "strictSSL") return;
-      if (node.value?.type === "Literal" && node.value.value === false && !isOperatorOptIn(node)) {
+      if (node.value?.type === "Literal" && node.value.value === false && !isOperatorOptIn(node) && !isIgnoredByClickHouse(node, ctx)) {
         ctx.report(node, `\`${keyName}: false\` disables TLS certificate verification — the client will accept any certificate, enabling man-in-the-middle.`);
       }
     },

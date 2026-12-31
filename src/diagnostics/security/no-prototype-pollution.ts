@@ -3,7 +3,7 @@ import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { Binding } from "../../core/scope.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { comesFromCaller } from "../../core/sql-text.ts";
-import { isFunctionLike, findAncestor, getMethodName, getStaticStringValue } from "../../core/ast.ts";
+import { isFunctionLike, findAncestor, findEnclosingFunction, getMethodName, getStaticStringValue } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -365,6 +365,35 @@ const isNeverReassigned = (binding: Binding, ctx: DiagnosticContext): boolean =>
   );
 };
 
+/**
+ * `if (!["display", "video"].includes(kind)) return …;` earlier in a block around this
+ * write, with `kind` left alone since: it is one of those words by now.
+ */
+const passedAnAllowlist = (key: AstNode, write: AstNode, ctx: DiagnosticContext): boolean => {
+  const binding = key.type === "Identifier" ? ctx.scope.resolveIdentifier(key) : null;
+  if (!binding) return false;
+  const isKey = (n: AstNode | undefined): boolean => n?.type === "Identifier" && ctx.scope.resolveIdentifier(n) === binding;
+  const refusesOthers = (stmt: AstNode): boolean => {
+    if (stmt.type !== "IfStatement" || stmt.end > write.start) return false;
+    const test = stmt.test as AstNode;
+    const call = test.type === "UnaryExpression" && test.operator === "!" ? (test.argument as AstNode) : null;
+    if (call?.type !== "CallExpression" || getMethodName(call) !== "includes" || !isKey(call.arguments[0])) return false;
+    const listed = call.callee.object as AstNode;
+    const list = listed?.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(listed)) : listed;
+    const words = list?.type === "ArrayExpression" ? (list.elements as Array<AstNode | null>).map((e) => (e ? getStaticStringValue(e) : null)) : [];
+    if (words.length === 0 || words.some((w) => w === null || DANGEROUS_KEYS.includes(w))) return false;
+    const last = stmt.consequent.type === "BlockStatement" ? (stmt.consequent.body as AstNode[]).at(-1) : (stmt.consequent as AstNode);
+    return last?.type === "ReturnStatement" || last?.type === "ThrowStatement";
+  };
+  const home = findEnclosingFunction(write);
+  for (let n = write.parent as AstNode | null | undefined; n; n = n.parent) {
+    const guard = n.type === "BlockStatement" ? (n.body as AstNode[]).find(refusesOthers) : undefined;
+    if (guard) return findDescendant(ctx.program, (w) => w.type === "AssignmentExpression" && w.start > guard.end && isKey(w.left)) === null;
+    if (n === home) break;
+  }
+  return false;
+};
+
 export const noPrototypePollution = defineDiagnostic({
   id: "no-prototype-pollution",
   title: "Prototype pollution via caller-controlled object key",
@@ -422,6 +451,7 @@ export const noPrototypePollution = defineDiagnostic({
           if (property.type === "Literal") continue;
           // A column of a row looked up by the caller's id is the server's own name.
           if (!comesFromCaller(property, ctx)) continue;
+          if (passedAnAllowlist(property, node, ctx)) continue;
 
           // A NUMBER CAN NEVER BE THE STRING `__proto__`. Array element writes
           // and loop-counter indexing are the largest remaining class —
