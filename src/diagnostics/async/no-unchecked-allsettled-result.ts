@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { findEnclosingFunction, isFunctionLike } from "../../core/ast.ts";
+import { findEnclosingFunction, getReceiverName, isFunctionLike } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -49,7 +49,8 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  *     destructure (`const { status, value } = r`), a helper's parameter.
  *   - Any `"fulfilled"` or `"rejected"` string literal in the function, which is
  *     how every hand-rolled narrowing helper is written.
- *   - A result passed onward unread, or returned whole; the caller's business.
+ *   - A result passed onward unread, or returned whole; the caller's business. The
+ *     same goes for the whole list: `assertAllSucceeded(results)` may check each one.
  *
  * The binding must come from an `await Promise.allSettled(…)` (or its `.then`),
  * because only then is the shape known. `Promise.all` results have no `.value`
@@ -123,6 +124,13 @@ const isRebound = (scope: AstNode, name: string, own: AstNode | null = null): bo
     }
     return false;
   }) !== null;
+
+/** `assertAllSucceeded(results)`: that function may look at every status. A log line does not. */
+const isJudgedElsewhere = (reference: AstNode): boolean => {
+  const call = reference.parent as AstNode | undefined;
+  if (call?.type !== "CallExpression" || !(call.arguments as AstNode[]).includes(reference)) return false;
+  return !/(?:^|\.)(?:console|logger|log|JSON)$/i.test(getReceiverName(call) ?? "");
+};
 
 /**
  * What does this scope do with the settlement bound to `name` — read its
@@ -205,6 +213,8 @@ export const noUncheckedAllsettledResult = defineDiagnostic({
       if (findDescendant(search, (n) => n.type === "Literal" && (n.value === "fulfilled" || n.value === "rejected"))) {
         return;
       }
+
+      if (referencesTo(search, name).some(isJudgedElsewhere)) return;
 
       // Direct reads: `results[0].value` is a member off an element, not the array.
       const direct = valueReadsWithoutCheck(search, name);

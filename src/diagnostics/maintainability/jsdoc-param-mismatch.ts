@@ -61,10 +61,11 @@ import { collectDescendants } from "../../core/walk.ts";
 
 /**
  * A JSDoc block's text with the comment furniture removed: the leading `*` of
- * the block marker and each line's leading ` * `.
+ * the block marker, each line's leading ` * `, and the `\r` of a Windows line end,
+ * which `.` does not match.
  */
 const jsdocBody = (comment: CommentNode): string =>
-  comment.value.replace(/^\*/, "").replace(/^[ \t]*\*[ \t]?/gm, "");
+  comment.value.replace(/\r/g, "").replace(/^\*/, "").replace(/^[ \t]*\*[ \t]?/gm, "");
 
 /**
  * Parameter names claimed by `@param` tags. Both the typed form

@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getCalleeName, isSecurityShaped, securityValueName } from "../../core/ast.ts";
+import { isGroupingLabel } from "./no-math-random-for-token.ts";
 
 /**
  * A security value built from a PREDICTABLE source. Sibling to
@@ -63,6 +64,9 @@ import { getCalleeName, isSecurityShaped, securityValueName } from "../../core/a
  * the assignment target first (`const resetToken = …`), then falls back to the
  * enclosing function's name (`function generateApiKey() { return … }`), and is
  * segment-aware, so `tokenize` and `saltedButter` do not match.
+ *
+ * A name that says only `session` is left alone when every use of the value labels a
+ * batch or a chat message (`isGroupingLabel`, shared with the same sibling).
  *
  * The two halves are then deliberately NOT held to the same standard:
  *
@@ -219,6 +223,7 @@ export const noPredictableSecurityToken = defineDiagnostic({
           if (why === undefined) return;
           const security = securityValueName(node);
           if (security === null) return;
+          if (security.via === "binding" && isGroupingLabel(node, security.name, ctx)) return;
           ctx.report(
             node,
             `\`uuid.${version}()\` is **${why}**, so \`${security.name}\` is predictable rather than random. Measured on uuid 14.0.2, three consecutive \`v1()\` values shared the suffix \`941c-09e2f413dcbe\` — 80 of the 128 bits are constant for the life of the process, and the only part that moves is the low 32 bits of a 100-nanosecond timestamp. Anyone who has been issued one value knows the rest. Use \`crypto.randomUUID()\`, which is v4 from a CSPRNG.`,
@@ -237,6 +242,7 @@ export const noPredictableSecurityToken = defineDiagnostic({
         // `const tokenExpiry = Date.now() + ttl` is correct code.
         if (isTimeShaped(security.name)) return;
         if (!isSecurityShaped(security.name)) return;
+        if (isGroupingLabel(node, security.name, ctx)) return;
 
         ctx.report(
           node,

@@ -199,7 +199,8 @@
       ],
       "requiresAny": [],
       "disabledWhen": [
-        "express:5"
+        "express:5",
+        "express-async-errors"
       ],
       "optIn": false,
       "recommendation": "Wrap the handler (`asyncHandler(fn)` / express-async-errors), or add a `try/catch` that calls `next(error)`, or upgrade to Express 5. A rejection after the first `await` otherwise escapes Express 4 error handling and the request hangs."
@@ -887,7 +888,7 @@
     },
     {
       "id": "no-db-connection-per-request",
-      "title": "Database client/pool constructed inside a handler",
+      "title": "Database client/pool constructed per request",
       "category": "Performance",
       "severity": "error",
       "scope": "file",
@@ -1947,7 +1948,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). A query per iteration is N round trips for one request."
+      "recommendation": "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips for one request."
     },
     {
       "id": "no-race-without-timeout",
@@ -3234,7 +3235,7 @@
     },
     {
       "id": "require-fetch-timeout",
-      "title": "Outbound fetch without a timeout or abort signal",
+      "title": "Outbound request without a timeout or abort signal",
       "category": "Reliability",
       "severity": "warn",
       "scope": "file",

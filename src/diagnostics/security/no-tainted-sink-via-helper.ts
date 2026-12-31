@@ -15,6 +15,9 @@ import { defineDiagnostic } from "../../core/types.ts";
  *    repo.js:   export const findUser = (n) => db.query(`SELECT … = ${n}`)
  * ✅ repo.js:   export const findUser = (n) => db.query("SELECT … = $1", [n])
  *
+ * The trail printed is the one the blamed value took, and one text that feeds several
+ * queries of a helper is reported once.
+ *
  * Calls are followed through `import`, `require`, static methods, `new Service()`
  * singletons, `this.helper()` and services injected by class (see `value-resolver.ts`).
  */

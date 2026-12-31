@@ -1734,7 +1734,7 @@ Cloudflare Workers / Vercel Edge / Deno Deploy constraints: no Node built-ins, s
 ## 96. Cross-Package Monorepo Analysis ★ Differentiator
 **Status: Core** for workspace discovery and per-project scoring; **Planned** for analysis *across* package boundaries.
 
-- **Workspace discovery** (npm/yarn/bun `workspaces`, `pnpm-workspace.yaml`), per-project scoring, worst-of aggregation, `--project` selection, and additive root→member config merge. *(Core)*
+- **Workspace discovery** (npm/yarn/bun `workspaces`, `pnpm-workspace.yaml`), per-project scoring, worst-of aggregation, `--project` selection, and additive root→member config merge. Files outside every package (`.github/workflows`, a root Dockerfile, config files) go through the text rules and are reported as `(root)`; source files there are counted and named, not checked. Known limit: a run scoped with `--only` or `--diff` reads the root config, not a member's own. *(Core)*
 - **Cross-package graph** *(Planned)* — the import graph is per-project today; extending it across packages unlocks: a handler in `apps/api` calling a helper in `packages/db` that blocks the event loop, internal-package boundary and layering violations, and unused internal exports across packages.
 
 ## 97. WASM & Native Boundary Checks

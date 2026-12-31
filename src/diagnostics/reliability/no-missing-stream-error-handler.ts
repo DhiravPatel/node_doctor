@@ -1,7 +1,10 @@
 import { defineDiagnostic } from "../../core/types.ts";
+import type { Binding } from "../../core/scope.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getCalleeName, getMethodName, getStaticStringValue, findEnclosingFunction, unwrapChain } from "../../core/ast.ts";
+import { findAncestor, findEnclosingFunction, getCalleeName, getMethodName, getStaticStringValue, unwrapChain } from "../../core/ast.ts";
+import { bare, isAxiosStream } from "../../core/axios-calls.ts";
 import { constInitializer } from "../../core/scope.ts";
+import { requiredPath } from "../../core/value-resolver.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -20,6 +23,17 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ❌ fs.createReadStream(path).pipe(csv()).on("error", reject);  // listens to the parser only
  * ✅ pipeline(fs.createReadStream(path), res, (err) => { if (err) next(err); });
  * ✅ const rs = fs.createReadStream(path); rs.on("error", next); rs.pipe(res);
+ *
+ * ## A download that breaks off
+ *
+ * ❌ new Promise((resolve, reject) => { https.get(url, (response) => {
+ *      response.pipe(file); file.on("finish", resolve); file.on("error", reject); }); });
+ *
+ * Every handler here is on the file. Measured on Node 22: when the server drops the
+ * connection halfway, the file gets neither an error nor `finish`, nothing crashes, and
+ * the promise is still pending seconds later. It has its own text, since the usual one
+ * promises a crash. Reported only when a promise waits for the file to finish and nothing
+ * else could end the wait: no listener on the response, no timer, no call it is handed to.
  */
 
 // RxJS/Observable operator names — `obs.pipe(map(...))` is not a stream pipe.
@@ -87,6 +101,93 @@ const isUnheardFileStream = (raw: AstNode | null | undefined, ctx: DiagnosticCon
   return false;
 };
 
+const isListener = (n: AstNode, events: RegExp): boolean =>
+  n.type === "CallExpression" &&
+  /^(?:on|once|addListener|prependListener)$/.test(getMethodName(n) ?? "") &&
+  events.test(getStaticStringValue((n.arguments as AstNode[])[0]) ?? "");
+
+const isHttpModule = (raw: AstNode | null | undefined, ctx: DiagnosticContext, hops = 6): boolean => {
+  const n = bare(raw);
+  // `var https = typeof https !== "undefined" ? https : require("https")` leads back to itself.
+  if (hops === 0) return false;
+  // `const client = url.startsWith("https") ? https : http`
+  if (n?.type === "ConditionalExpression") return isHttpModule(n.consequent, ctx, hops - 1) && isHttpModule(n.alternate, ctx, hops - 1);
+  const binding = n?.type === "Identifier" ? ctx.scope.resolveIdentifier(n) : null;
+  if (binding?.kind === "import") return /^(?:node:)?https?$/.test(String(binding.initNode?.source?.value));
+  if (binding) return binding.initNode !== null && binding.initNode !== n && isHttpModule(binding.initNode, ctx, hops - 1);
+  return /^(?:node:)?https?$/.test(requiredPath(n) ?? "");
+};
+
+/** The variable that holds a response still arriving, or the one with it in `.data`: `https.get(url, (res) => …)`, `await axios(…)`. */
+const downloadBinding = (source: AstNode | null, ctx: DiagnosticContext): Binding | null => {
+  let n = bare(source);
+  const alias = n?.type === "Identifier" ? bare(constInitializer(ctx.scope.resolveIdentifier(n))) : null;
+  if (alias?.type === "MemberExpression") n = alias; // `const body = response.data`
+  if (n?.type === "MemberExpression") {
+    const holder = getMethodName(n) === "data" ? bare(n.object) : null;
+    const binding = holder?.type === "Identifier" ? ctx.scope.resolveIdentifier(holder) : null;
+    return binding && isAxiosStream(binding.initNode, ctx) ? binding : null;
+  }
+  const binding = n?.type === "Identifier" ? ctx.scope.resolveIdentifier(n) : null;
+  if (!binding) return null;
+  if (binding.kind !== "param") return isAxiosStream(binding.initNode, ctx) ? binding : null; // `const { data } = await axios(…)`
+  const callback = binding.declNode.parent as AstNode;
+  const call = callback.parent as AstNode | undefined;
+  if (call?.type !== "CallExpression" || callback.params?.[0] !== binding.declNode || !(call.arguments as AstNode[]).includes(callback)) return null;
+  const callee = unwrapChain(call.callee as AstNode);
+  return callee?.type === "MemberExpression" && /^(?:get|request)$/.test(getMethodName(callee) ?? "") && isHttpModule(callee.object, ctx) ? binding : null;
+};
+
+/** Every mention of a variable, in the function that declares it. */
+const usesOf = (binding: Binding, ctx: DiagnosticContext): AstNode[] =>
+  collectDescendants(
+    findEnclosingFunction(binding.declNode) ?? ctx.program,
+    (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding,
+  );
+
+/** What tells a program that a response broke off, or shows that it checks. */
+const NOTICES_END = /^(?:complete|aborted|destroyed|closed|errored|readableEnded|setTimeout|destroy)$/;
+
+/** Does a promise wait for this file to finish, with nothing to tell it that the download broke off? */
+const waitsForLostDownload = (source: AstNode | null, dest: AstNode, ctx: DiagnosticContext): boolean => {
+  const download = downloadBinding(source, ctx);
+  const file = dest.type === "Identifier" ? ctx.scope.resolveIdentifier(dest) : null;
+  if (!download || !file || getMethodName(unwrapChain(file.initNode)) !== "createWriteStream") return false;
+
+  const finish = usesOf(file, ctx).find((use) => use.parent?.type === "MemberExpression" && isListener(use.parent.parent as AstNode, /^(?:finish|close)$/));
+  const promise = finish && findAncestor(finish, (n) => n.type === "NewExpression" && getCalleeName(n) === "Promise");
+  if (!promise) return false;
+
+  // The response, or an alias of it, with a listener or in the hands of another function.
+  const watched = (binding: Binding, hops: number): boolean =>
+    usesOf(binding, ctx).some((use) => {
+      let at = use;
+      while (at.parent?.type === "MemberExpression" && at.parent.object === at) {
+        if (NOTICES_END.test(getMethodName(at.parent) ?? "")) return true;
+        at = at.parent;
+        if (at.parent && isListener(at.parent, /^(?:error|aborted|close)$/)) return true;
+      }
+      const user = at.parent as AstNode;
+      if (user.type === "VariableDeclarator" && user.init === at && user.id?.type === "Identifier") {
+        const alias = ctx.scope.resolveIdentifier(user.id);
+        return hops > 0 && !!alias && watched(alias, hops - 1);
+      }
+      if (user.type === "CallExpression" && user.callee !== at) return !/^(?:console\.|JSON\.)/.test(getCalleeName(user) ?? "");
+      return user.type === "SpreadElement" || user.type === "Property" || user.type === "ReturnStatement";
+    });
+  if (watched(download, 2)) return false;
+
+  // A timer near the promise, or a limit on the request itself, may end the wait.
+  const request = download.kind === "param" ? (download.declNode.parent!.parent as AstNode) : download.initNode!;
+  const isTimer = (n: AstNode): boolean =>
+    (n.type === "CallExpression" && /^(?:setTimeout|finished|pipeline)$/.test(getMethodName(n) ?? "")) || isListener(n, /^timeout$/);
+  const isLimit = (n: AstNode): boolean => n.type === "Property" && /^(?:timeout|signal|cancelToken)$/.test(String(n.key?.name ?? n.key?.value));
+  return (
+    ![promise, findEnclosingFunction(download.declNode)].some((n) => n && findDescendant(n, isTimer) !== null) &&
+    findDescendant(request, isLimit, (n) => n === download.declNode.parent) === null
+  );
+};
+
 export const noMissingStreamErrorHandler = defineDiagnostic({
   id: "no-missing-stream-error-handler",
   title: "Stream pipe without an error handler",
@@ -126,7 +227,15 @@ export const noMissingStreamErrorHandler = defineDiagnostic({
         // handler or a pipeline() usage — either makes this safe.
         const scope = findEnclosingFunction(node) ?? ctx.program;
         const guarded = findDescendant(scope, (n) => isErrorHandler(n) || isPipeline(n));
-        if (guarded && !isUnheardFileStream(source, ctx)) return;
+        if (guarded && !isUnheardFileStream(source, ctx)) {
+          if (!waitsForLostDownload(source, dest!, ctx)) return;
+          ctx.report(
+            node,
+            "`.pipe()` does not tell the file that the download broke off. If the connection is cut halfway, neither `finish` nor an error reaches the file, so this promise never settles and half a file stays on disk.",
+            { recommendation: "Use `await pipeline(response, file)` from `node:stream/promises`: it rejects when either side fails and closes the other. Or reject on the response's own `error` and `aborted` events too." },
+          );
+          return;
+        }
 
         ctx.report(
           node,

@@ -12,7 +12,6 @@ import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { parseSync } from "oxc-parser";
 import type { AstNode } from "./types.ts";
-import { childNodes } from "./walk.ts";
 
 export interface ParseOutput {
   /** ESTree Program (possibly partial on error). */
@@ -65,6 +64,13 @@ const formatOxcError = (error: OxcError | string | null): string => {
   }
   return msg;
 };
+
+/**
+ * Any reported "Error" is a hard failure for coverage accounting; the caller still
+ * gets the partial program.
+ */
+const hardErrorsOf = (errors: unknown): OxcError[] =>
+  (Array.isArray(errors) ? (errors as OxcError[]) : []).filter((e) => !e || e.severity === undefined || e.severity === "Error");
 
 /**
  * The nesting depth past which the native parser overflows its stack. A stack
@@ -296,15 +302,85 @@ const refusedByTrial = (filePath: string, sourceText: string, lang: string, sour
  */
 const MAX_TREE_DEPTH = 3000;
 
-const treeTooDeep = (root: AstNode): boolean => {
+/**
+ * Syntax that is gone, or changes nothing, once the program runs: `x as T`, `x!`,
+ * `x satisfies T`, `<T>x`, `f<T>`, and the node around an optional chain (its links
+ * keep `optional`). A rule that asks "is this a call?" would otherwise have to look
+ * through each of them, and every rule that forgot one was silenced by a cast.
+ */
+const NO_RUNTIME_EFFECT = new Set([
+  "TSAsExpression",
+  "TSNonNullExpression",
+  "TSSatisfiesExpression",
+  "TSTypeAssertion",
+  "TSInstantiationExpression",
+  "ChainExpression",
+]);
+
+const isNode = (value: unknown): value is AstNode =>
+  value !== null && typeof value === "object" && typeof (value as AstNode).type === "string";
+
+/**
+ * The value inside the wrappers. What the author wrote around it stays readable on it:
+ * `castTypes` holds the removed types, which are children like any other, so a type
+ * named only in a cast still counts as a use of its import; `nonNull` says there was a `!`.
+ */
+const withoutWrappers = (node: AstNode): AstNode => {
+  if (!NO_RUNTIME_EFFECT.has(node.type)) return node;
+  const types: AstNode[] = [];
+  let nonNull = false;
+  let inner = node;
+  while (NO_RUNTIME_EFFECT.has(inner.type)) {
+    if (inner.type === "TSNonNullExpression") nonNull = true;
+    const type = (inner.typeAnnotation ?? inner.typeArguments) as AstNode | null | undefined;
+    if (isNode(type)) types.push(type);
+    inner = inner.expression as AstNode;
+  }
+  if (types.length > 0) inner.castTypes = types;
+  if (nonNull) inner.nonNull = true;
+  return inner;
+};
+
+/** A template with nothing to fill in is a string. */
+const asStringLiteral = (node: AstNode): AstNode => {
+  const text = (node.quasis as AstNode[])[0]?.value as { raw: string; cooked?: string | null } | undefined;
+  if (node.expressions.length > 0 || typeof text?.cooked !== "string") return node;
+  return { type: "Literal", value: text.cooked, raw: `\`${text.raw}\``, start: node.start, end: node.end };
+};
+
+/**
+ * Brings the tree into the one form every rule reads, top down, before anything else
+ * sees it. False when it is nested too deeply to be worked with.
+ */
+const normalizeTree = (root: AstNode): boolean => {
+  const plain = (child: AstNode, key: string): AstNode => {
+    const node = withoutWrappers(child);
+    // A tag function is given the parts of its template, not one string. And a template
+    // as a whole condition is a placeholder, which `no-constant-condition` leaves alone.
+    if (node.type !== "TemplateLiteral" || key === "quasi" || key === "test") return node;
+    const text = asStringLiteral(node);
+    if (text !== node && node.castTypes) text.castTypes = node.castTypes;
+    return text;
+  };
+
   let level: AstNode[] = [root];
   for (let depth = 0; level.length > 0; depth++) {
-    if (depth > MAX_TREE_DEPTH) return true;
+    if (depth > MAX_TREE_DEPTH) return false;
     const next: AstNode[] = [];
-    for (const node of level) for (const child of childNodes(node)) next.push(child);
+    for (const node of level) {
+      for (const key in node) {
+        const value = node[key];
+        if (typeof value !== "object" || value === null) continue;
+        if (Array.isArray(value)) {
+          for (let i = 0; i < value.length; i++) if (isNode(value[i])) next.push((value[i] = plain(value[i], key)));
+        } else if (typeof value.type === "string") {
+          next.push((node[key] = plain(value, key)));
+        }
+      }
+    }
     level = next;
   }
-  return false;
+  return true;
 };
 
 /** Nothing written by hand comes near this; a file of 90 MB kept a scan busy for minutes. */
@@ -339,22 +415,24 @@ export const parseSource = (filePath: string, sourceText: string): ParseOutput =
   }
 
   try {
-    const result = parseSync(filePath, sourceText, {
-      lang,
-      sourceType,
-      // Do not emit ParenthesizedExpression nodes; diagnostics never step through them.
-      preserveParens: false,
-    });
+    // Do not emit ParenthesizedExpression nodes; diagnostics never step through them.
+    let result = parseSync(filePath, sourceText, { lang, sourceType, preserveParens: false });
+    let hardErrors = hardErrorsOf(result.errors);
+    let program = result.program as unknown as AstNode;
 
-    const errors: OxcError[] = Array.isArray(result.errors) ? (result.errors as OxcError[]) : [];
-    // Treat any reported "Error"-severity finding as a hard failure for
-    // coverage accounting, but still hand back the partial program.
-    const hardErrors = errors.filter(
-      (e) => !e || e.severity === undefined || e.severity === "Error",
-    );
+    // Node runs a CommonJS file inside a function, so `if (locked) return;` at its top
+    // level is legal. A file with `import` or `export` in it is not CommonJS.
+    if (hardErrors.length > 0 && sourceType !== "module" && program.sourceType === "script") {
+      const wrapped = parseSync(filePath, sourceText, { lang, sourceType: "commonjs", preserveParens: false });
+      const remaining = hardErrorsOf(wrapped.errors);
+      if (remaining.length < hardErrors.length) {
+        result = wrapped;
+        hardErrors = remaining;
+        program = wrapped.program as unknown as AstNode;
+      }
+    }
 
-    const program = result.program as unknown as AstNode;
-    if (treeTooDeep(program)) return notAnalyzed(lang, `code nested more than ${MAX_TREE_DEPTH} levels deep — not analyzed`);
+    if (!normalizeTree(program)) return notAnalyzed(lang, `code nested more than ${MAX_TREE_DEPTH} levels deep — not analyzed`);
 
     return {
       program,

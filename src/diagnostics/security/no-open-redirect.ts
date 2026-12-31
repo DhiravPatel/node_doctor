@@ -4,11 +4,10 @@ import {
   getMethodName,
   rootObjectName,
   findEnclosingFunction,
-  looksCallerControlled,
 } from "../../core/ast.ts";
 import { getCalleeName } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { writesTo } from "../../core/sql-text.ts";
+import { comesFromCaller, writesTo } from "../../core/sql-text.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -23,6 +22,7 @@ import { findDescendant } from "../../core/walk.ts";
  * ❌ app.get("/go", (req, res) => res.redirect(req.query.url));
  * ✅ res.redirect("/dashboard"); // fixed path
  * ✅ if (ALLOW.includes(target)) res.redirect(target); // validated against allowlist
+ * ✅ const link = await Links.findOne({ code: req.params.code }); res.redirect(link.url); // stored, not sent
  */
 
 // Terminal-response receivers that own a `.redirect(url)`.
@@ -109,28 +109,6 @@ const isSanitizerCall = (n: AstNode): boolean => {
   return !!name && SANITIZER_RE.test(name.split(".").pop()!);
 };
 
-/**
- * `await stripe.checkout.sessions.create(…)`, `await prisma.payment.findFirst(…)`:
- * the caller's input chose WHICH record, not what it says. The record's own `url`
- * was written by the payment provider or stored earlier.
- */
-const RECORD_METHOD_RE = /^(?:create|retrieve|find(?:One|First|Unique|ById)?(?:OrThrow|OrFail)?)$/;
-
-const isFieldOfFetchedRecord = (n: AstNode, ctx: DiagnosticContext): boolean => {
-  let root = n;
-  while (root.type === "MemberExpression" || root.type === "ChainExpression" || root.type === "TSNonNullExpression") {
-    root = (root.type === "MemberExpression" ? root.object : root.expression) as AstNode;
-  }
-  if (root === n) return false;
-  const init = constInitializer(ctx.scope.resolveIdentifier(root));
-  const call = init?.type === "AwaitExpression" ? (init.argument as AstNode) : null;
-  return (
-    call?.type === "CallExpression" &&
-    call.callee?.type === "MemberExpression" &&
-    RECORD_METHOD_RE.test(getMethodName(call) ?? "")
-  );
-};
-
 /** Everything a `let` or `var` is ever given, or null when one of those is not a plain expression. */
 const plainValues = (id: AstNode, ctx: DiagnosticContext): AstNode[] | null => {
   const binding = ctx.scope.resolveIdentifier(id);
@@ -151,7 +129,7 @@ const plainValues = (id: AstNode, ctx: DiagnosticContext): AstNode[] | null => {
 export const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
   if (!n) return false;
   if (n.type === "ParenthesizedExpression") return isSteerable(n.expression, ctx, hops);
-  if (isSanitizerCall(n) || isFieldOfFetchedRecord(n, ctx)) return false;
+  if (isSanitizerCall(n)) return false;
   if (n.type === "Literal") return false;
   if (n.type === "TemplateLiteral" || isConcat(n)) {
     // Read left to right until the destination is settled; what follows cannot move it.
@@ -171,7 +149,9 @@ export const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContex
     const assigned = plainValues(n, ctx);
     if (assigned) return assigned.some((value) => isSteerable(value, ctx, hops - 1));
   }
-  return looksCallerControlled(n, ctx.taintedBindings);
+  // The `url` of `await stripe.checkout.sessions.create(…)`, or of a payment looked up by
+  // the caller's id, was written by the provider or stored earlier.
+  return comesFromCaller(n, ctx);
 };
 
 export const noOpenRedirect = defineDiagnostic({

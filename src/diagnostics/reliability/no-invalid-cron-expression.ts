@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getMethodName, getStaticStringValue, getObjectProperty, getCalleeName } from "../../core/ast.ts";
+import { fixedText } from "../../core/fixed-text.ts";
+import { calleeImport } from "../../core/import-source.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
 /**
@@ -31,8 +33,9 @@ import { collectDescendants } from "../../core/walk.ts";
  *
  * Anything we do not fully model stays SILENT: `@daily`-style macros, the Quartz
  * extensions (`L`, `W`, `#`, `?`), month/day NAMES (`JAN`, `MON`), and any field
- * containing a character outside the modelled grammar. A dynamic expression (a
- * variable, a template with holes, a value from config) is likewise untouched —
+ * containing a character outside the modelled grammar. The string may stand behind a
+ * constant of this file (`const NIGHTLY = "0 25 * * *"`). A dynamic expression (a
+ * parameter, a template with unknown holes, a value from config) is untouched —
  * we never guess at a string we cannot read.
  */
 
@@ -238,7 +241,7 @@ export const noInvalidCronExpression = defineDiagnostic({
     /** Check one node if it is a static string holding a cron expression. */
     const checkArgument = (node: AstNode | undefined): void => {
       if (!node) return;
-      const expression = getStaticStringValue(node);
+      const expression = fixedText(node, ctx.scope);
       if (expression === null) return;
       const problem = checkCronExpression(expression);
       if (problem) report(node, expression, problem);
@@ -263,7 +266,7 @@ export const noInvalidCronExpression = defineDiagnostic({
             // node-schedule: scheduleJob([name], spec, method). With 3+ args and a
             // readable spec in position 1, args[0] is the NAME — never a cron
             // expression — so only args[1] is checked.
-            if (args.length >= 3 && getStaticStringValue(args[1]) !== null) checkArgument(args[1]);
+            if (args.length >= 3 && fixedText(args[1], ctx.scope) !== null) checkArgument(args[1]);
             else checkArgument(args[0]);
             return;
           }
@@ -294,7 +297,10 @@ export const noInvalidCronExpression = defineDiagnostic({
       // cron package: new CronJob("expr", fn) / new CronJob({ cronTime: "expr" })
       NewExpression: (node) => {
         const ctor = getCalleeName(node.callee as AstNode);
-        if (!ctor || !cronCtors.has(ctor)) return;
+        // `import * as cron from "cron"; new cron.CronJob(…)`
+        const from = calleeImport(node, ctx);
+        const isCron = from !== null && CRON_SOURCES.has(from.module) && /^Cron(?:Job)?$/.test(from.name);
+        if (!isCron && !(ctor && cronCtors.has(ctor))) return;
         const args = (node.arguments as AstNode[] | undefined) ?? [];
         const first = args[0];
         if (first?.type === "ObjectExpression") {

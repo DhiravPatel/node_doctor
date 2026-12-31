@@ -4,16 +4,30 @@
  * The taint pass answers "does this mention something derived from a request",
  * which is right for wording a message and too wide for making a claim: a row
  * fetched BY a request id is "derived" too. This follows only steps that hand the
- * caller's text on unchanged — a property, `JSON.parse`, `trim`, a variable, a
- * `for…of` element, a place inside a longer string — and stops at anything else. An unknown function may escape
- * its argument, `Number()` does, and a value tested anywhere in the function may
- * have been validated. All of those count as "not proven".
+ * caller's text on unchanged — a property, `JSON.parse`, `trim`, a variable, an element
+ * of a list, a place inside a longer string — and stops at anything else. An unknown
+ * function may escape its argument, `Number()` does, and a value tested anywhere in the
+ * function may have been validated. All of those count as "not proven".
+ *
+ * ## Fields
+ *
+ * A write to `data.now` says nothing about `data.id`, so only writes that reach the
+ * field being read are judged. Reading the whole object (`save(data)`) reads every
+ * field, and one that the server filled in disproves it.
+ *
+ * ## Checks
+ *
+ * Two kinds. A test by name (`isNaN(x)`, `ALLOWED.includes(x)`) counts anywhere in the
+ * function, because its result may travel in ways this does not follow. A comparison
+ * (`x === "a"`, `COLUMNS[x]`, `ids.every(…)`) counts only where it holds: inside its
+ * branch, or after an early exit.
  */
 
 import type { AstNode, DiagnosticContext } from "./types.ts";
-import { getCalleeName, getMethodName, isFunctionLike, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
+import { getCalleeName, getMethodName, isFunctionLike, looksCallerControlled, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
 import type { Binding } from "./scope.ts";
-import { findDescendant, walk } from "./walk.ts";
+import { constInitializer } from "./scope.ts";
+import { collectDescendants, findDescendant, walk } from "./walk.ts";
 
 /** What the question needs to know about a file. A rule's context already has it. */
 export interface RequestDataContext extends Pick<DiagnosticContext, "program" | "scope" | "sourceText" | "taintedBindings"> {
@@ -39,12 +53,50 @@ const CALLER_METHODS = new Set(["input", "all", "qs", "only", "param", "body", "
 const SAME_TEXT_METHODS = new Set([
   "trim", "trimStart", "trimEnd", "toString", "toLowerCase", "toUpperCase", "split", "join", "slice", "substring", "substr", "concat",
 ]);
+/** Give the same text back in another spelling: whatever was injected is still in it. */
+const DECODERS = new Set(["String", "JSON.parse", "decodeURIComponent", "decodeURI", "unescape", "atob", "Buffer.from"]);
+/** List methods that hand each element to a callback as its first argument. */
+const ELEMENT_CALLBACKS = new Set(["forEach", "map", "flatMap", "filter", "some", "every", "find", "findIndex"]);
 const CHECKS = new Set(["isNaN", "isInteger", "isSafeInteger", "isFinite", "test", "match", "includes", "has", "indexOf", "isUUID", "isUuid", "isInt", "isNumeric"]);
 
+/** Variables followed one into the next. Walking down one expression costs nothing: it ends by itself. */
 const MAX_HOPS = 8;
+/** Steps before giving up on one question, whatever the shape of the code. */
+const MAX_STEPS = 4000;
 
 const propertyName = (n: AstNode): string | null =>
   n.computed ? (typeof n.property?.value === "string" ? n.property.value : null) : (n.property?.name ?? null);
+
+/** Names from an object down to a part of it. `null` is an index or a computed name. */
+type Path = readonly (string | null)[];
+/** Deeper names are dropped, which reads the part above them: never less strict. */
+const MAX_PATH = 4;
+
+const under = (name: string | null, path: Path): Path => [name, ...path].slice(0, MAX_PATH);
+
+/** The variable at the start of `data.rows[0].id`, and the names after it. */
+const memberPath = (raw: AstNode): { root: AstNode; path: Path } => {
+  const path: (string | null)[] = [];
+  let at = unwrapChain(raw)!;
+  while (at.type === "MemberExpression") {
+    path.unshift(propertyName(at));
+    at = unwrapChain(at.object)!;
+  }
+  return { root: at, path };
+};
+
+/** Where a recorded write lands inside its variable: `[]` for the whole of it. */
+const writePath = (w: AstNode): Path => {
+  const by = w.parent as AstNode | undefined;
+  if (by?.type === "AssignmentExpression" && by.right === w) return memberPath(by.left).path;
+  return by?.type === "CallExpression" ? [null] : []; // `list.push(w)`
+};
+
+/** Can a write to `a` change what reading `b` gives? */
+const touches = (a: Path, b: Path): boolean => {
+  for (let i = 0; i < Math.min(a.length, b.length); i++) if (a[i] !== null && b[i] !== null && a[i] !== b[i]) return false;
+  return true;
+};
 
 /** `req`, `request`, `ctx`, or `ctx.request`. */
 const isRequestObject = (raw: AstNode | null | undefined, ctx: RequestDataContext): boolean => {
@@ -53,7 +105,7 @@ const isRequestObject = (raw: AstNode | null | undefined, ctx: RequestDataContex
   return n?.type === "Identifier" && REQUEST_ROOTS.has(n.name) && ctx.taintedBindings.hasRef(n);
 };
 
-const enclosingFunction = (n: AstNode): AstNode | null => {
+export const enclosingFunction = (n: AstNode): AstNode | null => {
   let at = n.parent as AstNode | null | undefined;
   while (at && !isFunctionLike(at)) at = at.parent as AstNode | null | undefined;
   return at ?? null;
@@ -79,12 +131,41 @@ const isRequestParameter = (param: AstNode): boolean => {
   return args.length === 0 && (!type || UNCHECKED_TYPES.has(type.type) || (type.type === "TSTypeReference" && type.typeName?.name === "Record"));
 };
 
-/** Every expression a function tests, as text. One walk per function, however many values are asked about. */
-const checkedTexts = new WeakMap<AstNode, Set<string>>();
+const texts = new WeakMap<AstNode, string>();
 
-const collectCheckedTexts = (fn: AstNode, textOf: (n: AstNode) => string): Set<string> => {
-  const checked = new Set<string>();
-  const add = (n: AstNode | null | undefined): void => void (n && checked.add(textOf(n)));
+/** Source text without spacing and without the two spellings of one member: `data["id"]` is `data.id`. */
+const textOf = (n: AstNode, ctx: RequestDataContext): string => {
+  let text = texts.get(n);
+  if (text === undefined) {
+    text = ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "").replace(/\[(["'`])([A-Za-z_$][\w$]*)\1\]/g, ".$2");
+    texts.set(n, text);
+  }
+  return text;
+};
+
+// ---------------------------------------------------------------------------
+// Checks that count anywhere in the function
+// ---------------------------------------------------------------------------
+
+/** What a function tests, as text, each with the places it is tested. One walk per function. */
+const checkedTexts = new WeakMap<AstNode, Map<string, AstNode[]>>();
+
+const SEARCHES = new Set(["includes", "has", "indexOf"]);
+const LIST_FILLERS = new Set(["push", "unshift", "add", "set"]);
+
+const checkedIn = (fn: AstNode, ctx: RequestDataContext): Map<string, AstNode[]> => {
+  let checked = checkedTexts.get(fn);
+  if (checked) return checked;
+  checkedTexts.set(fn, (checked = new Map()));
+  const add = (n: AstNode | null | undefined): void => {
+    if (!n) return;
+    const text = textOf(n, ctx);
+    checked!.set(text, [...(checked!.get(text) ?? []), n]);
+  };
+  /** `list` + value put into it, and names of indexes that only take an element out. */
+  const filled = new Set<string>();
+  const removedAt = new Set<string>();
+  const calls: AstNode[] = [];
   const visit = (n: AstNode): void => {
     if (n.type === "UnaryExpression" && n.operator === "typeof") {
       // `typeof x === "string"` proves nothing here: a string is what injects.
@@ -92,114 +173,1041 @@ const collectCheckedTexts = (fn: AstNode, textOf: (n: AstNode) => string): Set<s
       if (["number", "bigint", "boolean"].includes(String(other?.value))) add(n.argument);
     } else if (n.type === "SwitchStatement") {
       add(n.discriminant);
-    } else if (n.type === "CallExpression" && CHECKS.has(getMethodName(n) ?? getCalleeName(n) ?? "")) {
-      if (getMethodName(n) === "match") add(unwrapChain(n.callee)?.object as AstNode);
-      for (const arg of n.arguments as AstNode[]) {
-        add(arg);
-        // `String(x)`, `Number(x)`: the check is about `x` all the same.
-        if (arg.type === "CallExpression") for (const inner of arg.arguments as AstNode[]) add(inner);
-      }
+    } else if (n.type === "CallExpression") {
+      const method = getMethodName(n) ?? getCalleeName(n) ?? "";
+      const on = unwrapChain(n.callee)?.object as AstNode | undefined;
+      if (CHECKS.has(method)) calls.push(n);
+      else if (getCalleeName(n) === "Array.isArray" && n.arguments[0]) checked!.set(`Array.isArray:${textOf(n.arguments[0], ctx)}`, [n]);
+      else if (on && LIST_FILLERS.has(method)) for (const arg of n.arguments as AstNode[]) filled.add(`${textOf(on, ctx)}<${textOf(arg, ctx)}`);
+      else if (on && method === "splice" && n.arguments[0]) removedAt.add(`${textOf(on, ctx)}<${textOf(n.arguments[0], ctx)}`);
     }
   };
   walk(fn, { enter: visit });
+
+  /**
+   * `if (seen.indexOf(id) === -1) seen.push(id)` keeps a list free of repeats, and
+   * `list.splice(list.indexOf(id), 1)` takes one out. Neither turns a value away.
+   */
+  const isBookkeeping = (call: AstNode, method: string): boolean => {
+    const on = unwrapChain(call.callee)?.object as AstNode | undefined;
+    const value = (call.arguments as AstNode[])[0];
+    if (!on || !value || !SEARCHES.has(method)) return false;
+    const list = textOf(on, ctx);
+    if (filled.has(`${list}<${textOf(value, ctx)}`)) return true;
+    const holder = call.parent?.type === "VariableDeclarator" && call.parent.id?.type === "Identifier" ? (call.parent.id as AstNode) : call;
+    return method === "indexOf" && removedAt.has(`${list}<${textOf(holder, ctx)}`);
+  };
+  for (const n of calls) {
+    const method = getMethodName(n) ?? getCalleeName(n) ?? "";
+    if (isBookkeeping(n, method)) continue;
+    if (method === "match") add(unwrapChain(n.callee)?.object as AstNode);
+    for (const arg of n.arguments as AstNode[]) {
+      add(arg);
+      // `String(x)`, `Number(x)`: the check is about `x` all the same.
+      if (arg.type === "CallExpression") for (const inner of arg.arguments as AstNode[]) add(inner);
+    }
+  }
   return checked;
 };
 
-/** `if (isNaN(x)) …`, `ALLOWED.includes(x)`, `/^\d+$/.test(x)`, `typeof x === "number"` in the same function. */
-const isCheckedNearby = (value: AstNode, ctx: RequestDataContext): boolean => {
-  const fn = enclosingFunction(value);
-  if (!fn) return false;
-  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "");
-  let checked = checkedTexts.get(fn);
-  if (!checked) checkedTexts.set(fn, (checked = collectCheckedTexts(fn, textOf)));
-  return checked.has(textOf(value));
+/** Does `fn` declare this binding, itself or in a block of its own? */
+const declares = (fn: AstNode, binding: Binding): boolean => {
+  for (let at: AstNode | null | undefined = binding.declNode; at; at = at.parent as AstNode | null | undefined) if (at === fn) return true;
+  return false;
 };
 
-const RELATIONAL = new Set([">", ">=", "<", "<="]);
-
-const conjuncts = (test: AstNode): AstNode[] =>
-  test.type === "LogicalExpression" && test.operator === "&&" ? [...conjuncts(test.left), ...conjuncts(test.right)] : [test];
-
 /**
- * Inside `if (x > 0) { … }`, `x` is a number or text that spells one: a comparison
- * with a number is false for anything else, so `1 OR 1=1` never gets in.
+ * `const isSql = /\bselect\b/i.test(x)`, where it came out true: the text has that word
+ * in it, and whatever else the caller wrote. Where it came out false it may have refused.
  */
-export const isNumberHere = (value: AstNode, ctx: RequestDataContext): boolean => {
-  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s|\?|!/g, "");
-  const text = textOf(value);
-  const isNumber = (n: AstNode): boolean => n.type === "Literal" && typeof n.value === "number";
-  const proves = (test: AstNode): boolean =>
-    conjuncts(test).some((c) => c.type === "BinaryExpression" && RELATIONAL.has(c.operator) && ((isNumber(c.right) && textOf(c.left) === text) || (isNumber(c.left) && textOf(c.right) === text)));
-  let from = value;
-  for (let at = value.parent as AstNode | null | undefined; at && !isFunctionLike(at); from = at, at = at.parent as AstNode | null | undefined) {
-    const test = (at.type === "IfStatement" || at.type === "ConditionalExpression") && at.consequent === from ? at.test : at.type === "LogicalExpression" && at.operator === "&&" && at.right === from ? at.left : null;
-    if (!test || !proves(test)) continue;
-    // Written again inside the branch: the test spoke of the old value.
-    const root = text.split(/[.[]/)[0]!;
-    if (findDescendant(from, (n) => n.type === "AssignmentExpression" && textOf(n.left).split(/[.[]/)[0] === root && (textOf(n.left) === root || text.startsWith(textOf(n.left)))) === null) return true;
+const isWordSearch = (tested: AstNode, value: AstNode, ctx: RequestDataContext): boolean => {
+  const call = tested.parent as AstNode | undefined;
+  const pattern = call?.type === "CallExpression" && getMethodName(call) === "test" ? unwrapChain(call.callee)?.object?.regex?.pattern : undefined;
+  if (typeof pattern !== "string" || !/^[\w\s|()?:\\]+$/.test(pattern)) return false;
+  for (let g = guardsAt(value); g; g = g.next) {
+    const test = unwrap(g.test)!;
+    if (g.holds && !g.bare && (test === call || unwrap(constInitializer(ctx.scope.resolveIdentifier(test))) === call)) return true;
   }
   return false;
 };
 
-/** Text with only literals and proven numbers in it: a default, not the sanitised form of another write. */
-const isPlain = (n: AstNode, ctx: RequestDataContext): boolean =>
-  n.type === "Literal" ||
-  (n.type === "TemplateLiteral" && (n.expressions as AstNode[]).every((e) => isPlain(e, ctx))) ||
-  (n.type === "BinaryExpression" && n.operator === "+" && isPlain(n.left, ctx) && isPlain(n.right, ctx)) ||
-  ((n.type === "Identifier" || n.type === "MemberExpression") && isNumberHere(n, ctx));
+/** `if (isNaN(x)) …`, `ALLOWED.includes(x)`, `/^\d+$/.test(x)`, `typeof x === "number"` in the same function, or in one around it that `x` comes from. */
+const isCheckedNearby = (value: AstNode, ctx: RequestDataContext): boolean => {
+  let fn = enclosingFunction(value);
+  if (!fn) return false;
+  const text = textOf(value, ctx);
+  if (checkedIn(fn, ctx).get(text)?.some((n) => !isWordSearch(n, value, ctx))) return true;
+  const root = ctx.scope.resolveIdentifier(memberPath(value).root);
+  if (!root) return false;
+  while (!declares(fn, root) && (fn = enclosingFunction(fn))) {
+    // Another callback may use the same name for something else.
+    if (checkedIn(fn, ctx).get(text)?.some((n) => ctx.scope.resolveIdentifier(memberPath(n).root) === root)) return true;
+  }
+  return false;
+};
 
-export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDataContext, writesTo: WritesTo, hops = MAX_HOPS): boolean => {
+// ---------------------------------------------------------------------------
+// Comparisons that count where they hold
+// ---------------------------------------------------------------------------
+
+/** For which parts of the named value a comparison speaks. */
+type Covers = (part: Path) => boolean;
+/** Text of a value → what is settled about it. */
+type Facts = ReadonlyMap<string, Covers>;
+
+const NOTHING: Facts = new Map();
+const ALL_OF_IT: Covers = () => true;
+
+const either = (a: Facts, b: Facts): Facts => {
+  if (a.size === 0) return b;
+  if (b.size === 0) return a;
+  const out = new Map(a);
+  for (const [text, covers] of b) {
+    const known = a.get(text);
+    out.set(text, known ? (part) => known(part) || covers(part) : covers);
+  }
+  return out;
+};
+
+const both = (a: Facts, b: Facts): Facts => {
+  const out = new Map<string, Covers>();
+  for (const [text, covers] of a) {
+    const other = b.get(text);
+    if (other) out.set(text, (part) => covers(part) && other(part));
+  }
+  return out;
+};
+
+const RELATIONAL = new Set([">", ">=", "<", "<="]);
+const WRAPPERS = new Set(["ParenthesizedExpression", "TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression", "ChainExpression", "AwaitExpression"]);
+
+/** The expression inside parentheses, a type assertion, `?.` or `await`. */
+export const unwrap = (raw: AstNode | null | undefined): AstNode | null => {
+  let n = raw ?? null;
+  while (n && WRAPPERS.has(n.type)) n = (n.expression ?? n.argument) as AstNode;
+  return n;
+};
+
+const isNothing = (n: AstNode): boolean => (n.type === "Literal" && n.value === null) || (n.type === "Identifier" && n.name === "undefined");
+const isNumberLiteral = (n: AstNode): boolean => n.type === "Literal" && typeof n.value === "number";
+
+/** Words of a name: `validateWabaFlows` → validate, waba, flows. */
+const wordsOf = (name: string): string[] => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/);
+const VALIDATOR_WORDS = new Set(["valid", "validate", "validated", "validator", "check", "checks", "checked", "assert", "verify", "verified"]);
+
+/** Those of them that look at the text itself. `check` and `verify` may ask the database. */
+const JUDGES_TEXT = new Set(["valid", "validate", "validated", "validator", "assert"]);
+
+/** A function named for checking what it is given: `isValidId`, `validateFlows`, `assertId`. */
+export const isValidator = (call: AstNode | null): call is AstNode =>
+  call?.type === "CallExpression" && wordsOf(getMethodName(call) ?? "").some((w) => VALIDATOR_WORDS.has(w));
+
+const serverHeld = new WeakMap<Binding, boolean>();
+
+/**
+ * Is this something the server decided: a literal, a constant, today's date, a fixed
+ * list? A parameter may hold anything, so it is not.
+ */
+const isServerValue = (n: AstNode, ctx: RequestDataContext, writesTo: WritesTo, open: Set<Binding> = new Set()): boolean => {
+  if (n.type === "Literal") return true;
+  if (looksCallerControlled(n, ctx.taintedBindings)) return false;
+  const reads = collectDescendants(n, (x) => x.type === "Identifier", undefined, true).filter((x) => {
+    const by = x.parent as AstNode | undefined;
+    return x === n || !((by?.type === "MemberExpression" && by.property === x && !by.computed) || (by?.type === "Property" && by.key === x && !by.computed && !by.shorthand));
+  });
+  return reads.every((id) => {
+    const binding = ctx.scope.resolveIdentifier(id);
+    if (!binding || ["import", "function", "class"].includes(binding.kind)) return true;
+    if (binding.kind === "param") return false;
+    if (open.has(binding)) return true; // `n = n + 1` adds nothing new
+    let known = serverHeld.get(binding);
+    if (known === undefined) {
+      const isFirst = open.size === 0;
+      open.add(binding);
+      known = writesTo(binding, ctx).every((w) => isServerValue(sourceOf(w) ?? w, ctx, writesTo, open));
+      // Judged on the way to another variable, the answer may lean on that one.
+      if (isFirst) serverHeld.set(binding, known);
+    }
+    return known;
+  });
+};
+
+/** The expression a destructured or loop variable takes its value from, given the write recorded for it. */
+export const sourceOf = (w: AstNode): AstNode | null => {
+  if (w.type === "ForOfStatement" || w.type === "ForInStatement") return w.right as AstNode;
+  if (w.type !== "Property" && w.type !== "RestElement" && !/Pattern$/.test(w.type)) return w;
+  let at: AstNode | null | undefined = w;
+  while (at && at.type !== "VariableDeclarator" && at.type !== "AssignmentExpression") at = at.parent as AstNode | null | undefined;
+  return ((at?.type === "VariableDeclarator" ? at.init : at?.right) as AstNode | undefined) ?? null;
+};
+
+/** `COLUMNS` in `COLUMNS[x]`: fixed when it is written, so a name found in it is one of ours. */
+const isFixedMap = (n: AstNode, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  const binding = n.type === "Identifier" ? ctx.scope.resolveIdentifier(n) : null;
+  return isServerValue(n, ctx, writesTo) && (!binding || writesTo(binding, ctx).every((w) => writePath(w).length === 0));
+};
+
+/** `^…$` around the whole pattern, or a pattern kept under a name. */
+const matchesWhole = (pattern: AstNode | null, ctx: RequestDataContext): boolean => {
+  const n = pattern?.type === "Identifier" ? (constInitializer(ctx.scope.resolveIdentifier(pattern)) ?? pattern) : pattern;
+  const source = n?.regex?.pattern as string | undefined;
+  return source === undefined ? n?.type !== "Literal" : /^\^[\s\S]*\$$/.test(source);
+};
+
+/** `COLS.includes(String(s).toLowerCase())` finds `s` in another spelling. */
+const spelled = (raw: AstNode | null | undefined): AstNode | null => {
+  const n = unwrap(raw);
+  if (n?.type !== "CallExpression") return n;
+  const callee = unwrapChain(n.callee);
+  if (callee?.type === "Identifier" && (callee.name === "String" || callee.name === "Number")) return spelled(n.arguments[0]);
+  return callee?.type === "MemberExpression" && ["trim", "toString", "toLowerCase", "toUpperCase"].includes(propertyName(callee) ?? "") ? spelled(callee.object) : n;
+};
+
+const answers = new WeakMap<AstNode, [Facts | undefined, Facts | undefined]>();
+
+/** What is known once `raw` came out true (`holds`), or false. */
+const factsOf = (raw: AstNode | null | undefined, holds: boolean, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const n = unwrap(raw);
+  if (!n) return NOTHING;
+  let known = answers.get(n);
+  if (!known) answers.set(n, (known = [undefined, undefined]));
+  const slot = holds ? 1 : 0;
+  if (known[slot] === undefined) {
+    known[slot] = NOTHING; // while judging it: a flag that depends on itself settles nothing
+    known[slot] = readTest(n, holds, ctx, writesTo);
+  }
+  return known[slot]!;
+};
+
+const readTest = (n: AstNode, holds: boolean, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const next = (x: AstNode | null | undefined, h = holds): Facts => factsOf(x, h, ctx, writesTo);
+  const about = (x: AstNode | null | undefined, covers = ALL_OF_IT): Facts =>
+    x?.type === "Identifier" || x?.type === "MemberExpression" ? new Map([[textOf(x, ctx), covers]]) : NOTHING;
+  switch (n.type) {
+    case "UnaryExpression":
+      return n.operator === "!" ? next(n.argument, !holds) : NOTHING;
+    case "LogicalExpression":
+      if (n.operator === "??") return NOTHING;
+      return (n.operator === "&&") === holds ? either(next(n.left), next(n.right)) : both(next(n.left), next(n.right));
+    case "BinaryExpression": {
+      const [a, b] = [unwrap(n.left), unwrap(n.right)];
+      if (!a || !b) return NOTHING;
+      if (n.operator === "in") return holds && isFixedMap(b, ctx, writesTo) ? about(spelled(a)) : NOTHING;
+      const search = [a, b].find((x) => x.type === "CallExpression" && getMethodName(x) === "indexOf");
+      if (search) return readIndex(n, a, b, holds, ctx, writesTo);
+      if (RELATIONAL.has(n.operator)) {
+        // A comparison with a number is false for anything else, so `1 OR 1=1` never gets in.
+        const compared = isNumberLiteral(b) ? a : isNumberLiteral(a) ? b : null;
+        const settledIt = compared && holds ? about(spelled(compared)) : NOTHING;
+        // `errors.length > 0`: what filled `errors` looked at the value.
+        return either(settledIt, compared?.type === "MemberExpression" && propertyName(compared) === "length" ? readAnswer(compared, ctx, writesTo) : NOTHING);
+      }
+      if (!/^[!=]==?$/.test(n.operator)) return NOTHING;
+      const same = n.operator.startsWith("=") === holds;
+      const [value, other] = isNothing(a) || (a.type === "Literal" && b.type !== "Literal") ? [b, a] : [a, b];
+      // `COLUMNS[x] !== undefined` is `COLUMNS[x]` in longer words, `ok === false` is `!ok`.
+      if (isNothing(other)) return same ? next(value, false) : next(value, true);
+      if (other.type === "Literal" && typeof other.value === "boolean") return either(next(value, other.value === same), readAnswer(value, ctx, writesTo));
+      let facts = readAnswer(value, ctx, writesTo);
+      if (value.type === "UnaryExpression" && value.operator === "typeof") {
+        return same && ["number", "bigint", "boolean"].includes(String(other.value)) ? about(unwrap(value.argument)) : facts;
+      }
+      if (!same) return facts;
+      if (isServerValue(other, ctx, writesTo)) facts = either(facts, either(about(spelled(value)), flagFacts(value, other, ctx, writesTo)));
+      if (isServerValue(value, ctx, writesTo)) facts = either(facts, about(spelled(other)));
+      return facts;
+    }
+    case "MemberExpression":
+      return either(holds && n.computed && isFixedMap(unwrap(n.object)!, ctx, writesTo) ? about(spelled(n.property)) : NOTHING, readAnswer(n, ctx, writesTo));
+    case "Identifier": {
+      const init = constInitializer(ctx.scope.resolveIdentifier(n));
+      return either(init ? next(init) : holds ? flagFacts(n, null, ctx, writesTo) : NOTHING, readAnswer(n, ctx, writesTo));
+    }
+    case "CallExpression":
+      return readCall(n, holds, ctx, writesTo);
+    default:
+      return NOTHING;
+  }
+};
+
+/** `LIST.indexOf(x)` compared with -1 or 0. */
+const readIndex = (test: AstNode, a: AstNode, b: AstNode, holds: boolean, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const minusOne = (x: AstNode): boolean => x.type === "UnaryExpression" && x.operator === "-" && x.argument?.value === 1;
+  if (a.type !== "CallExpression") return NOTHING;
+  const isFound =
+    (minusOne(b) && ((/^!==?$/.test(test.operator) || test.operator === ">") ? holds : /^===?$/.test(test.operator) ? !holds : false)) ||
+    (b.type === "Literal" && b.value === 0 && (test.operator === ">=" ? holds : test.operator === "<" ? !holds : false));
+  return isFound && isAllowlist(a, ctx, writesTo) ? new Map(spelledText(a.arguments[0], ctx)) : NOTHING;
+};
+
+const spelledText = (raw: AstNode | null | undefined, ctx: RequestDataContext): [string, Covers][] => {
+  const n = spelled(raw);
+  return n?.type === "Identifier" || n?.type === "MemberExpression" ? [[textOf(n, ctx), ALL_OF_IT]] : [];
+};
+
+/** Is the list searched by this call one the caller has no hand in? */
+const isAllowlist = (call: AstNode, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  const on = unwrap(unwrapChain(call.callee)?.object as AstNode | undefined);
+  const value = call.arguments[0] as AstNode | undefined;
+  const fn = enclosingFunction(call);
+  if (!on || !value || !isServerValue(on, ctx, writesTo)) return false;
+  // A list this function puts the value into is a note of what was seen.
+  return !fn || isCheckedValue(fn, value, ctx);
+};
+
+const isCheckedValue = (fn: AstNode, value: AstNode, ctx: RequestDataContext): boolean => checkedIn(fn, ctx).has(textOf(value, ctx));
+
+const readCall = (n: AstNode, holds: boolean, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const method = getMethodName(n) ?? "";
+  const args = n.arguments as AstNode[];
+  const callee = unwrapChain(n.callee)!;
+  const on = callee.type === "MemberExpression" ? unwrap(callee.object) : null;
+  const value = (): Facts => new Map(spelledText(args[0], ctx));
+  switch (method) {
+    case "Boolean":
+      return factsOf(args[0], holds, ctx, writesTo);
+    case "isNaN":
+      return holds ? NOTHING : value();
+    case "isInteger":
+    case "isSafeInteger":
+    case "isFinite":
+    case "isUUID":
+    case "isUuid":
+    case "isInt":
+    case "isNumeric":
+      return holds ? value() : NOTHING;
+    case "includes":
+    case "has":
+      return holds && isAllowlist(n, ctx, writesTo) ? value() : NOTHING;
+    case "hasOwnProperty":
+      return holds && on && isFixedMap(on, ctx, writesTo) ? value() : NOTHING;
+    case "hasOwn":
+      return holds && args[1] && isFixedMap(unwrap(args[0])!, ctx, writesTo) ? new Map(spelledText(args[1], ctx)) : NOTHING;
+    case "call": {
+      // `Object.prototype.hasOwnProperty.call(COLUMNS, key)`
+      const own = on?.type === "MemberExpression" && propertyName(on) === "hasOwnProperty";
+      return holds && own && args[1] && isFixedMap(unwrap(args[0])!, ctx, writesTo) ? new Map(spelledText(args[1], ctx)) : NOTHING;
+    }
+    case "get":
+      return holds && on && isFixedMap(on, ctx, writesTo) ? value() : NOTHING;
+    case "isValid":
+      // `moment(day, "YYYY-MM-DD", true).isValid()`: strict, so nothing may follow the date.
+      if (args.length === 0) return holds && on?.type === "CallExpression" && on.arguments[2]?.value === true ? new Map(spelledText(on.arguments[0], ctx)) : NOTHING;
+      break;
+    case "test":
+    case "exec":
+      return holds && matchesWhole(on, ctx) ? value() : NOTHING;
+    case "match":
+      return holds && matchesWhole(unwrap(args[0]), ctx) ? new Map(spelledText(on, ctx)) : NOTHING;
+    case "every":
+    case "some":
+      // `ids.every((id) => id > 0)` settles each element; so does a `some` that finds no bad one.
+      if (method === "some" && holds) return on && isFixedMap(on, ctx, writesTo) ? equalToElement(args[0], ctx) : NOTHING;
+      return on && (method === "every") === holds ? readElements(on, args[0], holds, ctx, writesTo) : NOTHING;
+  }
+  return isValidator(n) ? vouchedBy(n, ctx, holds) : NOTHING;
+};
+
+/** What a function returns, when that is all it does. */
+const onlyResult = (fn: AstNode | null | undefined): AstNode | null => {
+  if (!isFunctionLike(fn) || !fn!.body) return null;
+  if (fn!.body.type !== "BlockStatement") return fn!.body as AstNode;
+  const [only, ...more] = fn!.body.body as AstNode[];
+  return only?.type === "ReturnStatement" && more.length === 0 ? (only.argument as AstNode | null) : null;
+};
+
+/** `COLUMNS.some((c) => c === sort)`: `sort` is one of the list. */
+const equalToElement = (callback: AstNode | undefined, ctx: RequestDataContext): Facts => {
+  const result = unwrap(onlyResult(callback));
+  const element = callback?.params?.[0] as AstNode | undefined;
+  if (result?.type !== "BinaryExpression" || !/^===?$/.test(result.operator) || element?.type !== "Identifier") return NOTHING;
+  const [a, b] = [unwrap(result.left)!, unwrap(result.right)!];
+  const isElement = (n: AstNode): boolean => memberPath(n).root.type === "Identifier" && memberPath(n).root.name === element.name;
+  return isElement(a) !== isElement(b) ? new Map(spelledText(isElement(a) ? b : a, ctx)) : NOTHING;
+};
+
+const readElements = (list: AstNode, callback: AstNode | undefined, holds: boolean, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  // `ids.every(isUuid)`, and the same function written here.
+  if (holds && (callback?.type === "Identifier" || callback?.type === "MemberExpression")) {
+    const name = callback.type === "Identifier" ? callback.name : (propertyName(callback) ?? "");
+    if (CHECKS.has(name) || wordsOf(name).some((w) => JUDGES_TEXT.has(w))) return new Map([[textOf(list, ctx), ALL_OF_IT]]);
+    const fn = callback.type === "Identifier" ? ctx.scope.resolveIdentifier(callback)?.initNode : null;
+    return isFunctionLike(fn) ? readElements(list, fn!, holds, ctx, writesTo) : NOTHING;
+  }
+  const element = callback?.params?.[0] as AstNode | undefined;
+  const result = onlyResult(callback);
+  if (!result || element?.type !== "Identifier") return NOTHING;
+  let facts: Facts = NOTHING;
+  for (const [text, covers] of factsOf(result, holds, ctx, writesTo)) {
+    if (text !== element.name && !text.startsWith(`${element.name}.`)) continue;
+    const names = text.split(".").slice(1);
+    const covered: Covers = (part) => part.length > names.length && names.every((name, i) => part[i + 1] === name) && covers(part.slice(names.length + 1));
+    facts = either(facts, new Map([[textOf(list, ctx), names.length === 0 ? ALL_OF_IT : covered]]));
+  }
+  return facts;
+};
+
+/** `let ok = false; if (COLUMNS[x]) ok = true;`: where `ok` is what the test wants, one of the writes that made it so has run. */
+const flagFacts = (flag: AstNode, wanted: AstNode | null, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const binding = flag.type === "Identifier" ? ctx.scope.resolveIdentifier(flag) : null;
+  if (binding?.kind !== "let" && binding?.kind !== "var") return NOTHING;
+  let facts: Facts | null = null;
+  for (const w of writesTo(binding, ctx)) {
+    // eslint-disable-next-line eqeqeq -- the test in the code may be loose, so this must be too
+    if (w.type === "Literal" && (wanted ? wanted.type === "Literal" && w.value != wanted.value : !w.value)) continue;
+    const here = heldAt(w, ctx, writesTo);
+    facts = facts ? both(facts, here) : here;
+  }
+  return facts ?? NOTHING;
+};
+
+const THROWS_RE = /^(?:assert|validate|ensure)/i;
+
+/** What a passed test settles. */
+const factsBehind = (g: Guard, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  if (g.bare) {
+    const fn = functionInFile(g.test, ctx);
+    if (fn ? findDescendant(fn.body, (x) => x.type === "ThrowStatement", isFunctionLike) === null : !THROWS_RE.test(getMethodName(g.test) ?? "")) return NOTHING;
+  }
+  const facts = factsOf(g.test, g.holds, ctx, writesTo);
+  if (!g.only || facts.size === 0) return facts;
+  const text = textOf(g.only, ctx);
+  const covers = facts.get(text);
+  return covers ? new Map([[text, covers]]) : NOTHING;
+};
+
+/** Everything settled where `n` stands. */
+const heldAt = (n: AstNode, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  let facts: Facts = NOTHING;
+  for (let g = guardsAt(n); g && !g.crossed; g = g.next) facts = either(facts, factsBehind(g, ctx, writesTo));
+  return facts;
+};
+
+/** `errors`, `errors.length`, `result.error`: the variable holds the answer of a validator. */
+const readAnswer = (n: AstNode, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const root = ctx.scope.resolveIdentifier(memberPath(n).root);
+  if (!root || !["const", "let", "var"].includes(root.kind)) return NOTHING;
+  const writes = writesTo(root, ctx);
+  const call = writes.length === 1 ? unwrap(sourceOf(writes[0]!)) : null;
+  return isValidator(call) ? vouchedBy(call, ctx, false) : NOTHING;
+};
+
+/** The function behind `check(x)` or `this.check(x)`, when it stands in this file. */
+export const functionInFile = (call: AstNode, ctx: Pick<RequestDataContext, "scope">): AstNode | null => {
+  const callee = unwrapChain(call.callee);
+  if (callee?.type === "Identifier") {
+    const binding = ctx.scope.resolveIdentifier(callee);
+    const fn = binding?.kind === "function" || binding?.kind === "const" ? binding.initNode : null;
+    return isFunctionLike(fn) ? fn! : null;
+  }
+  if (callee?.type !== "MemberExpression" || callee.object?.type !== "ThisExpression") return null;
+  const name = propertyName(callee);
+  for (let at = call.parent as AstNode | null | undefined; at; at = at.parent as AstNode | null | undefined) {
+    if (at.type !== "ClassBody") continue;
+    const member = (at.body as AstNode[]).find((m) => !m.computed && m.key?.name === name && isFunctionLike(m.value));
+    return (member?.value as AstNode | undefined) ?? null;
+  }
+  return null;
+};
+
+/**
+ * What a validator settles about its arguments. One whose body is in this file is read:
+ * it has to test the value, or the field of it that is used. One out of sight is
+ * believed about a value handed to it alone; about an object it says too little,
+ * because which fields it looks at cannot be seen.
+ */
+const vouchedBy = (call: AstNode, ctx: RequestDataContext, holds: boolean): Facts => {
+  const fn = functionInFile(call, ctx);
+  // `if (await checkEmail(email)) return;` goes on with any text that is not taken yet.
+  if (!fn && !holds && !wordsOf(getMethodName(call) ?? "").some((w) => JUDGES_TEXT.has(w))) return NOTHING;
+  let facts: Facts = NOTHING;
+  for (const [i, raw] of (call.arguments as AstNode[]).entries()) {
+    const arg = unwrap(raw);
+    if (arg?.type !== "Identifier" && arg?.type !== "MemberExpression") continue;
+    const covers: Covers = (part) => {
+      const field = part.filter((name) => name !== null).at(-1);
+      if (!fn) return field === undefined;
+      const param = fn.params[i]?.type === "AssignmentPattern" ? fn.params[i].left : fn.params[i];
+      const tested = [...checkedIn(fn, ctx).keys()];
+      if (field !== undefined) return tested.some((text) => text === field || text.endsWith(`.${field}`));
+      return param?.type === "Identifier" && tested.some((text) => text === param.name || text.startsWith(`${param.name}.`));
+    };
+    facts = either(facts, new Map([[textOf(arg, ctx), covers]]));
+  }
+  return facts;
+};
+
+/** A test that has been passed on the way to a node, nearest first. */
+interface Guard {
+  test: AstNode;
+  holds: boolean;
+  /** Passed outside the function the node is in: a callback may run much later. */
+  crossed: boolean;
+  /** Where the test and what depends on it end. A write after this undoes it. */
+  end: number;
+  /** `if (!COLS[s]) s = "id";` settles `s` and nothing else. */
+  only: AstNode | null;
+  /** `assertId(id);`: nobody reads the answer, so it has to be one that throws. */
+  bare: boolean;
+  next: Guard | null;
+}
+
+const guards = new WeakMap<AstNode, { first: Guard | null }>();
+
+/** Does this statement never let the one after it run? */
+const leaves = (s: AstNode | null | undefined): boolean => {
+  if (!s) return false;
+  if (["ReturnStatement", "ThrowStatement", "ContinueStatement", "BreakStatement"].includes(s.type)) return true;
+  if (s.type === "BlockStatement") return leaves((s.body as AstNode[]).at(-1));
+  return s.type === "IfStatement" && leaves(s.consequent) && leaves(s.alternate);
+};
+
+/** `if (dir !== "asc" && dir !== "desc") dir = "asc";`: the variable that is put right, or null. */
+const putRight = (s: AstNode): AstNode | null => {
+  const only = s.consequent.type === "BlockStatement" ? (s.consequent.body.length === 1 ? s.consequent.body[0] : null) : s.consequent;
+  const set = !s.alternate && only?.type === "ExpressionStatement" ? unwrapChain(only.expression) : null;
+  return set?.type === "AssignmentExpression" && set.operator === "=" && set.right.type === "Literal" ? (set.left as AstNode) : null;
+};
+
+/** The validator a statement does nothing but call. */
+const bareValidator = (s: AstNode): AstNode | null => {
+  const call = s.type === "ExpressionStatement" ? unwrap(s.expression) : null;
+  return isValidator(call) ? call : null;
+};
+
+const guardsAt = (n: AstNode): Guard | null => {
+  // Climb to a node already answered, then come back down filling in the rest.
+  const chain: AstNode[] = [];
+  let at: AstNode | null | undefined = n;
+  while (at && !guards.has(at)) {
+    chain.push(at);
+    at = at.parent as AstNode | null | undefined;
+  }
+  let first = at ? guards.get(at)!.first : null;
+  for (let i = chain.length - 1; i >= 0; i--) {
+    const node = chain[i]!;
+    const by = node.parent as AstNode | null | undefined;
+    if (by) {
+      const passed = (test: AstNode, holds: boolean): void => void (first = { test, holds, crossed: false, end: test.end, only: null, bare: false, next: first });
+      if (by.type === "IfStatement" || by.type === "ConditionalExpression") {
+        if (node !== by.test) passed(by.test, node === by.consequent);
+      } else if (by.type === "LogicalExpression" && by.operator !== "??" && node === by.right) {
+        passed(by.left, by.operator === "&&");
+      } else if (isFunctionLike(by) && node === by.body) {
+        for (let g = first, copy: Guard | null = null; g; g = g.next) {
+          const outer: Guard = { ...g, crossed: true, next: null };
+          if (copy) copy.next = outer;
+          else first = outer;
+          copy = outer;
+        }
+      } else if (by.type === "BlockStatement" || by.type === "Program" || by.type === "SwitchCase") {
+        const list = (by.type === "SwitchCase" ? by.consequent : by.body) as AstNode[];
+        guards.set(node, { first });
+        for (const s of list) {
+          guards.set(s, { first });
+          if (s.type === "IfStatement" && leaves(s.consequent) !== leaves(s.alternate)) passed(s.test, !leaves(s.consequent));
+          else {
+            const only = s.type === "IfStatement" ? putRight(s) : null;
+            const call = bareValidator(s);
+            if (only) first = { test: s.test, holds: false, crossed: false, end: s.end, only, bare: false, next: first };
+            else if (call) first = { test: call, holds: true, crossed: false, end: s.end, only: null, bare: true, next: first };
+          }
+        }
+        first = guards.get(node)!.first;
+        continue;
+      }
+    }
+    guards.set(node, { first });
+  }
+  return first;
+};
+
+/**
+ * Has a comparison settled this value where `at` stands? `x > 0` makes it a number,
+ * `x === "a"` and `COLUMNS[x]` make it one of ours. A write in between undoes that.
+ */
+const isSettledAt = (value: AstNode, part: Path, at: AstNode, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  let guard = guardsAt(at);
+  if (!guard) return false;
+  const text = textOf(value, ctx);
+  const own = memberPath(value);
+  const root = ctx.scope.resolveIdentifier(own.root);
+  if (at !== value && (own.root.type !== "Identifier" || ctx.scope.getBinding(own.root.name, at) !== root)) return false;
+  for (; guard; guard = guard.next) {
+    if (!factsBehind(guard, ctx, writesTo).get(text)?.(part)) continue;
+    if (!root) return !guard.crossed;
+    const writes = writesTo(root, ctx).filter((w) => touches(writePath(w), own.path));
+    const [from, to] = [guard.end, at.start];
+    if (guard.crossed || at !== value ? writes.length <= 1 : !writes.some((w) => w.start >= from && w.start < to)) return true;
+  }
+  return false;
+};
+
+/** Is this value a number, or one of the server's own, by a test passed on the way here? */
+export const isSettledHere = (value: AstNode, ctx: RequestDataContext, writesTo: WritesTo): boolean => isSettledAt(value, [], value, ctx, writesTo);
+
+// ---------------------------------------------------------------------------
+// The question itself
+// ---------------------------------------------------------------------------
+
+/**
+ * What an expression can hold. Of several possible values the highest decides:
+ *
+ *  - PLAIN: fixed text, a proven number, nothing at all. A default says nothing about
+ *    the value that replaces it.
+ *  - UNKNOWN: anything else, which may be the cleaned form of another write.
+ *  - SAME: what the variable being judged held before (`id = id.trim()`).
+ *  - RAW: the caller's own text.
+ */
+type Holds = 0 | 1 | 2 | 3;
+const PLAIN = 0;
+const UNKNOWN = 1;
+const SAME = 2;
+const RAW = 3;
+
+interface Search {
+  ctx: RequestDataContext;
+  writesTo: WritesTo;
+  hops: number;
+  /** Shared by the whole question, however many calls it passes through. */
+  state: {
+    steps: number;
+    /** Variables being judged further up, each with the part asked about. */
+    open: { binding: Binding; path: Path; key: string; frame: unknown }[];
+    /** The outermost open variable an answer leaned on, and whether it ran out of hops. */
+    leaned: number;
+    cut: boolean;
+    /** Did a parameter nobody is known to fill decide something? */
+    asked: boolean;
+    /** The parameter that carried the text in, when a caller in another function sent it. */
+    through: Binding | null;
+    /** Second pass: where the value is used, with the tests passed on the way there. */
+    use: AstNode | null;
+    /** Answers of the second pass, which hold for this one place only. */
+    known: Map<Binding, Map<string, Known>> | null;
+  };
+}
+
+interface Known {
+  holds: Holds;
+  through: Binding | null;
+  /** How many parameters were known to be raw, when one more could change the answer. */
+  given: number | null;
+}
+
+const answersFor = new WeakMap<object, Map<Binding, Map<string, Known>>>();
+
+/** Answers about variables, kept per file, or per set of parameters known to be raw. */
+const knownAnswers = (ctx: RequestDataContext, isSecond: boolean): Map<Binding, Map<string, Known>> | null => {
+  if (ctx.args && isSecond) return null;
+  const owner = ctx.args ? ctx : (ctx.rawParams ?? ctx.program);
+  let known = answersFor.get(owner);
+  if (!known) answersFor.set(owner, (known = new Map()));
+  return known;
+};
+
+const most = (values: Holds[]): Holds => values.reduce<Holds>((a, b) => (b > a ? b : a), PLAIN);
+
+/** Is a test only about whether the value is there, not what it says? */
+const asksPresence = (raw: AstNode | null | undefined): boolean => {
+  const n = unwrap(raw);
+  switch (n?.type) {
+    case "Identifier":
+    case "Literal":
+    case "MemberExpression":
+      return !n.computed || n.property?.type === "Literal";
+    case "UnaryExpression":
+      return asksPresence(n.argument);
+    case "LogicalExpression":
+      return asksPresence(n.left) && asksPresence(n.right);
+    case "BinaryExpression":
+      if (RELATIONAL.has(n.operator)) return [n.left, n.right].some((x: AstNode) => unwrap(x)?.type === "MemberExpression" && propertyName(unwrap(x)!) === "length");
+      return /^[!=]==?$/.test(n.operator) && asksPresence(n.left) && asksPresence(n.right);
+    case "CallExpression":
+      return getCalleeName(n) === "Array.isArray";
+    default:
+      return false;
+  }
+};
+
+const elementCallback = (binding: Binding): { list: AstNode; path: Path } | null => {
+  const path: (string | null)[] = [];
+  let at = binding.declNode;
+  let by = at.parent as AstNode | undefined;
+  for (; by && !isFunctionLike(by); at = by, by = by.parent as AstNode | undefined) {
+    if (by.type === "Property") path.unshift(by.computed ? null : String(by.key?.name ?? by.key?.value));
+    else if (by.type !== "ObjectPattern" && by.type !== "AssignmentPattern") return null;
+  }
+  const call = by?.parent as AstNode | undefined;
+  const callee = unwrapChain(call?.callee);
+  if (!by || by.params[0] !== at || call?.type !== "CallExpression" || call.arguments[0] !== by || callee?.type !== "MemberExpression") return null;
+  return ELEMENT_CALLBACKS.has(propertyName(callee) ?? "") ? { list: callee.object as AstNode, path: [null, ...path] } : null;
+};
+
+/** Names from a destructured value down to one of the variables it fills. */
+const patternPath = (binding: Binding, top: AstNode): Path | null => {
+  const path: (string | null)[] = [];
+  for (let at = binding.declNode; at !== top; at = at.parent as AstNode) {
+    const by = at.parent as AstNode | undefined;
+    if (!by) return null;
+    if (by.type === "Property") path.unshift(by.computed ? null : String(by.key?.name ?? by.key?.value));
+    else if (by.type === "ArrayPattern") path.unshift(null);
+    else if (by !== top && !/^(?:ObjectPattern|AssignmentPattern|RestElement)$/.test(by.type)) return null;
+  }
+  return path;
+};
+
+const NAMED_BY_ROUTE = new Set(["params", "headers", "cookies"]);
+
+/**
+ * An object whose keys the caller chose: the request body or query, `JSON.parse(…)`, or
+ * a field of either. Anything cut from a string or filled here may be a list, and the
+ * keys of a list are numbers.
+ */
+const isCallersObject = (raw: AstNode | null, loop: AstNode, ctx: RequestDataContext, writesTo: WritesTo, hops = 4): boolean => {
+  const n = unwrap(raw);
+  const fn = enclosingFunction(loop);
+  if (!n || hops === 0 || (fn && checkedIn(fn, ctx).has(`Array.isArray:${textOf(n, ctx)}`))) return false;
+  // `body.obj ? JSON.parse(body.obj) : {}`: an empty one has no keys.
+  const choice = n.type === "ConditionalExpression" ? [n.consequent, n.alternate] : n.type === "LogicalExpression" ? [n.left, n.right] : null;
+  if (choice) return choice.every((x: AstNode) => (unwrap(x)?.type === "ObjectExpression" && unwrap(x)!.properties.length === 0) || isCallersObject(x, loop, ctx, writesTo, hops));
+  if (n.type === "CallExpression") return getCalleeName(n) === "JSON.parse" || isWholeRequest(n, ctx);
+  if (n.type === "MemberExpression") return !NAMED_BY_ROUTE.has(propertyName(n) ?? "") && (isWholeRequest(n, ctx) || isCallersObject(n.object, loop, ctx, writesTo, hops));
+  if (n.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(n);
+  if (!binding) return isRequestObject(n, ctx);
+  const writes = binding.kind === "param" ? [] : writesTo(binding, ctx).filter((w) => writePath(w).length === 0);
+  return writes.length > 0 ? writes.every((w) => isCallersObject(sourceOf(w), loop, ctx, writesTo, hops - 1)) : isRequestObject(n, ctx);
+};
+
+/** `items.length` or `items.map(…)` near `for (const i in items)`: a list, whose keys are its indexes. */
+const isUsedAsList = (loop: AstNode, ctx: RequestDataContext): boolean => {
+  const around = enclosingFunction(loop) ?? ctx.program;
+  const list = textOf(unwrap(loop.right)!, ctx);
+  return (
+    findDescendant(around, (n) => n.type === "MemberExpression" && /^(?:length|push|map|forEach|join|slice|splice|filter|reduce)$/.test(propertyName(n) ?? "") && textOf(n.object, ctx) === list) !== null
+  );
+};
+
+/** The value a recorded write puts into the part of the variable at `rest`. */
+const judgeWrite = (w: AstNode, binding: Binding, rest: Path, s: Search): Holds => {
+  if (w.type === "ForOfStatement") {
+    const target = w.left.type === "VariableDeclaration" ? (w.left.declarations[0].id as AstNode) : null;
+    const path = target && patternPath(binding, target);
+    return path ? judge(w.right, [null, ...path, ...rest].slice(0, MAX_PATH), s) : UNKNOWN;
+  }
+  if (w.type === "ForInStatement") return !isUsedAsList(w, s.ctx) && isCallersObject(w.right, w, s.ctx, s.writesTo) ? judge(w.right, [null], s) : UNKNOWN;
+  const pattern = w.type === "ArrayPattern" ? w : w.type === "Property" || w.type === "RestElement" ? (w.parent as AstNode) : null;
+  if (!pattern) return judge(w, rest, s);
+  const declarator = pattern.parent as AstNode | undefined;
+  const path = declarator?.type === "VariableDeclarator" && declarator.id === pattern ? patternPath(binding, pattern) : null;
+  return path ? judge(declarator!.init, [...path, ...rest].slice(0, MAX_PATH), s) : UNKNOWN;
+};
+
+/** The request object, or all of its body or query: `save(req.body)`, `create(request.all())`. */
+export const isWholeRequest = (raw: AstNode | null | undefined, ctx: RequestDataContext, hops = 2): boolean => {
+  const n = unwrap(raw);
+  if (n?.type === "ObjectExpression") return (n.properties as AstNode[]).some((p) => p.type === "SpreadElement" && isWholeRequest(p.argument, ctx, hops));
+  if (n?.type === "CallExpression") return n.arguments.length === 0 && CALLER_METHODS.has(getMethodName(n) ?? "") && isRequestObject(unwrapChain(n.callee)?.object, ctx);
+  if (n?.type === "MemberExpression") return isRequestObject(n, ctx) || (CALLER_PARTS.has(propertyName(n) ?? "") && isRequestObject(n.object, ctx));
+  if (n?.type !== "Identifier") return false;
+  const init = hops > 0 ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+  return isRequestObject(n, ctx) || (!!init && isWholeRequest(init, ctx, hops - 1));
+};
+
+/** Where an upload parser saved a file: a name of its own making, not the sender's. */
+const SAVED_AT = new Set(["filepath", "tempFilePath"]);
+const isSavedUpload = (path: Path): boolean => SAVED_AT.has(path.at(-1) ?? "") && path.some((name) => name === "files" || name === "file");
+
+/** The fields a request object keeps the caller's text in, from `ctx.request.body.id`. */
+const isCallerPart = (n: AstNode, path: Path, ctx: RequestDataContext): boolean => {
+  const part = path.find((name) => name !== "req" && name !== "request");
+  return typeof part === "string" && CALLER_PARTS.has(part) && !isSavedUpload(path) && REQUEST_ROOTS.has(n.name) && ctx.taintedBindings.hasRef(n);
+};
+
+/** `x = "id"`, `x = {}`, `x = undefined`: a default for a value that was missing. */
+const isBlankDefault = (raw: AstNode): boolean => {
+  const n = unwrap(raw)!;
+  if (n.type === "Literal" || isNothing(n)) return true;
+  return (n.type === "ObjectExpression" && n.properties.length === 0) || (n.type === "ArrayExpression" && n.elements.length === 0);
+};
+
+/**
+ * `dir = dir === "desc" ? "DESC" : "ASC"`: the variable is given one of our own values in
+ * place of the caller's. Which of the two a later read finds is not followed, so nothing
+ * is claimed about it.
+ */
+const replacesWithOwn = (w: AstNode): boolean =>
+  w.parent?.type === "AssignmentExpression" && w.parent.operator === "=" && w.parent.right === w && !isBlankDefault(w);
+
+/**
+ * `if (hold > 0) id = hold;`: the test is about `hold`, and when it fails `id` still has
+ * what it had. `if (id === "x") id = other` is different, because there `id` was looked at.
+ */
+const isTakenOnlySometimes = (w: AstNode, s: Search): boolean => {
+  const statement = unwrap(w)!.type === "Identifier" ? w.parent!.parent : null;
+  if (statement?.type !== "ExpressionStatement") return false;
+  const branch = statement.parent?.type === "BlockStatement" ? statement.parent : statement;
+  const choice = branch.parent;
+  return choice?.type === "IfStatement" && choice.consequent === branch && !choice.alternate && !leaves(branch) && !examinesOpen(choice.test, s);
+};
+
+/** What reaches a list or an object by another name, from one place in the file to all that ask. */
+interface Indirect {
+  /** `for (const r of rows) r.id = …`: a write into each element. */
+  writes: { value: AstNode; path: Path }[];
+  /** `sanitize(data);` changes it in place. */
+  cleaned: boolean;
+}
+const indirectWrites = new WeakMap<AstNode, Map<Binding, Indirect>>();
+const CLEANS_RE = /^(?:sanitiz|sanitis|clean|escape|purify|scrub|xss)/i;
+
+const indirectTo = (binding: Binding, ctx: RequestDataContext, writesTo: WritesTo): Indirect | undefined => {
+  let found = indirectWrites.get(ctx.program);
+  if (!found) {
+    indirectWrites.set(ctx.program, (found = new Map()));
+    const entry = (list: AstNode | null | undefined): Indirect | null => {
+      const target = list?.type === "Identifier" ? ctx.scope.resolveIdentifier(list) : null;
+      if (!target) return null;
+      let known = found!.get(target);
+      if (!known) found!.set(target, (known = { writes: [], cleaned: false }));
+      return known;
+    };
+    const elementOf = (id: AstNode | null | undefined, list: AstNode | null | undefined): void => {
+      const element = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id) : null;
+      const writes = element ? writesTo(element, ctx).filter((w) => writePath(w).length > 0) : [];
+      if (writes.length > 0) entry(list)?.writes.push(...writes.map((value) => ({ value, path: under(null, writePath(value)) })));
+    };
+    for (const n of collectDescendants(ctx.program, (x) => x.type === "ForOfStatement" || x.type === "CallExpression")) {
+      if (n.type === "ForOfStatement") elementOf(n.left.type === "VariableDeclaration" ? n.left.declarations[0].id : null, unwrap(n.right));
+      else if (getMethodName(n) === "forEach" && isFunctionLike(n.arguments[0])) elementOf(n.arguments[0].params[0], unwrap(unwrapChain(n.callee)?.object));
+      else if (CLEANS_RE.test(getMethodName(n) ?? getCalleeName(n) ?? "") && [n.parent, n.parent?.parent].some((p, i) => p?.type === "ExpressionStatement" && (i === 0 || n.parent!.type === "AwaitExpression"))) {
+        const given = entry(n.arguments[0]);
+        if (given) given.cleaned = true;
+      }
+    }
+  }
+  return found.get(binding);
+};
+
+const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
+  const { ctx, state } = s;
+  const binding = ctx.scope.resolveIdentifier(n);
+  if (!binding) return isCallerPart(n, path, ctx) ? RAW : n.name === "undefined" ? PLAIN : UNKNOWN;
+  const isPart = isCallerPart(n, path, ctx);
+  const isParam = binding.kind === "param";
+  if (!isPart && !isParam && !["const", "let", "var"].includes(binding.kind)) return UNKNOWN;
+
+  const key = path.join(".");
+  const frame = ctx.args ?? null;
+  const above = state.open.findIndex((o) => o.binding === binding && o.key === key && o.frame === frame);
+  if (above !== -1) {
+    state.leaned = Math.min(state.leaned, above);
+    return SAME;
+  }
+  const known = ctx.args || !state.known ? knownAnswers(ctx, state.known !== null) : state.known;
+  const given = ctx.rawParams?.size ?? 0;
+  const kept = known?.get(binding)?.get(key);
+  if (kept && (kept.given === null || kept.given === given)) {
+    state.asked ||= kept.given !== null;
+    if (kept.holds === RAW) state.through ??= kept.through;
+    return kept.holds;
+  }
+  if (s.hops === 0) {
+    state.cut = true;
+    return UNKNOWN;
+  }
+
+  const here = state.open.length;
+  const { leaned, cut, through, asked } = state;
+  state.open.push({ binding, path, key, frame });
+  state.leaned = here;
+  state.cut = false;
+  state.asked = false;
+  state.through = null;
+  const deeper: Search = { ...s, hops: s.hops - 1 };
+
+  let holds: Holds | null = null;
+  if (isPart) holds = RAW;
+  else if (isParam) holds = judgeParameter(binding, path, deeper);
+  // Another write may be the sanitised value, so every one has to be raw or a plain default.
+  if (holds !== UNKNOWN) {
+    for (const w of s.writesTo(binding, ctx)) {
+      const at = writePath(w);
+      // `const request = ctx.request` declares the request object; only a write into it changes its parts.
+      if (!touches(at, path) || (isPart && at.length === 0)) continue;
+      let value = at.length <= path.length ? judgeWrite(w, binding, path.slice(at.length), deeper) : judge(w, [], deeper);
+      if (value === PLAIN && holds !== null && replacesWithOwn(w) && !isTakenOnlySometimes(w, deeper)) value = UNKNOWN;
+      holds = holds === null || value === UNKNOWN || value > holds ? value : holds;
+      if (value === UNKNOWN) break;
+    }
+  }
+  const indirect = holds !== null && holds > UNKNOWN ? indirectTo(binding, ctx, s.writesTo) : undefined;
+  if (indirect?.cleaned || indirect?.writes.some((w) => touches(w.path, path) && judge(w.value, path.slice(w.path.length), deeper) < SAME)) holds = UNKNOWN;
+  holds ??= UNKNOWN;
+
+  state.open.pop();
+  const leansOut = state.leaned < here;
+  if (holds === SAME && !leansOut) holds = PLAIN; // it was only ever itself
+  if (known && !leansOut && !state.cut) {
+    if (!known.has(binding)) known.set(binding, new Map());
+    known.get(binding)!.set(key, { holds, through: state.through, given: holds === UNKNOWN && state.asked ? given : null });
+  }
+  state.leaned = leansOut ? Math.min(leaned, state.leaned) : leaned;
+  state.cut ||= cut;
+  state.asked ||= asked;
+  state.through = through ?? (holds === RAW ? state.through : null);
+  return holds;
+};
+
+/** What a parameter is given: by the call being followed, by the framework, or by the list its callback walks. */
+const judgeParameter = (binding: Binding, path: Path, s: Search): Holds => {
+  const passed = s.ctx.args?.get(binding);
+  if (passed) return most(passed.map((v) => judge(v.node, path, { ...s, ctx: v.ctx })));
+  if (s.ctx.rawParams?.has(binding)) {
+    s.state.through ??= binding;
+    return RAW;
+  }
+  if (isRequestParameter(binding.declNode)) return RAW;
+  const element = elementCallback(binding);
+  if (!element) s.state.asked = true;
+  return element ? judge(element.list, [...element.path, ...path].slice(0, MAX_PATH), s) : UNKNOWN;
+};
+
+/** Every value a callback can return, or null when it may return nothing. */
+const resultsOf = (fn: AstNode): AstNode[] | null => {
+  if (fn.async || fn.generator || !fn.body) return null;
+  if (fn.body.type !== "BlockStatement") return [fn.body as AstNode];
+  const results = collectDescendants(fn.body, (x) => x.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null);
+  return results.length > 0 && results.every(Boolean) ? (results as AstNode[]) : null;
+};
+
+/** `list.filter(Boolean)`, `list.filter((x) => x != "0")`: drops elements, turns no kind of text away. */
+const letsAnyTextPass = (callback: AstNode | undefined, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  if (callback?.type === "Identifier") return callback.name === "Boolean" && !ctx.scope.resolveIdentifier(callback);
+  const result = onlyResult(callback);
+  return !!result && asksPresence(result) && factsOf(result, true, ctx, writesTo).size === 0;
+};
+
+const judgeCall = (n: AstNode, path: Path, s: Search): Holds => {
+  const args = n.arguments as AstNode[];
+  if (DECODERS.has(getCalleeName(n) ?? "")) return args[0] ? judge(args[0], [], s) : UNKNOWN;
+  const method = getMethodName(n);
+  const callee = unwrapChain(n.callee);
+  const on = callee?.type === "MemberExpression" ? (callee.object as AstNode) : null;
+  if (!method || !on) return UNKNOWN;
+  if (CALLER_METHODS.has(method) && isRequestObject(on, s.ctx)) return RAW;
+  if (SAME_TEXT_METHODS.has(method)) return judge(on, [], s);
+  if (method === "filter") return letsAnyTextPass(args[0], s.ctx, s.writesTo) ? judge(on, path, s) : UNKNOWN;
+  // `ids.map((id) => `'${id}'`)`: what the callback makes of an element.
+  const results = method === "map" && isFunctionLike(args[0]) ? resultsOf(args[0]!) : null;
+  return results ? most(results.map((r) => judge(r, path.slice(1), s))) : UNKNOWN;
+};
+
+/** A property of an object written out, or of every object spread into it. */
+const judgeObject = (n: AstNode, path: Path, s: Search): Holds => {
+  const properties = n.properties as AstNode[];
+  if (path.length === 0) return properties.length === 0 ? PLAIN : UNKNOWN;
+  const [name, ...rest] = path;
+  if (name === null) return most(properties.map((p) => (p.type === "Property" ? judge(p.value, rest, s) : UNKNOWN)));
+  for (const p of [...properties].reverse()) {
+    if (p.type === "SpreadElement") {
+      const holds = judge(p.argument, path, s);
+      if (holds !== PLAIN) return holds;
+    } else if (p.computed && typeof p.key?.value !== "string") {
+      return UNKNOWN;
+    } else if (String(p.key?.name ?? p.key?.value) === name) {
+      return judge(p.value, rest, s);
+    }
+  }
+  return PLAIN;
+};
+
+const judge = (raw: AstNode | null | undefined, path: Path, s: Search): Holds => {
   const n = unwrapChain(raw);
-  if (!n || hops === 0) return false;
-  const next = (x: AstNode | null | undefined): boolean => isRawRequestData(x, ctx, writesTo, hops - 1);
+  if (!n) return UNKNOWN;
+  if (s.state.steps-- <= 0) {
+    s.state.cut = true;
+    return UNKNOWN;
+  }
   switch (n.type) {
     case "ParenthesizedExpression":
     case "TSAsExpression":
     case "TSNonNullExpression":
     case "TSSatisfiesExpression":
-      return next(n.expression);
+      return judge(n.expression, path, s);
     case "AwaitExpression":
-      return next(n.argument);
+      return judge(n.argument, path, s);
+    case "Literal":
+      return PLAIN;
     case "LogicalExpression":
-      return next(n.left) || next(n.right);
-    case "ConditionalExpression":
-      return next(n.consequent) || next(n.alternate);
+      // `a && b` gives `a` only when there is nothing in it.
+      return n.operator === "&&" ? judge(n.right, path, s) : most([judge(n.left, path, s), judge(n.right, path, s)]);
+    case "ConditionalExpression": {
+      const holds = most([judge(n.consequent, path, s), judge(n.alternate, path, s)]);
+      // `s = isKnown(s) ? s : "id"`: looked at, so no longer what it was.
+      return holds === SAME && examinesOpen(n.test, s) ? UNKNOWN : holds;
+    }
     case "TemplateLiteral":
-      return (n.expressions as AstNode[]).some(next);
+      return most((n.expressions as AstNode[]).map((e) => judge(e, [], s)));
     case "BinaryExpression":
-      return n.operator === "+" && (next(n.left) || next(n.right));
+      return n.operator === "+" ? most([judge(n.left, [], s), judge(n.right, [], s)]) : UNKNOWN;
+    case "ObjectExpression":
+      return judgeObject(n, path, s);
+    case "ArrayExpression":
+      return most((n.elements as (AstNode | null)[]).map((e) => (e?.type === "SpreadElement" ? judge(e.argument, path, s) : e ? judge(e, path.slice(1), s) : PLAIN)));
+    case "CallExpression":
+      return judgeCall(n, path, s);
     case "MemberExpression": {
       const name = propertyName(n);
-      if (name === "length") return false;
-      const isPart = name !== null && CALLER_PARTS.has(name) && isRequestObject(n.object, ctx);
-      return (isPart || next(n.object)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
+      return name === "length" ? UNKNOWN : checked(n, path, judge(n.object, under(name, path), s), s);
     }
-    case "CallExpression": {
-      const args = n.arguments as AstNode[];
-      const callee = getCalleeName(n);
-      if (callee === "String" || callee === "JSON.parse") return next(args[0]);
-      const method = getMethodName(n);
-      const on = unwrapChain(n.callee)?.type === "MemberExpression" ? (unwrapChain(n.callee)!.object as AstNode) : null;
-      if (!method || !on) return false;
-      return (CALLER_METHODS.has(method) && isRequestObject(on, ctx)) || (SAME_TEXT_METHODS.has(method) && next(on));
-    }
-    case "Identifier": {
-      const binding = ctx.scope.resolveIdentifier(n);
-      if (!binding) return false;
-      const writes = writesTo(binding, ctx);
-      if (binding.kind === "param") return (!!ctx.rawParams?.has(binding) || isRequestParameter(binding.declNode)) && writes.every((w) => w.type === "Literal" || next(w)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
-      if (!["const", "let", "var"].includes(binding.kind)) return false;
-      // Another write may be the sanitised value, so every one has to be raw or a plain default.
-      return writes.some(next) && writes.every((w) => isPlain(w, ctx) || next(w)) && !isCheckedNearby(n, ctx) && !isNumberHere(n, ctx);
-    }
-    case "Property": {
-      // `const { id } = req.body` — the pattern element stands for the value it takes.
-      const declarator = n.parent?.parent as AstNode | undefined;
-      return n.value?.type !== "ObjectPattern" && declarator?.type === "VariableDeclarator" && next(declarator.init);
-    }
-    case "ForOfStatement":
-      return next(n.right);
+    case "Identifier":
+      return checked(n, path, judgeVariable(n, path, s), s);
     default:
-      return false;
+      return UNKNOWN;
   }
 };
+
+/** The answer for a variable or a field, once the tests around it have had their say. */
+const checked = (n: AstNode, path: Path, holds: Holds, s: Search): Holds => {
+  const { ctx, writesTo, state } = s;
+  // Nothing hangs on a test here: it is not raw either way, and no other write waits for it.
+  if (holds === UNKNOWN && state.open.length === 0) return holds;
+  if (isSettledAt(n, path, n, ctx, writesTo) || (state.use && isSettledAt(n, path, state.use, ctx, writesTo))) return holds === SAME ? UNKNOWN : PLAIN;
+  return holds > UNKNOWN && isCheckedNearby(n, ctx) ? UNKNOWN : holds;
+};
+
+/** Does this test look at what a variable being judged says? */
+const examinesOpen = (test: AstNode, s: Search): boolean => {
+  const { ctx, state } = s;
+  const isName = (n: AstNode): boolean => n.type === "Identifier" || n.type === "MemberExpression";
+  const isOpen = (n: AstNode): boolean => {
+    const { root, path } = isName(n) ? memberPath(n) : { root: n, path: [] };
+    const binding = ctx.scope.resolveIdentifier(root);
+    return !!binding && state.open.some((o) => o.binding === binding && touches(path, o.path));
+  };
+  const looksAt = (n: AstNode): boolean => !asksPresence(n) && (isOpen(n) || findDescendant(n, isOpen, isName) !== null);
+  // `const ok = isKnown(s)` one line up says the same.
+  const init = constInitializer(ctx.scope.resolveIdentifier(unwrap(test)!));
+  return looksAt(test) || (!!init && looksAt(init));
+};
+
+/**
+ * The caller's own text, with the parameter that brought it here when a function
+ * further up passed it in. Null when that is not proven. `use` is the place the text
+ * is put to work: a test passed on the way there counts too, so a date built from
+ * `day` and run inside `if (day === today)` is the server's own.
+ */
+export const requestText = (raw: AstNode | null | undefined, ctx: RequestDataContext, writesTo: WritesTo, use: AstNode | null = null): { through: Binding | null } | null => {
+  const ask = (at: AstNode | null): Search["state"] | null => {
+    const state = { steps: MAX_STEPS, open: [], leaned: Infinity, cut: false, asked: false, through: null, use: at, known: at && new Map() };
+    return judge(raw, [], { ctx, writesTo, hops: MAX_HOPS, state }) === RAW ? state : null;
+  };
+  const found = ask(null);
+  const at = found && (use ?? unwrapChain(raw)!);
+  // Most values have no test around them, so the second look is rarely needed.
+  return at && guardsAt(at) ? ask(at) && found : found;
+};
+
+export const isRawRequestData = (raw: AstNode | null | undefined, ctx: RequestDataContext, writesTo: WritesTo): boolean => requestText(raw, ctx, writesTo) !== null;

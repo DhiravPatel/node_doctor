@@ -2,7 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
-import type { Binding } from "../../core/scope.ts";
+import { type Binding, functionArgument } from "../../core/scope.ts";
 
 /**
  * A sort comparator that provably cannot order the array. The sort then does not
@@ -66,6 +66,9 @@ import type { Binding } from "../../core/scope.ts";
  * declaring `(a, b)` whose body mentions only `a` (or only `b`) cannot compare
  * them, whatever it returns. References are resolved through the scope resolver
  * and matched by BINDING rather than by name.
+ *
+ * A comparator passed by name is read the same way, when the name is a function of
+ * this file that nothing replaces: `rows.sort(byTotal)`.
  *
  * A `{ const b = …; }` inside the body is a different `b`, and a comparator that
  * reads only that one never compared its element.
@@ -277,11 +280,11 @@ export const noBrokenSortComparator = defineDiagnostic({
         // A member call — `rows.sort(fn)`, not a bare `sort(fn)` helper.
         if (!callee || callee.type !== "MemberExpression") return;
 
-        const comparator = ((node.arguments as AstNode[] | undefined) ?? [])[0];
-        if (!isFunctionLike(comparator)) return;
+        const comparator = functionArgument((node.arguments as AstNode[])[0], ctx.scope);
+        if (!comparator) return;
 
         // Clause 2 first: it explains the defect more precisely when both hold.
-        const unread = unreadParameter(comparator!);
+        const unread = unreadParameter(comparator);
         if (unread !== null) {
           ctx.report(
             node,
@@ -290,7 +293,7 @@ export const noBrokenSortComparator = defineDiagnostic({
           return;
         }
 
-        const returned = returnedExpressions(comparator!);
+        const returned = returnedExpressions(comparator);
         if (returned === null || returned.length === 0) return;
         if (!returned.every((expression) => isProvablyNonNegative(expression))) return;
         ctx.report(node, NON_NEGATIVE);

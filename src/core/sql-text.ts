@@ -8,9 +8,11 @@
 
 import type { AstNode } from "./types.ts";
 import type { Binding } from "./scope.ts";
-import { getCalleeName, getMethodName, getPropertyValue, isFunctionLike, hasInterpolation } from "./ast.ts";
-import { isNumberHere, isRawRequestData, type PassedValue, type RequestDataContext } from "./request-data.ts";
-import { collectDescendants, walk } from "./walk.ts";
+import { getCalleeName, getMethodName, getPropertyValue, getReceiverName, isFunctionLike, hasInterpolation, looksCallerControlled, unwrapChain } from "./ast.ts";
+import { enclosingFunction, functionInFile, isRawRequestData, isSettledHere, isValidator, isWholeRequest, requestText, sourceOf, unwrap, type PassedValue, type RequestDataContext } from "./request-data.ts";
+import { calleeSource } from "./import-source.ts";
+import { constInitializer } from "./scope.ts";
+import { childNodes, collectDescendants, walk } from "./walk.ts";
 
 // Always-SQL Prisma raw sinks — no keyword heuristic needed.
 export const RAW_SINKS = new Set(["$queryRawUnsafe", "$executeRawUnsafe"]);
@@ -217,9 +219,12 @@ const returnedValues = (raw: AstNode | null | undefined, key: string | null, ctx
   return values.length > 0 && values.every((v): v is AstNode => !!v) ? { values, ctx: found.ctx, topLevel: found.topLevel } : null;
 };
 
-/** Every mention of a variable other than its declaration. */
-const usesOf = (binding: Binding, ctx: RequestDataContext): AstNode[] =>
-  collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding);
+/** Every mention of a variable other than its declaration. A local one is only visible in its own function. */
+const usesOf = (binding: Binding, ctx: RequestDataContext): AstNode[] => {
+  const isLocal = binding.kind === "const" || binding.kind === "let" || binding.kind === "var";
+  const within = (isLocal && enclosingFunction(binding.declNode)) || ctx.program;
+  return collectDescendants(within, (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding);
+};
 
 const READ_ONLY_CALL_RE = /^(?:console\.\w+|JSON\.stringify|Array\.isArray|String|Boolean)$/;
 const handedOver = new WeakMap<Binding, AstNode[]>();
@@ -345,9 +350,9 @@ const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: num
     case "BinaryExpression":
       return n.operator === "+" ? all([n.left, n.right]) : isNumeric(n);
     case "MemberExpression":
-      return isNumeric(n) || isConstantMember(n) || isNumberHere(n, ctx);
+      return isNumeric(n) || isConstantMember(n) || isSettledHere(n, ctx, writesTo);
     case "Identifier": {
-      if (isNumberHere(n, ctx)) return true;
+      if (isSettledHere(n, ctx, writesTo)) return true;
       const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
       if (isImportedConstant(n, binding)) return true;
       if (!binding || !["const", "let", "var", "param"].includes(binding.kind)) return false;
@@ -446,8 +451,13 @@ export const PROJECT_HOPS = 12;
 /** Calls that run SQL: sqlite's `all/get/run/each/prepare`, and any wrapper named for a query. */
 const RUNS_SQL_RE = /^(?:all|get|run|each|prepare|exec|execute|unsafe|raw|\w*(?:query|sql)|(?:exec|execute|run|raw|query|get)\w*)$/i;
 const ONLY_TEXT_RE = /^(?:log|print|debug|trace|format|build|parse|explain|highlight|escape|normali[sz]e|validate|prepareRange)/i;
-const STATEMENT_RE = /^\s*(?:select\s[\s\S]*\bfrom\b|insert\s+(?:or\s+\w+\s+)?into\s|replace\s+into\s|update\s+\S+[\s\S]*\bset\b|delete\s+from\s|with\s+\w+\s+as\s*\()/i;
+/** ClickHouse changes rows with `ALTER TABLE t UPDATE …` and `ALTER TABLE t DELETE WHERE …`. */
+const STATEMENT_RE = /^\s*(?:select\s[\s\S]*\bfrom\b|insert\s+(?:or\s+\w+\s+)?into\s|replace\s+into\s|update\s+\S+[\s\S]*\bset\b|delete\s+from\s|with\s+(?:\w+\s+as\s*\(|[\s\S]*\bselect\s[\s\S]*\bfrom\b)|alter\s+table\s[\s\S]*\b(?:update|delete)\s)/i;
 const SQL_OPTION_KEYS = ["query", "sql", "text", "rawQuery"];
+/** Query-builder methods whose text goes into the statement as it is. The plain ones (`where`, `orderBy`) quote a name. */
+const RAW_FRAGMENTS = new Set(["whereRaw", "orWhereRaw", "andWhereRaw", "havingRaw", "orHavingRaw", "orderByRaw", "groupByRaw", "joinRaw", "fromRaw", "selectRaw"]);
+/** TypeORM's builder takes these as text. */
+const TYPEORM_FRAGMENTS = new Set(["where", "andWhere", "orWhere", "having", "andHaving", "orHaving", "orderBy", "addOrderBy"]);
 
 /** The nearest list of statements around a node. */
 const blockOf = (n: AstNode): AstNode | null => {
@@ -461,6 +471,16 @@ const isInside = (n: AstNode, ancestor: AstNode | null): boolean => {
   return false;
 };
 
+const CUTS = new Set(["slice", "substr", "substring", "trim", "trimEnd"]);
+
+/** `sql.slice(0, -1)`, `sql.replace(/,\s*$/, "")`: the text of `name` without its last comma. */
+const isCutFrom = (value: AstNode, name: string): boolean => {
+  if (value.type !== "CallExpression" || calleeObject(value)?.name !== name) return false;
+  const method = getMethodName(value) ?? "";
+  // Any other `replace` may be cleaning the text.
+  return CUTS.has(method) || (method === "replace" && /^(?:,|;|\\s[*+]?)+\$$/.test(String(value.arguments[0]?.regex?.pattern)));
+};
+
 /**
  * The values that make up a string variable when `use` runs: `let sql = "…"` plus each
  * `sql += …`. A plain `sql = …` that always runs before `use` discards what came
@@ -472,55 +492,307 @@ export const textPieces = (raw: AstNode, use: AstNode, ctx: RequestDataContext):
   if (!binding || !["const", "let", "var"].includes(binding.kind)) return [];
   let pieces: AstNode[] = [];
   for (const value of writesTo(binding, ctx).filter((w) => w.start < use.start).sort((a, b) => a.start - b.start)) {
+    if (isCutFrom(value, raw.name)) continue;
     const write = value.parent as AstNode | undefined;
     const replaces = write?.type === "VariableDeclarator" || (write?.type === "AssignmentExpression" && write.operator === "=");
     // `sql = sql + "…"` extends it.
-    const extendsItself = value.type === "BinaryExpression" && interpolatedParts(value).some((p) => p.type === "Identifier" && p.name === raw.name);
+    const extendsItself = value.type === "BinaryExpression" && interpolatedParts(value).some((p) => (p.type === "Identifier" && p.name === raw.name) || isCutFrom(p, raw.name));
     if (replaces && !extendsItself && isInside(use, blockOf(value))) pieces = [];
     pieces.push(value);
   }
   return pieces;
 };
 
-/** The SQL a wrapper is given: its first argument, or `{ rawQuery: sql }`. */
-const sqlArgument = (call: AstNode): AstNode | null => {
-  const first = (call.arguments as AstNode[])[0];
-  if (first?.type !== "ObjectExpression") return first ?? null;
-  for (const key of SQL_OPTION_KEYS) {
-    const value = getPropertyValue(first, key);
-    if (value) return value;
-  }
-  return null;
+/**
+ * The object literal an argument stands for: written there, or held in a `const` that is
+ * only handed over and read. One that is written to later may no longer say what it said.
+ */
+export const objectArgument = (arg: AstNode | null | undefined, ctx: Pick<RequestDataContext, "program" | "scope">): AstNode | null => {
+  if (arg?.type === "ObjectExpression") return arg;
+  const binding = arg?.type === "Identifier" ? ctx.scope.resolveIdentifier(arg) : null;
+  const held = constInitializer(binding);
+  return held?.type === "ObjectExpression" && writesTo(binding!, ctx).length === 1 ? held : null;
 };
 
-/** The caller's own text, joined into a statement that this call runs. */
-export const injectedPart = (call: AstNode, name: string, ctx: RequestDataContext): AstNode | null => {
-  if (!RUNS_SQL_RE.test(name) || ONLY_TEXT_RE.test(name)) return null;
-  const sql = sqlArgument(call);
-  if (!sql) return null;
-  const pieces = textPieces(sql, call, ctx);
-  if (pieces.length === 0 || !STATEMENT_RE.test(pieces.map(staticText).join(" "))) return null;
-  return rawPartOf(pieces, call, ctx, MAX_FRAGMENTS);
+/** A piece of text and where to read the names in it. */
+interface Text {
+  node: AstNode;
+  ctx: RequestDataContext;
+}
+
+/** The function behind a call in this file, with its parameters bound to what the call passes. */
+const localCall = (call: AstNode, ctx: RequestDataContext): Text | null => {
+  const fn = functionInFile(call, ctx);
+  if (!fn?.body || fn.generator) return null;
+  // It may refuse what it was given, or clean it in place.
+  const checks = fn.body.type === "BlockStatement" && findValidation(fn);
+  return checks ? null : { node: fn, ctx: { ...ctx, args: passedValues(fn, ctx, call, ctx) } };
 };
 
-/** `sql` ← `where` ← `filters`: how many named fragments deep to look for the caller's text. */
-const MAX_FRAGMENTS = 2;
+const validating = new WeakMap<AstNode, boolean>();
+const findValidation = (fn: AstNode): boolean => {
+  let found = validating.get(fn);
+  if (found === undefined) validating.set(fn, (found = collectDescendants(fn.body, (n) => isValidator(n)).length > 0));
+  return found;
+};
 
-const rawPartOf = (pieces: AstNode[], use: AstNode, ctx: RequestDataContext, fragments: number): AstNode | null => {
-  const inside: AstNode[] = [];
-  for (const piece of pieces) {
-    if (!hasInterpolation(piece) && piece.type !== "BinaryExpression") continue;
-    for (const part of interpolatedParts(piece)) {
-      if (isInert(part, ctx, MAX_HOPS)) continue;
-      if (isRawRequestData(part, ctx, writesTo)) return part;
-      if (part.type === "Identifier") inside.push(part);
+/** The texts an expression can stand for: both sides of a choice, and what a function of this file returns. */
+const alternatives = (text: Text, key: string | null, hops = MAX_FRAGMENTS): Text[] => {
+  const { node: n, ctx } = text;
+  const next = (x: AstNode, from = ctx, left = hops): Text[] => alternatives({ node: x, ctx: from }, key, left);
+  // Asked for a property, anything but an object literal gives none.
+  const other = key === null ? [text] : [];
+  switch (n.type) {
+    case "ParenthesizedExpression":
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+    case "TSSatisfiesExpression":
+      return next(n.expression);
+    case "ConditionalExpression":
+      return [...next(n.consequent), ...next(n.alternate)];
+    case "LogicalExpression":
+      return n.operator === "&&" ? next(n.right) : [...next(n.left), ...next(n.right)];
+    case "AwaitExpression":
+      return next(n.argument);
+    case "Identifier": {
+      const init = hops > 0 ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+      return init ? next(init, ctx, hops - 1) : other;
     }
+    case "ObjectExpression": {
+      const value = key === null ? null : getPropertyValue(n, key);
+      return value ? [{ node: value, ctx }] : [];
+    }
+    case "CallExpression": {
+      const found = hops > 0 ? localCall(n, ctx) : null;
+      if (!found) return other;
+      const { body } = found.node;
+      const results = body.type === "BlockStatement" ? collectDescendants(body, (x) => x.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null) : [body as AstNode];
+      return results.flatMap((r) => (r ? next(r, found.ctx, hops - 1) : []));
+    }
+    default:
+      return other;
   }
-  // `where` as a whole is not the caller's text, but `where += "… IN (" + ids + ")"` joined some into it.
-  if (fragments === 0) return null;
-  for (const part of inside) {
-    const found = rawPartOf(textPieces(part, use, ctx), use, ctx, fragments - 1);
+};
+
+/** `validate(options)`, `Object.assign(options, …)`: may refuse the object, or change what it says. */
+const isWorkedOn = (id: AstNode, ctx: RequestDataContext): boolean =>
+  callsGiven(ctx.scope.resolveIdentifier(id)!, ctx).some((call) => isValidator(call) || getCalleeName(call) === "Object.assign");
+
+/** The SQL a call is given: its first argument, `{ rawQuery: sql }`, or what a function of this file returns for either. */
+const sqlArguments = (call: AstNode, ctx: RequestDataContext): Text[] => {
+  const first = unwrap((call.arguments as AstNode[])[0]);
+  if (!first) return [];
+  const object = objectArgument(first, ctx);
+  if (object) {
+    const key = SQL_OPTION_KEYS.find((k) => getPropertyValue(object, k));
+    return key && !(first.type === "Identifier" && isWorkedOn(first, ctx)) ? [{ node: getPropertyValue(object, key)!, ctx }] : [];
+  }
+  const built = first.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(first)) : first;
+  if (built?.type !== "CallExpression") return [{ node: first, ctx }];
+  for (const key of SQL_OPTION_KEYS) {
+    const found = alternatives({ node: built, ctx }, key);
+    if (found.length > 0) return found;
+  }
+  return alternatives({ node: built, ctx }, null);
+};
+
+/** The caller's text inside a call's SQL, and where to read it. */
+export type InjectedPart = Text;
+
+/** The caller's own text, joined into a statement that this call runs. Parts in `seen` were reported already. */
+export const injectedPart = (call: AstNode, name: string, ctx: RequestDataContext, seen: ReadonlySet<AstNode> = NOTHING_SEEN): InjectedPart | null => {
+  if (isRawFragment(call, name)) {
+    const text = { node: call.arguments[0] as AstNode, ctx };
+    return rawPartOf(piecesOf(text, call), call, seen, MAX_FRAGMENTS) ?? (isRawRequestData(text.node, ctx, writesTo) && !TYPEORM_FRAGMENTS.has(name) && !seen.has(text.node) ? text : null);
+  }
+  if (!RUNS_SQL_RE.test(name) || ONLY_TEXT_RE.test(name)) return null;
+  for (const text of sqlArguments(call, ctx)) {
+    const pieces = piecesOf(text, call);
+    if (!isStatement(pieces, call)) continue;
+    const found = rawPartOf(pieces, call, seen, MAX_FRAGMENTS);
     if (found) return found;
   }
+  return wholeStatement(call, ctx, seen);
+};
+
+/** `cluster.getConnection(region)` is named like a query and runs none. */
+const RUNS_WHOLE_RE = /^(?:query|execute|exec|prepare|run|all|get|each|unsafe|queryRaw|rawQuery)$/;
+const SQL_CLIENT_RE = /^(?:pg|postgres|mysql2?(?:\/promise)?|mariadb|mssql|oracledb|sqlite3?|better-sqlite3|@clickhouse\/client)$/;
+
+/**
+ * `pool.query(req.body.sql)`. There is no SQL to recognise, so the receiver has to be a
+ * database client made in this file: `search.query(req.body.query)` looks the same.
+ */
+const wholeStatement = (call: AstNode, ctx: RequestDataContext, seen: ReadonlySet<AstNode>): InjectedPart | null => {
+  const text = unwrap((call.arguments as AstNode[])[0]);
+  // A parameter may hold SQL its caller joined, which is reported where it was joined.
+  if (!RUNS_WHOLE_RE.test(getMethodName(call) ?? "")) return null;
+  if (!text || ctx.rawParams || seen.has(text) || (text.type !== "MemberExpression" && text.type !== "Identifier")) return null;
+  const client = calleeObject(call);
+  const made = client?.type === "Identifier" ? unwrap(constInitializer(ctx.scope.resolveIdentifier(client))) : null;
+  if ((made?.type !== "NewExpression" && made?.type !== "CallExpression") || !SQL_CLIENT_RE.test(calleeSource(made, ctx) ?? "")) return null;
+  return isRawRequestData(text, ctx, writesTo) ? { node: text, ctx } : null;
+};
+
+/** `knex("t").whereRaw(…)`, `sequelize.literal(…)`, `createQueryBuilder("u").where("…")`. */
+const isRawFragment = (call: AstNode, name: string): boolean => {
+  if (!call.arguments[0] || unwrapChain(call.callee)?.type !== "MemberExpression") return false;
+  if (RAW_FRAGMENTS.has(name)) return true;
+  const on = calleeObject(call);
+  if (name === "literal") return /(?:^|\.)sequelize$/i.test(getCalleeName(on) ?? "");
+  if (!TYPEORM_FRAGMENTS.has(name)) return false;
+  for (let at = on; at?.type === "CallExpression"; at = calleeObject(at)) if (getMethodName(at) === "createQueryBuilder") return true;
+  return false;
+};
+
+/** Inside a function that returns SQL, what counts is what was written before the text there, not before the query. */
+const piecesOf = ({ node, ctx }: Text, use: AstNode): Text[] =>
+  textPieces(node, ctx.args ? node : use, ctx).flatMap((piece) => alternatives({ node: piece, ctx }, null));
+
+/** Does the text start as SQL that reads or changes rows? A variable at its very start is read as well. */
+const isStatement = (pieces: Text[], use: AstNode): boolean => {
+  if (pieces.length === 0) return false;
+  if (STATEMENT_RE.test(pieces.map((p) => staticText(p.node)).join(" "))) return true;
+  const start = pieces[0]!;
+  const first = interpolatedParts(start.node)[0];
+  if (!first || first.type !== "Identifier" || first === start.node || start.node.type === "BinaryExpression" && firstOperand(start.node) !== first) return false;
+  if (start.node.type === "TemplateLiteral" && String(start.node.quasis[0].value?.cooked ?? "").trim() !== "") return false;
+  const opening = piecesOf({ node: first, ctx: start.ctx }, use);
+  return STATEMENT_RE.test([...opening, ...pieces].map((p) => staticText(p.node)).join(" "));
+};
+
+const firstOperand = (n: AstNode): AstNode => (n.type === "BinaryExpression" ? firstOperand(n.left) : n);
+
+/** `sql` ← `where` ← `filters`: how many named fragments deep to look for the caller's text. */
+const MAX_FRAGMENTS = 3;
+/** Marks text as a piece of a statement, not a value wrapped for one (`%${name}%`). */
+const SQL_PIECE_RE = /['"=<>(]|\b(?:and|or|where|in|like|set|limit|order|values|interval)\b/i;
+
+const isJoined = (n: AstNode): boolean => hasInterpolation(n) || n.type === "BinaryExpression";
+const isListJoin = (n: AstNode): boolean => n.type === "CallExpression" && getMethodName(n) === "join" && calleeObject(n)?.type === "Identifier";
+
+/**
+ * The first part of these texts that is the caller's own. A named fragment is looked
+ * into first: `where += " AND day = '" + req.body.day + "'"` is one mistake however many
+ * queries `where` goes into, and that line is where to fix it.
+ */
+const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fragments: number, isList = false, asked: Asked = new Map()): Text | null => {
+  for (const { node, ctx } of pieces) {
+    // Every element of a list ends up in the text, joined to something or not.
+    if (!isJoined(node) && !isList) continue;
+    for (const part of interpolatedParts(node)) {
+      // Two texts built from each other in thirty branches lead to the same parts again and again.
+      let clean = asked.get(ctx);
+      if (!clean) asked.set(ctx, (clean = new Map()));
+      if ((clean.get(part) ?? -1) >= fragments) continue;
+      if (isInert(part, ctx, MAX_HOPS)) continue;
+      const inside = fragments > 0 ? fragmentPieces(part, use, ctx) : [];
+      const isFragment = inside.length > 1 || isListJoin(part) || inside.some((p) => p.node !== part && SQL_PIECE_RE.test(staticText(p.node)));
+      const deeper = isFragment ? rawPartOf(inside, use, NOTHING_SEEN, fragments - 1, isListJoin(part), asked) : null;
+      if (deeper) {
+        if (!seen.has(deeper.node)) return deeper;
+        const other = rawPartOf(inside, use, seen, fragments - 1, isListJoin(part));
+        if (other) return other;
+      } else if (!seen.has(part) && requestText(part, ctx, writesTo, use)) {
+        return { node: part, ctx };
+      } else if (!seen.has(part)) clean.set(part, fragments);
+    }
+  }
   return null;
+};
+/** Parts already found to hold nothing of the caller's, with how deep the search went, for one query. */
+type Asked = Map<RequestDataContext, Map<AstNode, number>>;
+const NOTHING_SEEN: ReadonlySet<AstNode> = new Set();
+
+/** What a named fragment, or a list joined into one, is made of. */
+const fragmentPieces = (part: AstNode, use: AstNode, ctx: RequestDataContext): Text[] => {
+  if (part.type === "Identifier") return piecesOf({ node: part, ctx }, use);
+  if (isListJoin(part)) {
+    return textPieces(calleeObject(part)!, ctx.args ? part : use, ctx).flatMap((value) => (value.type === "ArrayExpression" ? (value.elements as (AstNode | null)[]).filter((e): e is AstNode => !!e) : [value])).map((node) => ({ node, ctx }));
+  }
+  return ["CallExpression", "ConditionalExpression", "LogicalExpression"].includes(part.type) ? alternatives({ node: part, ctx }, null, 1) : [];
+};
+
+/** ORM calls that answer with a stored record: `findOne`, `findById`, `prisma.x.create`, `stripe.x.retrieve`. */
+const RECORD_METHOD_RE = /^(?:create|retrieve|find|find[A-Z_]\w*)$/;
+const DECRYPTS_RE = /decrypt|decipher/i;
+const TOKEN_CALL_RE = /^(?:sign|verify)|^jwt(?:sign|verify)/i;
+const TOKEN_LIBRARY_RE = /jwt|jose|jsonwebtoken/i;
+
+/**
+ * A call the caller only chose the answer of. `Users.findById(req.params.id)`, a query
+ * and `decrypt(state)` give back what the server stored or wrote itself. One handed the
+ * whole request may give it back (`create(req.body)`), so it does not count, and neither
+ * does a search in the caller's own list.
+ */
+const isLookup = (call: AstNode, ctx: RequestDataContext): boolean => {
+  const name = getMethodName(call) ?? "";
+  if (DECRYPTS_RE.test(name)) return true;
+  if (TOKEN_CALL_RE.test(name) && TOKEN_LIBRARY_RE.test(`${getReceiverName(call) ?? ""} ${name}`)) return true;
+  // `Users.find({ … }).sort({ … }).lean()`
+  const on = calleeObject(call);
+  if (on?.type === "CallExpression" && isLookup(on, ctx)) return true;
+  const args = call.arguments as AstNode[];
+  if (args.some((a) => isWholeRequest(a, ctx))) return false;
+  // `_.find(req.body.items, …)` searches the caller's own list, `findFile(name)` hands a path on.
+  if (/^(?:_|lodash|R|ramda)$/.test(getCalleeName(on) ?? "") || (!on && /file|path|dir/i.test(name))) return false;
+  if (RECORD_METHOD_RE.test(name)) return !(on && (getCalleeName(on) === "Object" || comesFromCaller(on, ctx)));
+  return RUNS_SQL_RE.test(name) && !ONLY_TEXT_RE.test(name) && sqlArguments(call, ctx).some((text) => isStatement(piecesOf(text, call), call));
+};
+
+/**
+ * `const doc = await Document.create({ name: req.body.name })`: `doc.name` is what the
+ * caller sent, though a record came back. `session.url` after `sessions.create({ email })`
+ * is not.
+ */
+const echoesCaller = (id: AstNode, ctx: RequestDataContext): boolean => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  if (!binding || !["const", "let", "var"].includes(binding.kind)) return false;
+  const own = binding.declNode.parent;
+  const taken = own?.type === "Property" && own.value === binding.declNode ? own.key?.name : null;
+  const read = taken ?? (id.parent?.type === "MemberExpression" && id.parent.object === id && !id.parent.computed ? id.parent.property.name : null);
+  if (typeof read !== "string") return false;
+  return writesTo(binding, ctx).some((w) => {
+    const call = unwrap(sourceOf(w));
+    if (call?.type !== "CallExpression" || !/^(?:create|findOrCreate|upsert)$/.test(getMethodName(call) ?? "")) return false;
+    return collectDescendants(call, (n) => n.type === "Property" && !n.computed && n.key?.name === read && !/^Object(?:Expression|Pattern)$/.test(n.value?.type), isFunctionLike).some(
+      (p) => looksCallerControlled(p.value, ctx.taintedBindings),
+    );
+  });
+};
+
+const callersBindings = new WeakMap<Binding, boolean>();
+
+/**
+ * Does the caller's data reach this expression other than through the answer of a
+ * lookup? Narrower than `looksCallerControlled`, which also marks a record fetched by a
+ * request id. Every other call keeps the doubt: `await schema.parseAsync(req.body)` and
+ * `await readBody(req)` hand the caller's text on.
+ */
+export const comesFromCaller = (n: AstNode | null | undefined, ctx: RequestDataContext, open: Set<Binding> = new Set()): boolean => {
+  if (!n || !looksCallerControlled(n, ctx.taintedBindings)) return false;
+  const reaches = (id: AstNode): boolean => {
+    const binding = ctx.scope.resolveIdentifier(id);
+    if (!binding || !["const", "let", "var"].includes(binding.kind)) return true;
+    if (open.has(binding)) return false;
+    let known = callersBindings.get(binding);
+    if (known === undefined) {
+      const isFirst = open.size === 0;
+      open.add(binding);
+      // As in the taint pass, only a write to the whole variable marks it.
+      const writes = writesTo(binding, ctx).filter((w) => w.parent?.type !== "CallExpression" && !(w.parent?.type === "AssignmentExpression" && w.parent.left.type === "MemberExpression"));
+      known = writes.length === 0 || writes.some((w) => comesFromCaller(sourceOf(w), ctx, open));
+      // Judged on the way to another variable, a "no" may lean on that one.
+      if (isFirst || known) callersBindings.set(binding, known);
+    }
+    return known;
+  };
+  const stack = [n];
+  while (stack.length > 0) {
+    const at = stack.pop()!;
+    if ((at !== n && isFunctionLike(at)) || (at.type === "CallExpression" && isLookup(at, ctx))) continue;
+    if (at.type === "Identifier" && ctx.taintedBindings.hasRef(at) && (echoesCaller(at, ctx) || reaches(at))) return true;
+    stack.push(...childNodes(at));
+  }
+  return false;
 };

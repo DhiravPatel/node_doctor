@@ -54,8 +54,8 @@
  *     change.
  */
 
-import { relative, resolve, sep } from "node:path";
-import { readFile } from "node:fs/promises";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { readFile, realpath } from "node:fs/promises";
 import {
   GitError,
   addedLineRanges,
@@ -66,10 +66,23 @@ import {
   toScanRelative,
 } from "./git.ts";
 import type { ChangeStatus, LineRange, ReviewMode } from "./git.ts";
+import { globToRegExp } from "./config.ts";
+import { mapPool } from "./pool.ts";
 import { readText } from "./safe-fs.ts";
+import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
 
 /** Extensions the analyzer can parse. Mirrors the CLI's own source filter. */
 const SOURCE_EXT = /\.(m?[jt]sx?|cjs|cts|mjs|mts)$/i;
+
+/** Dockerfiles, workflows, migrations, `.env`, YAML: what the text rules open. */
+const TEXT_RULE_FILES = [...new Set(ALL_TEXT_DIAGNOSTICS.flatMap((d) => d.files))].map(globToRegExp);
+
+/** Can any rule say something about this file? README.md is changed often and never can. */
+const isReviewable = (scanPath: string): boolean =>
+  SOURCE_EXT.test(scanPath) || TEXT_RULE_FILES.some((pattern) => pattern.test(scanPath));
+
+/** Git processes at a time. Each changed file needs one for its lines. */
+const GIT_AT_ONCE = 8;
 
 /** A file inside the scope, with the lines this change added to it. */
 export interface ScopedFile {
@@ -178,15 +191,13 @@ const scopeFromGit = async (request: ScopeRequest, scanDir: string): Promise<Dif
     changedFiles(root, { against, mode, includeUntracked: request.includeUntracked === true }),
   );
 
-  const files: ScopedFile[] = [];
-  const driftWarnings: string[] = [];
-  for (const entry of changed) {
+  const reviewable = changed.flatMap((entry) => {
     // A deleted file has nothing to analyse.
-    if (entry.status === "deleted") continue;
-    if (!SOURCE_EXT.test(entry.path)) continue;
+    if (entry.status === "deleted") return [];
     const scanPath = toScanRelative(root, scanDir, entry.path);
-    if (scanPath === null) continue; // outside the directory under review
-
+    return scanPath !== null && isReviewable(scanPath) ? [{ entry, scanPath }] : []; // null: outside the directory under review
+  });
+  const files = await mapPool(reviewable, GIT_AT_ONCE, async ({ entry, scanPath }): Promise<ScopedFile> => {
     const ranges = await withScopeErrors(() =>
       addedLineRanges(root, {
         against,
@@ -196,25 +207,29 @@ const scopeFromGit = async (request: ScopeRequest, scanDir: string): Promise<Dif
         status: entry.status,
       }),
     );
-    files.push({
-      absPath: resolve(root, ...entry.path.split("/")),
+    return {
+      // Below `scanDir` as it was given, not below git's root: when a link leads to the
+      // project, the two are spelled differently, the report named files `../../private/…`,
+      // and `--scope lines` found none of them in the diff and hid every finding.
+      absPath: resolve(scanDir, ...scanPath.split("/")),
       repoPath: entry.path,
       scanPath,
       status: entry.status,
       ranges,
-    });
-  }
+    };
+  });
+  const driftWarnings: string[] = [];
 
   // `--staged` numbers lines from the index but the analyzer reads the working
   // tree, so a file with further unstaged edits can be mis-attributed. Say so
   // rather than quietly gating on the wrong lines.
   if (staged) {
-    for (const file of files) {
-      const worktreeRanges = await withScopeErrors(() =>
-        addedLineRanges(root, { against, mode: "worktree", path: file.repoPath, status: file.status }),
-      );
-      if (JSON.stringify(worktreeRanges) !== JSON.stringify(file.ranges)) driftWarnings.push(file.repoPath);
-    }
+    const inWorktree = await mapPool(files, GIT_AT_ONCE, (file) =>
+      withScopeErrors(() => addedLineRanges(root, { against, mode: "worktree", path: file.repoPath, status: file.status })),
+    );
+    files.forEach((file, i) => {
+      if (JSON.stringify(inWorktree[i]) !== JSON.stringify(file.ranges)) driftWarnings.push(file.repoPath);
+    });
   }
 
   const describe = staged
@@ -233,6 +248,33 @@ const scopeFromGit = async (request: ScopeRequest, scanDir: string): Promise<Dif
     describe,
     driftWarnings,
   };
+};
+
+const ESCAPES: Record<string, string> = { a: "\x07", b: "\b", f: "\f", n: "\n", r: "\r", t: "\t", v: "\v" };
+
+/**
+ * A line of `git diff --name-only`. Git quotes a name with a letter outside ASCII
+ * (`"src/caf\\303\\251.js"`), and read as it stands such a file was never reviewed.
+ */
+const unquoteGitPath = (line: string): string => {
+  const quoted = /^"((?:[^"\\]|\\.)*)"$/.exec(line)?.[1];
+  if (quoted === undefined) return line;
+  const parts = quoted.match(/\\[0-7]{3}|\\.|[^\\]+/g) ?? [];
+  return Buffer.concat(
+    parts.map((part) => {
+      if (!part.startsWith("\\")) return Buffer.from(part);
+      const code = part.slice(1);
+      return code.length === 3 ? Buffer.from([parseInt(code, 8)]) : Buffer.from(ESCAPES[code] ?? code);
+    }),
+  ).toString("utf8");
+};
+
+/** `path` below `scanDir` with forward slashes, or null. The last part may itself be a link and is not followed. */
+const belowScanDir = async (scanDir: string, path: string): Promise<string | null> => {
+  const [root, folder] = await Promise.all([realpath(scanDir), realpath(dirname(path)).catch(() => dirname(path))]);
+  const rel = relative(root, join(folder, basename(path)));
+  if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`) || isAbsolute(rel)) return null;
+  return rel.split(sep).join("/");
 };
 
 /**
@@ -274,13 +316,13 @@ const scopeFromList = async (request: ScopeRequest, scanDir: string): Promise<Di
   const files: ScopedFile[] = [];
   const seen = new Set<string>();
   for (const line of raw.split("\n")) {
-    const entry = line.trim();
-    if (entry === "" || !SOURCE_EXT.test(entry)) continue;
-    const absPath = root !== null ? resolve(root, entry) : resolve(scanDir, entry);
+    const entry = unquoteGitPath(line.trim());
+    if (entry === "") continue;
+    const scanPath = await belowScanDir(scanDir, resolve(root ?? scanDir, entry));
+    if (scanPath === null || !isReviewable(scanPath)) continue;
+    const absPath = resolve(scanDir, ...scanPath.split("/"));
     if (seen.has(absPath)) continue;
     seen.add(absPath);
-    const rel = relative(scanDir, absPath);
-    if (rel === "" || rel === ".." || rel.startsWith(`..${sep}`)) continue;
     // A deleted path in the list is not something to analyse. Reading it would
     // mark the report incomplete, which was measured to turn a gate into a pass.
     try {
@@ -291,7 +333,7 @@ const scopeFromList = async (request: ScopeRequest, scanDir: string): Promise<Di
     files.push({
       absPath,
       repoPath: root !== null ? (toScanRelative(root, root, entry) ?? entry) : entry,
-      scanPath: sep === "/" ? rel : rel.split(sep).join("/"),
+      scanPath,
       status: "modified",
       ranges: "all",
     });

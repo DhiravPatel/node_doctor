@@ -7,7 +7,8 @@ import {
   getReceiverName,
   isFunctionLike,
 } from "../../core/ast.ts";
-import { isDbReceiver } from "../../core/db-receiver.ts";
+import { isDbReceiver, isTransactionHandle } from "../../core/db-receiver.ts";
+import { rootOf } from "../../core/query-calls.ts";
 import { QUERY_METHODS } from "../../core/signals.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -26,8 +27,10 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ return db.user.create({ data });
  * ✅ db.user.create({ data }).catch(next);   // chained
  *
- * Fires when: a `QUERY_METHODS` call on a db-shaped receiver is a standalone
- * ExpressionStatement.
+ * ❌ db.$transaction(async (tx) => { tx.user.update({ … }); });   // may run after the commit
+ *
+ * Fires when: a `QUERY_METHODS` call on a db-shaped receiver, or on the connection an
+ * `async` transaction callback is handed, is a standalone ExpressionStatement.
  * Stays silent when: awaited, returned, chained, assigned, or voided; or when
  * the call returns no promise — it takes a callback, or the store is synchronous.
  */
@@ -60,6 +63,10 @@ const isConnectionEventSetup = (call: AstNode, receiver: string): boolean => {
     ((fn!.params as AstNode[]) ?? []).some((p) => p.type === "Identifier" && p.name === receiver)
   );
 };
+
+/** `tx.user.update(…)` in an `async` transaction callback. A callback that is not async belongs to a synchronous driver. */
+const isOnTransaction = (call: AstNode, ctx: DiagnosticContext): boolean =>
+  findEnclosingFunction(call)?.async === true && isTransactionHandle(rootOf(call.callee as AstNode), ctx.scope);
 
 /** better-sqlite3's `db.transaction(() => { … })`: synchronous, and handed no transaction client. */
 const isInSyncTransaction = (call: AstNode): boolean => {
@@ -123,7 +130,7 @@ export const noMissingAwaitOnQuery = defineDiagnostic({
       if (!method || !QUERY_METHODS.has(method)) return;
 
       const receiver = getReceiverName(node);
-      if (!receiver || !isDbReceiver(receiver)) return;
+      if (!receiver || !(isDbReceiver(receiver) || isOnTransaction(node, ctx))) return;
 
       // Determine how the call's value is used. Skip a wrapping optional chain.
       let value: AstNode = node;

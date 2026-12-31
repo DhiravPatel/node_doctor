@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { calleeSource } from "../../core/import-source.ts";
+import { getMethodName, getReceiverName, isFunctionLike, staticMemberPath, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
 
 /**
  * A credential written to a log sink by value. Logs leave the process: they are
@@ -17,6 +18,9 @@ import { getMethodName, getReceiverName, unwrapChain, isSensitiveName, isShortLi
  * ❌ console.log("user login", password);
  * ❌ logger.info({ userId, token }, "issued");
  * ❌ console.error(`auth=${req.headers.authorization}`);
+ * ❌ console.log(adminId, otp);                          // before the code is checked
+ * ❌ const token = await getToken(id); console.log("token", token);
+ * ❌ logger.error("failed", JSON.stringify({ password }));
  * ✅ console.log("password reset requested", userId);   // literal text, not a value
  * ✅ console.log("has token:", !!token);                 // presence, not the secret
  * ✅ logger.info({ password: redact(password) });        // redacted
@@ -39,7 +43,8 @@ const LOG_METHODS = new Set(["log", "info", "warn", "error", "debug", "trace", "
  *
  * Deliberately EXCLUDED, each because it produced a verified false positive on
  * real code: bare `token` (a CSS/JS lexer token — `for (const token of
- * tokenize(css)) logger.debug({ token })`), `sessionId` (used as a map key and
+ * tokenize(css)) logger.debug({ token })`; it counts only when it was awaited from a
+ * call such as `getToken()`), `sessionId` (used as a map key and
  * logged for request correlation, which is its intended use), and
  * `credential`/`credentials` (WebAuthn `PublicKeyCredential`, a fetch
  * `credentials` mode, an OAuth provider descriptor). The qualified forms below
@@ -73,76 +78,108 @@ const propertyName = (node: AstNode): string | null => {
 };
 
 /**
- * Does this expression evaluate to a secret VALUE?
+ * One-time codes, for this rule only. The code is a password that works for a few
+ * minutes, and a log line is written before it is checked. The shared list is also
+ * read by the JWT rule, where the word does not come up.
+ */
+const isLoggedSecretName = (name: string | null, withCodes: boolean): boolean => isSensitiveName(name) || (withCodes && name !== null && normalize(name) === "otp");
+
+const STRINGIFIERS = new Set(["JSON.stringify", "safeStringify"]);
+
+/** `JSON.stringify(x)` writes `x` out in full. With a second argument something may be left out. */
+const stringified = (call: AstNode): AstNode | null => {
+  const args = call.arguments as AstNode[];
+  const plain = args.length === 1 || (args[1]?.type === "Literal" && args[1].value === null);
+  return plain && STRINGIFIERS.has(staticMemberPath(call.callee) ?? "") ? args[0]! : null;
+};
+
+/**
+ * The name of the secret VALUE this expression writes out, or null.
  *
  * Deliberately narrow: only bare identifiers, static member accesses, `+`
- * concatenation, template interpolation, and object-literal property values are
- * inspected. Anything else — a call, a comparison, a ternary, an index by a
+ * concatenation, template interpolation, object-literal property values, and the
+ * same inside `JSON.stringify`, are inspected. Anything else — another call
+ * (redact, mask, hash, Boolean), `!!token`, a comparison, a ternary, an index by a
  * variable — is treated as unknown and stays silent.
  */
-const isSensitiveValue = (node: AstNode | null | undefined, depth = 0): boolean => {
+const loggedSecret = (node: AstNode | null | undefined, withCodes: boolean, depth = 0): string | null => {
   const n = unwrap(node);
-  if (!n || depth > 4) return false;
+  if (!n || depth > 4) return null;
+  const first = (nodes: AstNode[]): string | null => {
+    for (const each of nodes) {
+      const found = loggedSecret(each, withCodes, depth + 1);
+      if (found) return found;
+    }
+    return null;
+  };
 
   switch (n.type) {
     case "Identifier":
-      return isSensitiveName(n.name);
-
+      return isLoggedSecretName(n.name, withCodes) ? n.name : null;
     // Only the LAST segment counts: `user.password` leaks, `token.length` does not.
-    case "MemberExpression":
-      return isSensitiveName(propertyName(n));
-
+    case "MemberExpression": {
+      const name = propertyName(n);
+      return isLoggedSecretName(name, withCodes) ? name : null;
+    }
     // `console.log("token=" + token)` — a concatenation dumps the value.
     case "BinaryExpression":
-      return (
-        n.operator === "+" &&
-        (isSensitiveValue(n.left, depth + 1) || isSensitiveValue(n.right, depth + 1))
-      );
-
+      return n.operator === "+" ? first([n.left, n.right]) : null;
+    // Quasis are text, never evidence — only the interpolated values are.
     case "TemplateLiteral":
-      // Quasis are text, never evidence — only the interpolated values are.
-      return ((n.expressions as AstNode[]) ?? []).some((e) => isSensitiveValue(e, depth + 1));
-
+      return first(n.expressions as AstNode[]);
     // The pino/winston shape: `logger.info({ userId, token }, "issued")`.
     case "ObjectExpression":
-      return ((n.properties as AstNode[]) ?? []).some(
-        (p) => p.type === "Property" && isSensitiveValue(p.value as AstNode, depth + 1),
-      );
-
+      return first((n.properties as AstNode[]).filter((p) => p.type === "Property").map((p) => p.value as AstNode));
+    case "CallExpression": {
+      const whole = stringified(n);
+      return whole && loggedSecret(whole, withCodes, depth + 1);
+    }
     default:
-      // Calls (redact/mask/hash/Boolean/JSON.stringify), `!!token`, `typeof token`,
-      // comparisons, ternaries: not a resolvable secret value. Stay silent.
-      return false;
+      return null;
   }
 };
 
-/** A readable name for the leaked value, for the message. */
-const describe = (node: AstNode | null | undefined, depth = 0): string | null => {
+/** `getToken()`, `this.ensureToken()`, `fetchAccessToken()`. Not `verifyToken()`, which gives back the claims. */
+const FETCHES_TOKEN_RE = /^(?:get|ensure|fetch|load|refresh|renew|obtain|acquire|generate|create|issue|request)\w*Token$/i;
+/** Tokens that open nothing by themselves. */
+const HARMLESS_TOKEN_RE = /(?:csrf|xsrf|page|cancel|push|device|fcm|sync)Token$/i;
+/** next-auth's `getToken` returns the decoded session, not the token. */
+const DECODES_TOKEN_RE = /^(?:next-auth|@auth\/)/;
+
+/**
+ * `const token = await getToken(…); console.log("token", token)`. The bare word also
+ * names a piece of a parsed file, so the call it came from has to say it is a credential.
+ */
+const isFetchedToken = (node: AstNode, ctx: DiagnosticContext): boolean => {
   const n = unwrap(node);
-  if (!n || depth > 4) return null;
-  switch (n.type) {
-    case "Identifier":
-      return isSensitiveName(n.name) ? n.name : null;
-    case "MemberExpression":
-      return isSensitiveName(propertyName(n)) ? propertyName(n) : null;
-    case "BinaryExpression":
-      return describe(n.left, depth + 1) ?? describe(n.right, depth + 1);
-    case "TemplateLiteral":
-      for (const e of (n.expressions as AstNode[]) ?? []) {
-        const found = describe(e, depth + 1);
-        if (found) return found;
-      }
-      return null;
-    case "ObjectExpression":
-      for (const p of (n.properties as AstNode[]) ?? []) {
-        if (p.type !== "Property") continue;
-        const found = describe(p.value as AstNode, depth + 1);
-        if (found) return found;
-      }
-      return null;
-    default:
-      return null;
+  if (n?.type !== "Identifier" || normalize(n.name) !== "token") return false;
+  const binding = ctx.scope.resolveIdentifier(n);
+  const decl = binding?.declNode.parent;
+  if (decl?.type !== "VariableDeclarator" || decl.id !== binding!.declNode) return false;
+  const init = unwrap(decl.init as AstNode | null);
+  const call = init?.type === "AwaitExpression" ? unwrap(init.argument as AstNode) : null;
+  if (call?.type !== "CallExpression") return false;
+  const name = getMethodName(call) ?? "";
+  return FETCHES_TOKEN_RE.test(name) && !HARMLESS_TOKEN_RE.test(name) && !DECODES_TOKEN_RE.test(calleeSource(call, ctx) ?? "");
+};
+
+/** The words a check for a developer's own machine is written with. */
+const DEV_MODE_RE = /NODE_ENV|\b(?:is_?)?(?:dev|local|debug|test|sandbox)(?:_?(?:mode|env|elopment))?\b/i;
+
+/** Is this line reached only in development: `if (isDevMode()) { … }`, or after `if (!isDev) return;`? */
+const isDevelopmentOnly = (node: AstNode, sourceText: string): boolean => {
+  const speaksOfDev = (test: AstNode): boolean => DEV_MODE_RE.test(sourceText.slice(test.start, test.end));
+  for (let from = node, at = node.parent; at && !isFunctionLike(at); from = at, at = at.parent) {
+    if ((at.type === "IfStatement" || at.type === "ConditionalExpression") && at.test !== from && speaksOfDev(at.test)) return true;
+    if (at.type === "LogicalExpression" && at.right === from && speaksOfDev(at.left)) return true;
+    if (at.type !== "BlockStatement") continue;
+    for (const earlier of at.body as AstNode[]) {
+      if (earlier === from) break;
+      const leaves = earlier.type === "IfStatement" && (earlier.consequent.type === "BlockStatement" ? earlier.consequent.body.at(-1) : earlier.consequent);
+      if (leaves && /^(?:Return|Throw)Statement$/.test(leaves.type) && speaksOfDev(earlier.test)) return true;
+    }
   }
+  return false;
 };
 
 export const noSensitiveDataInLogs = defineDiagnostic({
@@ -169,9 +206,11 @@ export const noSensitiveDataInLogs = defineDiagnostic({
       // In an Ace command `this.logger` is the terminal: "save this key now".
       if (receiver === "this.logger" && isShortLivedAceCommand(ctx.program, ctx.sourceText)) return;
 
+      // A developer reading a one-time code off the terminal is what a dev-only line is for.
+      const withCodes = !isDevelopmentOnly(node, ctx.sourceText);
       for (const arg of (node.arguments as AstNode[] | undefined) ?? []) {
-        if (!isSensitiveValue(arg)) continue;
-        const name = describe(arg) ?? "a credential";
+        const name = loggedSecret(arg, withCodes) ?? (isFetchedToken(arg, ctx) ? "token" : null);
+        if (name === null) continue;
         ctx.report(
           arg,
           `\`${name}\` is written to a log by value — logs are shipped to aggregators and retained for years, so this is a long-lived credential leak.`,

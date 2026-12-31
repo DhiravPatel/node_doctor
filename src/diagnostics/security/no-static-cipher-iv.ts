@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getCalleeName, getMethodName, findAncestor } from "../../core/ast.ts";
-import { collectDescendants } from "../../core/walk.ts";
+import type { AstNode, DiagnosticContext, RefuteContext } from "../../core/types.ts";
+import { enclosingFunctionName, findEnclosingFunction, getCalleeName, getMethodName, findAncestor, getStaticStringValue, staticMemberPath } from "../../core/ast.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import { isTestFile } from "../../core/test-file.ts";
 
 /**
@@ -39,10 +39,17 @@ import { isTestFile } from "../../core/test-file.ts";
  * `no-weak-cipher` judges the ALGORITHM, and `aes-256-cbc` is a fine algorithm.
  *
  * PRECISION MODEL. The IV must be provably constant: a literal, a
- * `Buffer.from(<literal>)`, a `Buffer.alloc(n)` (all zero bytes), or a `const`
- * binding initialised to one of those. Anything the file cannot decide —
- * a parameter, a call result, a property read — is silence.
+ * `Buffer.from(<literal>)`, a `Buffer.alloc(n)` (all zero bytes), an environment
+ * variable, or a `const` binding initialised to one of those. Anything the file cannot
+ * decide — a parameter, a call result, a property read — is silence.
  *
+ *   - An IV from the ENVIRONMENT (`env.get("IV")`, `process.env.ENCRYPTION_IV`) cannot
+ *     change between two messages of one process, so the claim holds, but it is a
+ *     WARNING. The one in the corpus with callers elsewhere encrypts an id and looks the
+ *     record up by the result, which works only because equal input gives equal output.
+ *     The variable has to be named for an IV and nothing else: `HDFC_IV` or `PARTNER_IV` is fixed by the other
+ *     side of a protocol, and the developer cannot change it. An encrypt helper that no
+ *     file in the project mentions is dropped once the project is known (`refute`).
  *   - `crypto.randomBytes(…)` / `randomFillSync` are the correct form and are
  *     never reported, inline or through a binding.
  *   - Only ENCRYPTION is judged. `createDecipheriv` must be given the very IV the
@@ -91,23 +98,83 @@ const objectLiteralFor = (object: AstNode | null | undefined): AstNode | null =>
   return null;
 };
 
+const NAMES_AN_IV = new Set(["iv", "vector", "nonce"]);
+/** Words that say what the IV is for in this program. Any other word may name a partner. */
+const OWN_IV_WORDS = new Set([
+  ...NAMES_AN_IV, "init", "initialization", "initialisation", "encryption", "encrypt", "crypto", "cipher", "aes", "cbc", "gcm", "ctr",
+  "128", "256", "secret", "key", "app", "jwt", "token", "auth", "refresh", "data", "db", "database", "field", "static", "fixed", "default",
+]);
+
+const isOwnIvName = (name: string): boolean => {
+  const words = name.replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
+  return words.some((w) => NAMES_AN_IV.has(w)) && words.every((w) => OWN_IV_WORDS.has(w));
+};
+
+const PASSES_VALUE = new Set(["TSAsExpression", "TSNonNullExpression", "TSSatisfiesExpression", "ChainExpression", "ParenthesizedExpression"]);
+
+/** The variable in `process.env.IV`, `process.env["IV"]!` and `env.get("IV")`, when it is named as this program's own IV. */
+const environmentIv = (raw: AstNode): string | null => {
+  let node = raw;
+  while (PASSES_VALUE.has(node.type)) node = node.expression as AstNode;
+  if (node.type === "LogicalExpression") return environmentIv(node.left as AstNode);
+  let name: string | null = null;
+  if (node.type === "MemberExpression" && staticMemberPath(node.object as AstNode) === "process.env") {
+    name = node.computed ? getStaticStringValue(node.property) : (node.property?.name ?? null);
+  } else if (node.type === "CallExpression" && /^env\.get$/i.test(getCalleeName(node) ?? "")) {
+    name = getStaticStringValue((node.arguments as AstNode[])[0]);
+  }
+  return name !== null && isOwnIvName(name) ? name : null;
+};
+
+/** Reads a name's one value: a `const`, or a `var`/`let` that nothing assigns again. */
+const settledValues = ({ program, scope }: Pick<DiagnosticContext, "program" | "scope">) => {
+  /** Names assigned anywhere in the file — a reassigned binding is unknown. */
+  let reassigned: Set<string> | null = null;
+  const isReassigned = (name: string): boolean => {
+    if (reassigned === null) {
+      reassigned = new Set<string>();
+      for (const node of collectDescendants(program, (n) => n.type === "AssignmentExpression")) {
+        const left = node.left as AstNode | undefined;
+        if (left?.type === "Identifier") reassigned.add(String(left.name));
+      }
+    }
+    return reassigned.has(name);
+  };
+
+  return (name: string, from: AstNode): AstNode | undefined => {
+    const binding = scope.getBinding(name, from);
+    if (!binding) return undefined;
+    // A `const` is settled. A `var`/`let` counts only if nothing ever assigns
+    // to it — the corpus's second defect is `var iv = this.iv`, written once
+    // and never touched again, and requiring `const` alone missed it.
+    if (binding.kind !== "const" && isReassigned(name)) return undefined;
+    return binding.initNode as AstNode | undefined;
+  };
+};
+
+/** What makes an IV the same every time: text in the source, or a variable set once per process. */
+type Constant = { reason: string; variable?: string };
+
 /** Why this IV is constant, or null when it is not decidably constant. */
 const constantIvReason = (
   node: AstNode | null | undefined,
   resolve: (name: string, from: AstNode) => AstNode | undefined,
   depth = 0,
-): string | null => {
+): Constant | null => {
   if (!node || depth > 3) return null;
+
+  const variable = environmentIv(node);
+  if (variable !== null) return { reason: `read from the environment variable \`${variable}\``, variable };
 
   if (node.type === "Literal") {
     // `null` is ECB — a different rule's subject.
     if (node.value === null) return null;
-    if (typeof node.value === "string") return "a string literal";
+    if (typeof node.value === "string") return { reason: "a string literal" };
     return null;
   }
 
   if (node.type === "TemplateLiteral") {
-    return ((node.expressions as AstNode[] | undefined) ?? []).length === 0 ? "a template literal" : null;
+    return ((node.expressions as AstNode[] | undefined) ?? []).length === 0 ? { reason: "a template literal" } : null;
   }
 
   if (node.type === "CallExpression") {
@@ -125,8 +192,11 @@ const constantIvReason = (
         const name = String(property.name);
         const first = ((node.arguments as AstNode[] | undefined) ?? [])[0];
         // `Buffer.alloc(16)` is sixteen zero bytes — the most fixed IV there is.
-        if (name === "alloc") return "`Buffer.alloc`, which is all zero bytes";
-        if (name === "from" && first?.type === "Literal") return "`Buffer.from` of a literal";
+        if (name === "alloc") return { reason: "`Buffer.alloc`, which is all zero bytes" };
+        if (name === "from") {
+          const inner = first?.type === "ArrayExpression" ? null : constantIvReason(first, resolve, depth + 1);
+          return inner && (inner.variable ? inner : { reason: "`Buffer.from` of a literal" });
+        }
       }
     }
     return null;
@@ -161,12 +231,41 @@ const constantIvReason = (
       const key = member.key as AstNode | undefined;
       const name = key?.type === "Identifier" ? String(key.name) : key?.type === "Literal" ? String(key.value) : null;
       if (name !== String(property.name)) continue;
-      const reason = constantIvReason(member.value as AstNode | undefined, resolve, depth + 1);
-      return reason === null ? null : `${reason}, shared by every method on the object`;
+      const found = constantIvReason(member.value as AstNode | undefined, resolve, depth + 1);
+      return found && { ...found, reason: `${found.reason}, shared by every method on the object` };
     }
   }
 
   return null;
+};
+
+/** Every file `from` reads, and the files those read. */
+const readBy = (from: string, edges: ReadonlyMap<string, ReadonlySet<string>>): Set<string> => {
+  const seen = new Set([from]);
+  for (const file of seen) for (const next of edges.get(file) ?? []) seen.add(next);
+  return seen;
+};
+
+/**
+ * Does no file mention the function this IV is used in? A scan of a few changed files
+ * loads only what they import, so an answer needs a file that is there for another reason.
+ */
+const isNeverCalled = (iv: AstNode, { module, graph }: RefuteContext): boolean => {
+  let fn = findEnclosingFunction(iv);
+  while (fn && enclosingFunctionName(fn) === null) fn = findEnclosingFunction(fn.parent);
+  const name = enclosingFunctionName(fn);
+  if (!fn || !name || name === "constructor") return false;
+  const own = (n: AstNode): boolean => n === fn!.id || (n.parent?.value === fn && n.parent!.key === n) || n.parent?.id === n || n.parent?.type === "ExportSpecifier";
+  if (findDescendant(module.program, (n) => n.type === "Identifier" && n.name === name && !own(n))) return false;
+  const word = new RegExp(`(?<![\\w$])${name.replace(/\$/g, "\\$")}(?![\\w$])`);
+  const loaded = readBy(module.filePath, graph.dependencyEdges());
+  let others = false;
+  for (const other of graph.modules.values()) {
+    if (other === module) continue;
+    if (word.test(other.sourceText)) return false;
+    others ||= !loaded.has(other.filePath);
+  }
+  return others;
 };
 
 export const noStaticCipherIv = defineDiagnostic({
@@ -178,29 +277,10 @@ export const noStaticCipherIv = defineDiagnostic({
   tags: ["crypto", "encryption"],
   recommendation:
     "Generate the IV per message — `const iv = crypto.randomBytes(16)` — and store it alongside the ciphertext; it is not secret, only unique. A fixed IV makes the cipher deterministic, so equal plaintexts produce equal ciphertexts and shared prefixes stay shared. In GCM or any counter mode a repeated nonce repeats the keystream, which reveals the XOR of two plaintexts and lets the authentication key be recovered. If you genuinely need deterministic encryption for searching, use a construction designed for it (AES-SIV) rather than a fixed IV.",
+  // Asked of the environment form only: a warning about a helper nobody calls helps no one.
+  refute: (iv, project) => constantIvReason(iv, settledValues(project.module))?.variable !== undefined && isNeverCalled(iv, project),
   create: (ctx) => {
-    /** Names assigned anywhere in the file — a reassigned binding is unknown. */
-    let reassigned: Set<string> | null = null;
-    const isReassigned = (name: string): boolean => {
-      if (reassigned === null) {
-        reassigned = new Set<string>();
-        for (const node of collectDescendants(ctx.program, (n) => n.type === "AssignmentExpression")) {
-          const left = node.left as AstNode | undefined;
-          if (left?.type === "Identifier") reassigned.add(String(left.name));
-        }
-      }
-      return reassigned.has(name);
-    };
-
-    const resolve = (name: string, from: AstNode): AstNode | undefined => {
-      const binding = ctx.scope.getBinding(name, from);
-      if (!binding) return undefined;
-      // A `const` is settled. A `var`/`let` counts only if nothing ever assigns
-      // to it — the corpus's second defect is `var iv = this.iv`, written once
-      // and never touched again, and requiring `const` alone missed it.
-      if (binding.kind !== "const" && isReassigned(name)) return undefined;
-      return binding.initNode as AstNode | undefined;
-    };
+    const resolve = settledValues(ctx);
 
     let inert: boolean | null = null;
 
@@ -216,8 +296,22 @@ export const noStaticCipherIv = defineDiagnostic({
 
         const iv = ((node.arguments as AstNode[] | undefined) ?? [])[2];
         if (!iv) return;
-        const reason = constantIvReason(iv, resolve);
-        if (reason === null) return;
+        const constant = constantIvReason(iv, resolve);
+        if (constant === null) return;
+        const { reason, variable } = constant;
+
+        if (variable !== undefined) {
+          ctx.report(
+            iv,
+            `This initialization vector is ${reason}, so every message is encrypted with the same one. Equal values then encrypt to equal text, and anyone who sees the output can tell which records hold the same value.`,
+            {
+              severity: "warn",
+              recommendation:
+                "Generate the IV per message with `crypto.randomBytes(16)` and store it with the ciphertext. If the encrypted value is also used to look records up, a random IV would break that: use AES-SIV, or keep an HMAC of the value beside it as the lookup key. If another company's protocol fixes the IV, there is nothing to change here.",
+            },
+          );
+          return;
+        }
 
         ctx.report(
           iv,

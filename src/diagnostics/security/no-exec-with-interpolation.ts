@@ -2,14 +2,13 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import {
   findEnclosingFunction,
-  getCalleeName,
   hasInterpolation,
   isStringConcatWithVariable,
   looksCallerControlled,
 } from "../../core/ast.ts";
 import { cannotCarryInput } from "../../core/fixed-text.ts";
-import { calleeSource } from "../../core/import-source.ts";
-import { constInitializer } from "../../core/scope.ts";
+import { calleeImport } from "../../core/import-source.ts";
+import { ALWAYS_SHELL } from "../../core/shell.ts";
 import { isShellExecCall } from "../../core/signals.ts";
 import { interpolatedParts, isInert, MAX_HOPS, writesTo } from "../../core/sql-text.ts";
 import { collectDescendants } from "../../core/walk.ts";
@@ -22,6 +21,7 @@ import { collectDescendants } from "../../core/walk.ts";
  *
  * ❌ exec(`tar -czf backup.tgz ${req.body.dir}`);
  * ❌ const run = promisify(exec); await run(`git clone ${req.body.url}`);
+ * ❌ import { execSync as sh } from "node:child_process"; sh(`rm -rf ${dir}`);
  * ✅ execFile("tar", ["-czf", "backup.tgz", dir]);
  * ✅ exec(`taskkill /PID ${child.pid} /T`);          // a number the OS assigned
  *
@@ -32,17 +32,6 @@ import { collectDescendants } from "../../core/walk.ts";
  * called as `has("docker")`. Any other parameter proves nothing and still fires, in a
  * build script too: a branch name reaches those from whoever opened the pull request.
  */
-
-/** `const run = promisify(exec)`: the usual way to await a shell command, under any name. */
-const isPromisifiedExec = (call: AstNode, ctx: DiagnosticContext): boolean => {
-  if (call.callee?.type !== "Identifier") return false;
-  const init = constInitializer(ctx.scope.resolveIdentifier(call.callee));
-  if (init?.type !== "CallExpression" || getCalleeName(init)?.split(".").pop() !== "promisify") return false;
-  const wrapped = init.arguments[0] as AstNode | undefined;
-  const name = wrapped?.type === "MemberExpression" ? wrapped.property?.name : wrapped?.type === "Identifier" ? wrapped.name : null;
-  // A call node stands in for the wrapped function: both ask which module it comes from.
-  return name === "exec" && /^(?:node:)?child_process$/.test(calleeSource({ ...init, callee: wrapped } as AstNode, ctx) ?? "");
-};
 
 /** Is this a private function's parameter that every caller fills with the program's own text? */
 const isFixedByCallers = (part: AstNode, ctx: DiagnosticContext): boolean => {
@@ -71,16 +60,17 @@ export const noExecWithInterpolation = defineDiagnostic({
     "Use `execFile`/`spawn` with an argument array: `execFile('git', ['clone', url])`. There is no shell to re-parse the arguments, so an interpolated value cannot become a second command.",
   create: (ctx) => ({
     CallExpression: (node) => {
-      const renamed = !isShellExecCall(node);
-      if (renamed && !isPromisifiedExec(node, ctx)) return;
+      const named = isShellExecCall(node);
+      const from = named ? null : calleeImport(node, ctx);
+      if (!named && (from?.module !== "child_process" || !ALWAYS_SHELL.has(from.name))) return;
       const arg0 = (node.arguments as AstNode[])[0];
       if (!arg0) return;
       if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return;
       if (cannotCarryInput(arg0, ctx) || interpolatedParts(arg0).every((p) => cannotCarryInput(p, ctx) || isFixedByCallers(p, ctx))) return;
 
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
-      // Wrapped calls are mostly build and tooling code: there, only the caller's own input counts.
-      if (renamed && !tainted) return;
+      // `const run = promisify(exec)` is mostly build and tooling code: there, only the caller's own input counts.
+      if (from?.promisified && !tainted) return;
       ctx.report(
         arg0,
         tainted

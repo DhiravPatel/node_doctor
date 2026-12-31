@@ -111,11 +111,10 @@ const DATA_FUNCTION_ARG_KEYS = new Set(["request", "params", "context"]);
 const FIRST_PARAM_NAMES = new Set(["req", "request"]);
 const SECOND_PARAM_NAMES = new Set(["res", "response", "reply"]);
 
+/** `_req` is how code says it does not read `req`: the parameter is still the request. */
 const paramName = (param: AstNode | null | undefined): string | null => {
-  if (!param) return null;
-  if (param.type === "Identifier") return param.name;
-  if (param.type === "AssignmentPattern" && param.left?.type === "Identifier") return param.left.name;
-  return null;
+  const id = param?.type === "AssignmentPattern" ? param.left : param;
+  return id?.type === "Identifier" ? id.name.replace(/^_(?=[a-z])/, "") : null;
 };
 
 /** Does a function's parameter list look like an Express/Fastify handler? */
@@ -505,10 +504,8 @@ export const collectRequestHandlers = (program: AstNode, scope: ScopeResolver): 
     // unrelated functions — see the note above.
     if (!looksLikeKoaMiddleware(node)) continue;
     const params = (node.params as AstNode[]) ?? [];
-    const contextName = paramName(params[0]);
-    const proven =
-      hasKoaTypeAnnotation(params, koaNames) ||
-      (koaNames.size > 0 && contextName !== null && touchesKoaContext(node, contextName));
+    const context = params[0]!.type === "AssignmentPattern" ? params[0]!.left : params[0]!;
+    const proven = hasKoaTypeAnnotation(params, koaNames) || (koaNames.size > 0 && touchesKoaContext(node, String(context.name)));
     if (proven) handlers.add(node);
   }
 

@@ -9,11 +9,10 @@ import {
   findEnclosingFunction,
   getObjectProperty,
   isSecurityShaped,
-  unwrapChain,
 } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
-import { constInitializer } from "../../core/scope.ts";
-import type { ScopeResolver } from "../../core/scope.ts";
+import { constInitializer, destructuredMember, holdsOneValue } from "../../core/scope.ts";
+import type { Binding, ScopeResolver } from "../../core/scope.ts";
 
 /**
  * A caller-controlled object passed straight into a Mongo/Mongoose query filter,
@@ -30,6 +29,7 @@ import type { ScopeResolver } from "../../core/scope.ts";
  * field the handler casts or checks.
  *
  * ❌ User.findOne(req.query);
+ * ❌ const { query } = req; User.find(query);
  * ❌ User.find({ ...req.body });
  * ❌ User.find({ $where: "this.name == '" + req.query.n + "'" });
  * ❌ Event.deleteMany({ groupId: req.body.groupId });  // {"$ne": null} matches every row
@@ -68,6 +68,21 @@ const REQUEST_CONTAINERS = new Set([
   "ctx.request.query",
 ]);
 
+/** `const { query } = req` → is `req.query` one of these paths? */
+const destructuredPath = (binding: Binding | null, paths: ReadonlySet<string>): boolean => {
+  const taken = destructuredMember(binding);
+  return taken !== null && paths.has(`${staticMemberPath(taken.object)}.${taken.key}`);
+};
+
+/** `req.query` itself, also under a name that always holds it. */
+const isRequestContainer = (node: AstNode, scope: ScopeResolver, depth = 0): boolean => {
+  if (REQUEST_CONTAINERS.has(staticMemberPath(node) ?? "")) return true;
+  if (node.type !== "Identifier" || depth > 3) return false;
+  const binding = scope.resolveIdentifier(node);
+  const init = constInitializer(binding);
+  return destructuredPath(binding, REQUEST_CONTAINERS) || (init !== null && isRequestContainer(init, scope, depth + 1));
+};
+
 /**
  * Does this expression carry a KEY SET the caller chose?
  *
@@ -85,14 +100,14 @@ const REQUEST_CONTAINERS = new Set([
  * caller owns the key set at every depth below a request container.
  *
  * Three provenances count, and nothing else does:
- *   - a member path rooted at a request container, at any depth;
- *   - a `const` alias of one;
+ *   - a member path rooted at a request container, or at an alias of one, at any depth;
+ *   - a name that always holds one: `const q = req.query`, `const { query } = req`;
  *   - an object literal that itself spreads one, since `{ ...req.query }` copies
  *     the caller's keys wholesale.
  */
 const isRequestDerivedKeySet = (
   node: AstNode | null | undefined,
-  scope: { getBinding: (name: string, from: AstNode) => { kind?: string; initNode?: unknown } | null | undefined },
+  scope: ScopeResolver,
   depth = 0,
 ): boolean => {
   if (!node || depth > 4) return false;
@@ -105,6 +120,8 @@ const isRequestDerivedKeySet = (
     }
   }
 
+  if (node.type === "MemberExpression") return isRequestDerivedKeySet(node.object, scope, depth + 1);
+
   // `{ ...req.query, orgId }` — the spread copies the caller's whole key set.
   if (node.type === "ObjectExpression") {
     return ((node.properties as AstNode[] | undefined) ?? []).some(
@@ -112,11 +129,11 @@ const isRequestDerivedKeySet = (
     );
   }
 
-  // `const where = req.query.where` — follow a const alias, nothing looser.
+  // `const where = req.query.where` — follow a fixed alias, nothing looser.
   if (node.type === "Identifier") {
-    const binding = scope.getBinding(String(node.name), node);
-    if (binding?.kind !== "const") return false;
-    return isRequestDerivedKeySet(binding.initNode as AstNode | undefined, scope, depth + 1);
+    const binding = scope.resolveIdentifier(node);
+    if (destructuredPath(binding, REQUEST_CONTAINERS)) return true;
+    return holdsOneValue(binding) && isRequestDerivedKeySet(binding!.initNode, scope, depth + 1);
   }
 
   return false;
@@ -135,7 +152,7 @@ const isCheckedSecret = (key: string): boolean => isSecurityShaped(key) && !/id$
 const ORM_OPTION_KEYS = ["where", "data", "select", "include"];
 
 /** Parsed-body reads. Path params are always strings, so they are not here. */
-const BODY_PATHS = ["req.body", "request.body", "ctx.request.body"];
+const BODY_PATHS = new Set(["req.body", "request.body", "ctx.request.body"]);
 const ADONIS_CONTAINER_METHODS = new Set(["body", "all", "only", "except"]);
 const REQUEST_NAMES = new Set(["req", "request", "ctx.request"]);
 
@@ -146,28 +163,27 @@ const requestMethod = (node: AstNode): string | null => {
   return receiver !== null && REQUEST_NAMES.has(receiver) ? getMethodName(node) : null;
 };
 
-/** Is this the whole parsed body? `const body = req.body` counts. */
-const isBodyContainer = (raw: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
-  const node = unwrapChain(raw);
+/** Is this the whole parsed body? `const body = req.body` and `const { body } = req` count. */
+const isBodyContainer = (node: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
   if (!node || depth > 3) return false;
   const path = staticMemberPath(node);
-  if (path !== null && BODY_PATHS.includes(path)) return true;
+  if (path !== null && BODY_PATHS.has(path)) return true;
   if (node.type === "Identifier") {
-    return isBodyContainer(constInitializer(scope.getBinding(String(node.name), node)), scope, depth + 1);
+    const binding = scope.resolveIdentifier(node);
+    return destructuredPath(binding, BODY_PATHS) || isBodyContainer(constInitializer(binding), scope, depth + 1);
   }
   const method = requestMethod(node);
   return method !== null && ADONIS_CONTAINER_METHODS.has(method);
 };
 
 /** Is this one field of the parsed body, exactly as the caller sent it? */
-const isRawBodyField = (raw: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
-  const node = unwrapChain(raw);
+const isRawBodyField = (node: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
   if (!node || depth > 3) return false;
   if (node.type === "MemberExpression") return isBodyContainer(node.object as AstNode, scope);
   if (node.type === "CallExpression") return requestMethod(node) === "input";
   if (node.type !== "Identifier") return false;
   const binding = scope.getBinding(String(node.name), node);
-  if (!binding?.initNode || (binding.kind !== "const" && binding.kind !== "let")) return false;
+  if (!binding?.initNode || !holdsOneValue(binding)) return false;
   const init = constInitializer(binding);
   if (init) return isRawBodyField(init, scope, depth + 1);
   // `const { id } = req.body`: taken out by name, not `...rest`.
@@ -196,10 +212,7 @@ const isTypeChecked = (value: AstNode, scope: ScopeResolver): boolean => {
   const bindingOf = (n: AstNode): unknown =>
     n.type === "Identifier" ? scope.getBinding(String(n.name), n) : staticMemberPath(n);
   const target = bindingOf(value);
-  const isTarget = (n: AstNode | null | undefined): boolean => {
-    const inner = unwrapChain(n);
-    return !!inner && target !== null && bindingOf(inner) === target;
-  };
+  const isTarget = (n: AstNode | null | undefined): boolean => !!n && target !== null && bindingOf(n) === target;
   return (
     findDescendant(fn, (n) => {
       if (n.type === "UnaryExpression" && n.operator === "typeof") return isTarget(n.argument as AstNode);
@@ -262,8 +275,7 @@ export const noNosqlObjectInjection = defineDiagnostic({
       if (!arg0) return;
 
       // (a) The whole request container passed straight through as the filter.
-      const path = staticMemberPath(arg0);
-      if (path && REQUEST_CONTAINERS.has(path)) {
+      if (isRequestContainer(arg0, ctx.scope)) {
         ctx.report(
           arg0,
           "A raw request object is used directly as a NoSQL filter — an attacker can inject query operators like `$ne`/`$gt` (authentication bypass).",

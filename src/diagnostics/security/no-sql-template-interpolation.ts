@@ -69,10 +69,27 @@ import {
  * name proves little there, so three things must hold together: the text starts as
  * a SQL statement, the call is named like one that runs SQL, and a piece is the
  * caller's own text by a path with no gap in it (`isRawRequestData`). A value that
- * went through an unknown function, a number cast or a check is not reported.
+ * went through an unknown function, a number cast or a check is not reported, and
+ * neither is one that a passed test has settled: `if (status === "paid")`,
+ * `if (!COLUMNS[sort]) return`, `if (!ids.every(isNumeric)) return`.
  *
  * ❌ let sql = "UPDATE t SET a = 1"; sql += " WHERE id = '" + req.body.id + "'"; common.execQuery(sql);
  * ✅ common.execQuery("SELECT * FROM t WHERE id = '" + common.escape(req.body.id) + "'");
+ *
+ * The text may also stand in a list that is joined, in an options object held in a
+ * `const`, or in a function of the same file that returns it. Where one text feeds many
+ * queries it is reported at the first: the line that joins the value is what to fix.
+ *
+ * ❌ parts.push("name = '" + req.body.q + "'"); runQuery("SELECT * FROM t WHERE " + parts.join(" AND "));
+ * ❌ const page = (n) => `SELECT * FROM t LIMIT ${n}`; runQuery(page(req.body.limit));
+ *
+ * Query-builder methods whose text is SQL by definition (`whereRaw`, `orderByRaw`,
+ * `sequelize.literal`, TypeORM's `createQueryBuilder().where("…")`) need no statement
+ * around it. `where(name)` and `orderBy(name)` elsewhere quote what they are given. A
+ * whole statement from the request counts on a database client made in the file.
+ *
+ * ❌ knex("t").orderByRaw(req.query.sort);
+ * ✅ knex("t").orderBy(req.query.sort);
  *
  * ✅ db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
  * ✅ db.query(`ALTER TABLE ${quoteIdent(name)} OWNER TO app`);
@@ -109,6 +126,13 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
   create: (ctx) => {
     /** One tainted `where` can feed thirty queries. The fix is where the text is joined, so it is reported once. */
     const reported = new Set<AstNode>();
+    /** Silenced by a comment here, the next query with the same text still has to be named. */
+    const isSilenced = ({ start, end }: AstNode): boolean => {
+      const lineStart = ctx.sourceText.lastIndexOf("\n", start - 1);
+      const from = lineStart > 0 ? ctx.sourceText.lastIndexOf("\n", lineStart - 1) : -1;
+      const to = ctx.sourceText.indexOf("\n", end);
+      return ctx.sourceText.slice(from + 1, to === -1 ? undefined : to).includes("node-doctor-disable");
+    };
     /** A driver's own method, given the interpolated string directly. True when reported. */
     const checkDriverCall = (node: AstNode, method: string): boolean => {
       const isRaw = RAW_SINKS.has(method);
@@ -137,9 +161,16 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         const carriers = parts.filter((p) => !isSafe(p));
         // `where += " AND area IN (" + req.body.areas + ")"` taints the text it adds to.
         const isCallers = (p: AstNode): boolean => looksCallerControlled(p, ctx.taintedBindings);
-        const takesIn = (p: AstNode): boolean =>
-          p.type === "Identifier" && textPieces(p, node, ctx).some((text) => interpolatedParts(text).some((q) => !isSafe(q) && isCallers(q)));
-        if (!carriers.some((p) => isCallers(p) || takesIn(p))) return false;
+        const joinedInto = (p: AstNode): AstNode[] =>
+          p.type === "Identifier" ? textPieces(p, node, ctx).flatMap((text) => interpolatedParts(text).filter((q) => !isSafe(q) && isCallers(q))) : [];
+        const sources = carriers.flatMap((p) => {
+          const joined = joinedInto(p);
+          return joined.length > 0 || !isCallers(p) ? joined : [p];
+        });
+        if (sources.length === 0) return false;
+        // A second query with the same `where`: the line to fix has been named already.
+        if (sources.every((p) => reported.has(p))) return true;
+        if (!isSilenced(passed)) for (const p of sources) reported.add(p);
       }
       if (!tainted && MIGRATION_PATH_RE.test(ctx.normalizedFilePath)) return false;
       ctx.report(
@@ -156,13 +187,14 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         const method = getMethodName(node);
         if (method && checkDriverCall(node, method)) return;
         const name = method ?? (node.callee?.type === "Identifier" ? String(node.callee.name) : null);
-        const part = name ? injectedPart(node, name, ctx) : null;
-        if (!part || reported.has(part)) return;
-        reported.add(part);
+        const part = name ? injectedPart(node, name, ctx, reported)?.node : null;
+        if (!part) return;
+        if (!isSilenced((node.arguments as AstNode[])[0]!)) reported.add(part);
         const text = ctx.sourceText.slice(part.start, part.end).replace(/\s+/g, " ");
+        const isWhole = part === (node.arguments as AstNode[])[0];
         ctx.report(
           (node.arguments as AstNode[])[0]!,
-          `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes straight from the request and is joined into the SQL that \`${name}\` runs — this is SQL injection.`,
+          `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes straight from the request and ${isWhole ? `\`${name}\` runs it as SQL` : `is joined into the SQL that \`${name}\` runs`} — this is SQL injection.`,
         );
       },
     };

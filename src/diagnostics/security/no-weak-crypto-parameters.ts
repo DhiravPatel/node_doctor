@@ -1,9 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getStaticStringValue } from "../../core/ast.ts";
+import { fixedText } from "../../core/fixed-text.ts";
+import { fixedNumber } from "../../core/scope.ts";
 
 /**
- * §7 — a cryptographic parameter set below the floor, in a literal.
+ * §7 — a cryptographic parameter set below the floor, in the source.
  *
  * Two options, both written as constants, both weakening something that was
  * already correct by default. Neither produces an error, a warning, or a failing
@@ -30,11 +32,11 @@ import { getStaticStringValue } from "../../core/ast.ts";
  *   ❌ generateKeyPair("rsa", { modulusLength: 1024 }, cb)
  *   ✅ generateKeyPair("rsa", { modulusLength: 2048 }, cb)
  *
- * PRECISION MODEL. Both are literal options, so nothing is inferred:
+ * PRECISION MODEL. Both values are fixed in the source, so nothing is inferred:
  *
- *   - The value must be a LITERAL. `minVersion: cfg.tlsMin` and
- *     `modulusLength: bits` are not folded — a configured value is the config's
- *     business.
+ *   - The value must be a LITERAL, or a constant of this file that holds one:
+ *     `const BITS = 1024`. `minVersion: cfg.tlsMin` and a parameter `bits` are not
+ *     folded — a configured value is the config's business.
  *   - `TLSv1.2` and `TLSv1.3` are fine and are never reported; so is any
  *     modulus of 2048 or more.
  *   - The two claims rest on different ground, and the messages say so. The TLS
@@ -78,7 +80,7 @@ export const noWeakCryptoParameters = defineDiagnostic({
         if (prop.type !== "Property" || prop.computed) continue;
         const key = prop.key as AstNode | undefined;
         const name = key?.type === "Identifier" ? (key.name as string) : getStaticStringValue(key);
-        if (name === "type") keyType = getStaticStringValue(prop.value as AstNode);
+        if (name === "type") keyType = fixedText(prop.value as AstNode, ctx.scope);
       }
 
       for (const prop of properties) {
@@ -89,7 +91,7 @@ export const noWeakCryptoParameters = defineDiagnostic({
         if (!name || !value) continue;
 
         if (name === "minVersion") {
-          const version = getStaticStringValue(value);
+          const version = fixedText(value, ctx.scope);
           if (version !== null && DOWNGRADED_VERSIONS.has(version)) {
             ctx.report(
               value,
@@ -100,7 +102,7 @@ export const noWeakCryptoParameters = defineDiagnostic({
         }
 
         if (name === "secureProtocol") {
-          const protocol = getStaticStringValue(value);
+          const protocol = fixedText(value, ctx.scope);
           if (protocol !== null && LEGACY_PROTOCOLS.test(protocol)) {
             ctx.report(
               value,
@@ -114,9 +116,8 @@ export const noWeakCryptoParameters = defineDiagnostic({
           // Only when the key type is one whose modulus IS the parameter, or
           // when it is not stated (RSA is `generateKeyPair`'s common case).
           if (keyType !== null && !MODULUS_KEY_TYPES.has(keyType.toLowerCase())) continue;
-          if (value.type !== "Literal" || typeof value.value !== "number") continue;
-          const bits = value.value as number;
-          if (bits >= MIN_RSA_BITS) continue;
+          const bits = fixedNumber(value, ctx.scope);
+          if (bits === null || bits >= MIN_RSA_BITS) continue;
           ctx.report(
             value,
             `A ${bits}-bit modulus is below the 2048-bit floor every standard has held since NIST SP 800-57 retired 1024-bit RSA in 2013. Node does **not** object — verified, it generates a 512-bit key without error — so nothing in the stack will tell you. Use at least 2048.`,

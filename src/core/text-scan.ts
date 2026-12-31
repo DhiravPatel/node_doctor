@@ -14,7 +14,7 @@ import { createHash } from "node:crypto";
 import fg from "fast-glob";
 import { PLUGIN, confidenceOf, type Category, type Severity, type Finding, type Confidence } from "./types.ts";
 import { classifyFileContext, isRelaxedInContext } from "./file-context.ts";
-import { BUILTIN_IGNORES, effectiveSetting, settingsForFile, globToRegExp, type NodeDoctorConfig } from "./config.ts";
+import { BUILTIN_IGNORES, createCheckoutFilter, effectiveSetting, settingsForFile, globToRegExp, type NodeDoctorConfig } from "./config.ts";
 import { execGit } from "./git-exec.ts";
 import { readText } from "./safe-fs.ts";
 
@@ -72,17 +72,13 @@ const makeId = (normalizedFilePath: string, line: number, column: number, ruleId
 /** git-tracked files as normalized relative paths (empty when not a git repo). */
 const trackedFiles = async (rootDirectory: string): Promise<Set<string>> => {
   try {
-    const { stdout } = await execGit(["ls-files"], {
+    // `-z`: without it a name with a letter outside ASCII comes back quoted, and a key
+    // committed under `clés/` did not count as committed.
+    const { stdout } = await execGit(["ls-files", "-z"], {
       cwd: rootDirectory,
       maxBuffer: 64 * 1024 * 1024,
     });
-    // git prints forward-slash paths, one per line (rare newline-in-name is quoted).
-    return new Set(
-      stdout
-        .split("\n")
-        .map((l) => l.trim())
-        .filter((l) => l.length > 0 && !l.startsWith('"')),
-    );
+    return new Set(stdout.split("\0").filter((path) => path !== ""));
   } catch {
     return new Set();
   }
@@ -101,6 +97,17 @@ export interface RunTextScanOptions {
   ignoredTags?: Set<string>;
   capabilities?: Set<string>;
   deadlineEpochMs?: number;
+  /**
+   * Report only on these files (absolute paths): the ones a scoped run selected. The
+   * whole tree is still listed, so a file is chosen exactly as in a full scan.
+   */
+  only?: readonly string[];
+  /** Globs left to another scan, relative to the root (a monorepo's packages). */
+  exclude?: readonly string[];
+  /** False for a file inside a checkout that is not part of this scan. */
+  keep?: (filePath: string) => boolean;
+  /** Called when the deadline cut the scan short. */
+  onTimeout?: () => void;
 }
 
 /** The active text diagnostics after config + capability + tag gating. */
@@ -127,7 +134,9 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
   const capabilities = options.capabilities ?? new Set(["node"]);
 
   const enabled = selectTextDiagnostics(options.textDiagnostics, config, ignoredTags, capabilities);
-  if (enabled.length === 0) return [];
+  const toRelative = (filePath: string): string => relative(rootDirectory, filePath).split(sep).join("/");
+  const selected = options.only ? new Set(options.only.map(toRelative)) : null;
+  if (enabled.length === 0 || selected?.size === 0) return [];
 
   // Precompile each diagnostic's file matchers.
   const matchers = enabled.map((d) => ({ d, res: d.files.map((g) => globToRegExp(g)) }));
@@ -137,11 +146,13 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
     cwd: rootDirectory,
     absolute: true,
     dot: true,
-    ignore: [...BUILTIN_IGNORES],
+    ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? []), ...(options.exclude ?? [])],
     onlyFiles: true,
     suppressErrors: true,
     followSymbolicLinks: false,
   });
+
+  const keep = options.keep ?? createCheckoutFilter(rootDirectory).keep;
 
   const needTracked = enabled.some((d) => d.committedFilesOnly);
   const tracked = needTracked ? await trackedFiles(rootDirectory) : new Set<string>();
@@ -150,8 +161,13 @@ export const runTextScan = async (rootDirectory: string, options: RunTextScanOpt
   const seen = new Set<string>();
 
   for (const filePath of matches.sort()) {
-    if (options.deadlineEpochMs !== undefined && Date.now() > options.deadlineEpochMs) break;
-    const normalizedFilePath = relative(rootDirectory, filePath).split(sep).join("/");
+    if (options.deadlineEpochMs !== undefined && Date.now() > options.deadlineEpochMs) {
+      options.onTimeout?.();
+      break;
+    }
+    const normalizedFilePath = toRelative(filePath);
+    if (selected && !selected.has(normalizedFilePath)) continue;
+    if (!keep(filePath)) continue;
     const committed = tracked.has(normalizedFilePath);
 
     const applicable = matchers.filter(

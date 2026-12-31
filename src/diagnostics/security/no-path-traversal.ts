@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, staticMemberPath, looksCallerControlled, findEnclosingFunction } from "../../core/ast.ts";
+import { getMethodName, staticMemberPath, findEnclosingFunction } from "../../core/ast.ts";
+import { comesFromCaller } from "../../core/sql-text.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { isPathBuilder, PATH_GUARDS, pathArgument, pathPart } from "../../core/path-sinks.ts";
@@ -18,6 +19,8 @@ import { isPathBuilder, PATH_GUARDS, pathArgument, pathPart } from "../../core/p
  * ✅ const full = path.resolve(root, req.params.name);
  *    if (!full.startsWith(root + path.sep)) return res.status(400).end();
  * ✅ const full = path.join("./uploads", path.basename(req.params.name));
+ * ✅ const report = await Reports.findById(req.params.id);
+ *    const full = path.join("./reports", report.fileName);     // stored, not sent
  */
 
 const hasContainmentGuard = (scope: AstNode): boolean =>
@@ -91,7 +94,7 @@ export const noPathTraversal = defineDiagnostic({
       if (!isPathBuilder(node, ctx) || getMethodName(node) === "normalize") return;
 
       const callerControlled = (node.arguments as AstNode[]).some(
-        (a) => !isServerChosen(a) && looksCallerControlled(a, ctx.taintedBindings),
+        (a) => !isServerChosen(a) && comesFromCaller(a, ctx),
       );
       if (!callerControlled) return;
 

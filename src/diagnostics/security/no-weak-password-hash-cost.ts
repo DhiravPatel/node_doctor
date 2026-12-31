@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getObjectProperty, inPasswordContext } from "../../core/ast.ts";
+import { getMethodName, getObjectProperty, inPasswordContext } from "../../core/ast.ts";
+import { calleeImport } from "../../core/import-source.ts";
+import { fixedNumber } from "../../core/scope.ts";
 
 /**
  * A password KDF configured below its cost floor. The algorithm is right — this
@@ -35,13 +37,13 @@ import { getObjectProperty, inPasswordContext } from "../../core/ast.ts";
  * a single integer, it is invisible in every test, and it decides whether a
  * leaked table is a weekend's work or is not worth starting.
  *
- * PRECISION MODEL. The cost must be a NUMERIC LITERAL below a floor that no
- * published guidance defends, and the call must be provably the KDF:
+ * PRECISION MODEL. The cost must be a NUMBER WRITTEN IN THIS FILE below a floor that
+ * no published guidance defends, and the call must be provably the KDF:
  *
  *   - bcrypt: the receiver must resolve to an import of `bcrypt` or `bcryptjs`,
  *     and the floor is **10** — bcryptjs's own default, and OWASP's minimum. A
  *     salt STRING second argument (`bcrypt.hash(pw, salt)`) is a different
- *     overload and is not a cost at all, so only a numeric literal is read.
+ *     overload and is not a cost at all, so only a number is read.
  *   - pbkdf2: the floor is **100,000** iterations, deliberately well under
  *     OWASP's current 600,000 for SHA-256 so that the many codebases sitting at
  *     100k–310k are not reported. Below 100,000 is indefensible for a password
@@ -56,8 +58,10 @@ import { getObjectProperty, inPasswordContext } from "../../core/ast.ts";
  * uses: a `password`/`passphrase`/`credential`-shaped identifier in the enclosing
  * function. bcrypt needs no such gate, because bcrypt exists for one purpose.
  *
- * A cost that is not a literal — a constant, `env.BCRYPT_ROUNDS`, a ternary — is
- * never reported. The rule cannot read it, and uncertainty resolves to silence.
+ * The number may stand behind a name: `const ROUNDS = 6; bcrypt.hash(password, ROUNDS)`.
+ * A cost that is not a fixed number — `env.BCRYPT_ROUNDS`, a ternary, a variable that is
+ * raised later, a name from another file — is never reported. The rule cannot read it,
+ * and uncertainty resolves to silence.
  */
 
 /** Cost floors. Each is a published minimum or a library default, never a guess. */
@@ -88,48 +92,6 @@ const BCRYPT_COST_INDEX = new Map([
   ["genSaltSync", 0],
 ]);
 
-/** local name → module specifier, for `import X from "m"`, `{ X }` and `require("m")`. */
-const moduleBindings = (program: AstNode): Map<string, string> => {
-  const bindings = new Map<string, string>();
-  for (const statement of ((program.body as AstNode[] | undefined) ?? [])) {
-    if (statement.type === "ImportDeclaration") {
-      const source = (statement.source as AstNode | undefined)?.value;
-      if (typeof source !== "string") continue;
-      for (const specifier of ((statement.specifiers as AstNode[] | undefined) ?? [])) {
-        const local = specifier.local as AstNode | undefined;
-        if (local?.type === "Identifier") bindings.set(String(local.name), source);
-      }
-      continue;
-    }
-    if (statement.type !== "VariableDeclaration") continue;
-    for (const declarator of ((statement.declarations as AstNode[] | undefined) ?? [])) {
-      const init = declarator.init as AstNode | undefined;
-      if (init?.type !== "CallExpression") continue;
-      const callee = init.callee as AstNode | undefined;
-      if (callee?.type !== "Identifier" || String(callee.name) !== "require") continue;
-      const source = ((init.arguments as AstNode[] | undefined) ?? [])[0];
-      if (source?.type !== "Literal" || typeof source.value !== "string") continue;
-
-      const id = declarator.id as AstNode | undefined;
-      if (id?.type === "Identifier") {
-        bindings.set(String(id.name), String(source.value));
-      } else if (id?.type === "ObjectPattern") {
-        // `const { hash } = require("bcrypt")`
-        for (const property of ((id.properties as AstNode[] | undefined) ?? [])) {
-          if (property.type !== "Property") continue;
-          const value = property.value as AstNode | undefined;
-          if (value?.type === "Identifier") bindings.set(String(value.name), String(source.value));
-        }
-      }
-    }
-  }
-  return bindings;
-};
-
-/** The numeric value of a literal argument, or null for anything unreadable. */
-const literalNumber = (node: AstNode | undefined): number | null =>
-  node?.type === "Literal" && typeof node.value === "number" ? (node.value as number) : null;
-
 export const noWeakPasswordHashCost = defineDiagnostic({
   id: "no-weak-password-hash-cost",
   title: "Password KDF configured below its cost floor, so a leaked hash is cheap to crack",
@@ -140,38 +102,20 @@ export const noWeakPasswordHashCost = defineDiagnostic({
   recommendation:
     "Raise the work factor: bcrypt cost 12 (10 is the floor), pbkdf2-sha256 600,000 iterations, scrypt `N` of at least 16384 — Node's own default. Measured on one core, a cost-4 bcrypt hash takes 1.0 ms against cost 12's 197.5 ms, which is 204x more guesses per second for an attacker holding the table, before any GPU. Nothing fails when the cost is too low, so this only ever surfaces after a breach.",
   create: (ctx) => {
-    let imported = new Map<string, string>();
-
     return {
-      Program: (root) => {
-        imported = moduleBindings(root);
-      },
-
       CallExpression: (node) => {
-        const callee = node.callee as AstNode | undefined;
         const args = (node.arguments as AstNode[] | undefined) ?? [];
-
-        // The called name, and the module the receiver (or the bare callee) came from.
-        let name: string | null = null;
-        let source: string | undefined;
-        if (callee?.type === "Identifier") {
-          name = String(callee.name);
-          source = imported.get(name);
-        } else if (callee?.type === "MemberExpression" && !callee.computed) {
-          const property = callee.property as AstNode | undefined;
-          const object = callee.object as AstNode | undefined;
-          if (property?.type !== "Identifier" || object?.type !== "Identifier") return;
-          name = String(property.name);
-          source = imported.get(String(object.name));
-        }
+        // The name the module gives it, so `import { hash as hashPassword }` counts too.
+        const from = calleeImport(node, ctx);
+        const name = from?.name || getMethodName(node);
         if (name === null) return;
 
         // bcrypt: the receiver must resolve to a bcrypt module. Nothing else uses
         // `genSalt`, but `hash` is a name half the ecosystem has.
         const costIndex = BCRYPT_COST_INDEX.get(name);
-        if (costIndex !== undefined && source !== undefined && BCRYPT_MODULES.test(source)) {
+        if (costIndex !== undefined && from !== null && BCRYPT_MODULES.test(from.module)) {
           // `bcrypt.hash(pw, salt)` is a different overload; only a number is a cost.
-          const cost = literalNumber(args[costIndex]);
+          const cost = fixedNumber(args[costIndex], ctx.scope);
           if (cost !== null && cost < BCRYPT_FLOOR) {
             const measured = BCRYPT_MEASURED.get(cost);
             const evidence = measured
@@ -186,7 +130,7 @@ export const noWeakPasswordHashCost = defineDiagnostic({
         }
 
         if (name === "pbkdf2" || name === "pbkdf2Sync") {
-          const iterations = literalNumber(args[2]);
+          const iterations = fixedNumber(args[2], ctx.scope);
           if (iterations === null || iterations >= PBKDF2_FLOOR) return;
           if (!inPasswordContext(node, ctx.program)) return;
           ctx.report(
@@ -199,7 +143,7 @@ export const noWeakPasswordHashCost = defineDiagnostic({
         if (name === "scrypt" || name === "scryptSync") {
           // `scrypt(password, salt, keylen, options, cb)` — N lives in the options.
           const options = args[3];
-          const n = literalNumber(getObjectProperty(options, "N")?.value as AstNode | undefined);
+          const n = fixedNumber(getObjectProperty(options, "N")?.value as AstNode | undefined, ctx.scope);
           if (n === null || n >= SCRYPT_N_FLOOR) return;
           if (!inPasswordContext(node, ctx.program)) return;
           ctx.report(

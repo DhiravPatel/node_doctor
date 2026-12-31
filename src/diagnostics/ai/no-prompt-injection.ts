@@ -6,6 +6,7 @@ import {
   getStaticStringValue,
   looksCallerControlled,
 } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { importsMatching } from "../api/context.ts";
 import {
   AI_SDK_IMPORT_RE,
@@ -27,12 +28,18 @@ import {
  * only three shapes: a tainted value in the `system` prompt, a tainted value in a
  * bare `prompt`, or caller data interpolated into message text.
  *
+ * A prompt kept in a `const` first is read through that `const`, one step, for the
+ * positional argument and the `prompt` option. Message `content` is not: a user-role
+ * message built from labelled sections beside a static system prompt is an ordinary
+ * design, and reading it through a `const` would report more of those.
+ *
  * Gated twice: the `ai` capability (inert on a project that never calls a model)
  * and an AI-SDK import in the file (a name collision on `.create` stays silent).
  *
  * ❌ openai.chat.completions.create({ system: `You are ${req.body.persona}`, messages });
  * ❌ generateText({ prompt: `Summarize: ${req.body.text}` });
  * ❌ anthropic.messages.create({ messages: [{ role: "system", content: `Rules: ${req.body.r}` }] });
+ * ❌ const prompt = `Summarize: ${req.body.text}`; model.generateContent(prompt);
  * ✅ openai.chat.completions.create({ messages: [{ role: "user", content: req.body.q }] });
  * ✅ generateText({ system: SYSTEM_PROMPT, messages: [{ role: "user", content: userQuestion }] });
  */
@@ -113,6 +120,10 @@ export const noPromptInjection = defineDiagnostic({
       return null;
     };
 
+    /** `const prompt = `…${question}…``: the text itself. A `const` that only names the raw value stays as it is. */
+    const promptText = (value: AstNode): AstNode =>
+      value.type === "Identifier" ? (constInitializer(ctx.scope.resolveIdentifier(value)) ?? value) : value;
+
     return {
       CallExpression: (node) => {
         if (!isAiFile) return;
@@ -129,7 +140,7 @@ export const noPromptInjection = defineDiagnostic({
           // finding there.
           const promptValue = getObjectProperty(opts, "prompt") ? getPropertyValue(opts, "prompt") : null;
           const promptSink: Sink | null =
-            promptValue && mixesTaintIntoText(promptValue, ctx.taintedBindings)
+            promptValue && mixesTaintIntoText(promptText(promptValue), ctx.taintedBindings)
               ? {
                   node: promptValue,
                   message:
@@ -148,7 +159,7 @@ export const noPromptInjection = defineDiagnostic({
           // Google-style positional prompt: only a *built* string mixing taint is
           // unambiguous injection. A bare tainted arg could be the isolated input.
           const arg0 = (node.arguments as AstNode[])[0];
-          if (arg0 && mixesTaintIntoText(arg0, ctx.taintedBindings)) {
+          if (arg0 && mixesTaintIntoText(promptText(arg0), ctx.taintedBindings)) {
             ctx.report(
               arg0,
               "Caller-controlled input is interpolated into the LLM prompt string — mixing untrusted data into the prompt is prompt injection. Keep user text in a separate content field rather than building it into the prompt.",

@@ -1,5 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
+import { isClosedType, type TypeFile } from "../../core/closed-type.ts";
+import type { ProjectGraph } from "../../core/graph.ts";
 import { enclosingFunctionName, findEnclosingFunction, getCalleeName, isShortLivedAceCommand } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import type { ScopeResolver } from "../../core/scope.ts";
@@ -33,6 +35,11 @@ import { collectDescendants } from "../../core/walk.ts";
  * ✅ const cached = (key, load) => { …; store.set(key, v); };  // only ever cached("plans", …)
  * ✅ formatters.set(`${locale}|${currency}`, new Intl.NumberFormat(locale));
  * ✅ columns.set(this.tableName, names);
+ *
+ * The key type is often declared elsewhere: `new Set<SystemKey>()` with
+ * `type SystemKey = (typeof SYSTEM_KEYS)[number]` in a constants file, or a
+ * `Map<string, …>` that is only written with a parameter of such a type. The second
+ * look follows it there. A type that some file casts request input to is not trusted.
  */
 
 const WRITE_METHODS = new Set(["set", "add", "push"]);
@@ -44,43 +51,18 @@ const EVICTING_HELPER_RE = /^(?:prune|evict|expire|sweep|trim|purge|clean|cap|bo
 /** Registration runs once per handler at startup, not once per request. */
 const REGISTRAR_RE = /^(?:register|define|declare)(?=[A-Z_]|$)/;
 
-/** Key types whose values are fixed by the code: constructors and DI tokens. */
-const CODE_DEFINED_KEY = /^(?:Class|Constructor|Newable|Function|ServiceIdentifier|InjectionToken)$|Ctor$/;
-
-/** Is this key type a closed set — literals, an enum, or a type the code itself defines? */
-const isClosedKeyType = (type: AstNode | null | undefined, program: AstNode, depth = 0): boolean => {
-  if (!type || depth > 3) return false;
-  switch (type.type) {
-    case "TSLiteralType":
-    case "TSBooleanKeyword":
-    case "TSTypeOperator": // `keyof typeof CONFIG`
-      return true;
-    case "TSUnionType":
-      return (type.types as AstNode[]).every((t) => isClosedKeyType(t, program, depth + 1));
-    case "TSTypeReference": {
-      const name = type.typeName?.type === "Identifier" ? String(type.typeName.name) : null;
-      if (name === null) return false;
-      if (CODE_DEFINED_KEY.test(name)) return true;
-      // Resolve an alias or enum declared in this file; an imported name stays open.
-      for (const stmt of (program.body as AstNode[]) ?? []) {
-        const decl = stmt.type === "ExportNamedDeclaration" ? (stmt.declaration as AstNode | null) : stmt;
-        if (decl?.id?.name !== name) continue;
-        if (decl.type === "TSEnumDeclaration") return true;
-        if (decl.type === "TSTypeAliasDeclaration") return isClosedKeyType(decl.typeAnnotation, program, depth + 1);
-      }
-      return false;
-    }
-    default:
-      return false;
-  }
-};
-
 /** The key type of `new Map<K, V>()` or `const m: Map<K, V> = new Map()`. */
 const keyTypeOf = (declarator: AstNode): AstNode | null => {
   const fromNew = (declarator.init?.typeArguments ?? declarator.init?.typeParameters) as AstNode | undefined;
   const annotation = declarator.id?.typeAnnotation?.typeAnnotation as AstNode | undefined;
   const fromAnnotation = (annotation?.typeArguments ?? annotation?.typeParameters) as AstNode | undefined;
   return ((fromNew ?? fromAnnotation)?.params as AstNode[] | undefined)?.[0] ?? null;
+};
+
+/** The type written on the variable a cache is keyed by: `load(kind: Kind) { cache.set(kind, …) }`. */
+const declaredTypeOf = (key: AstNode | undefined, scope: ScopeResolver): AstNode | null => {
+  const decl = key?.type === "Identifier" ? scope.resolveIdentifier(key)?.declNode : undefined;
+  return (decl?.typeAnnotation?.typeAnnotation as AstNode | undefined) ?? null;
 };
 
 const isLiteralKey = (arg: AstNode | undefined): boolean =>
@@ -126,6 +108,40 @@ const isSmallKey = (key: AstNode | null | undefined, scope: ScopeResolver, depth
   return isSmallKey(constInitializer(scope.getBinding(String(key.name), key)), scope, depth + 1);
 };
 
+/** Every write that can add an entry nobody foresaw, by the name of the cache it writes to. */
+const openWrites = (file: { program: AstNode; scope: ScopeResolver }): Map<string, AstNode[]> => {
+  const writes = new Map<string, AstNode[]>();
+  for (const call of memberCalls(file.program)) {
+    const method = call.callee.property.name as string;
+    if (!WRITE_METHODS.has(method)) continue;
+    // A write that runs while the module loads happens a fixed number of times.
+    const fn = findEnclosingFunction(call);
+    const key = (call.arguments as AstNode[])[0];
+    const literalKey = method !== "push" && (isLiteralKey(key) || isSmallKey(key, file.scope) || isAlwaysLiteralParam(key, file.program, file.scope));
+    if (!fn || literalKey || REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) continue;
+    const name = call.callee.object.name as string;
+    writes.set(name, [...(writes.get(name) ?? []), call]);
+  }
+  return writes;
+};
+
+/** `cache.set(…)` and the like: a method called on a plain name. */
+const memberCalls = (program: AstNode): AstNode[] =>
+  collectDescendants(
+    program,
+    (n) =>
+      n.type === "CallExpression" &&
+      n.callee?.type === "MemberExpression" &&
+      n.callee.object?.type === "Identifier" &&
+      n.callee.property?.type === "Identifier",
+  );
+
+/** Is every key this cache is written with one of a fixed set, going by the types? */
+const hasClosedKeys = (declarator: AstNode, writes: readonly AstNode[], file: TypeFile & { scope: ScopeResolver }, graph: ProjectGraph | null): boolean => {
+  if (isClosedType(keyTypeOf(declarator), file, graph)) return true;
+  return writes.length > 0 && writes.every((call) => call.callee.property.name !== "push" && isClosedType(declaredTypeOf(call.arguments[0], file.scope), file, graph));
+};
+
 export const noUnboundedModuleCache = defineDiagnostic({
   id: "no-unbounded-module-cache",
   title: "Module-scope cache with no eviction",
@@ -134,6 +150,8 @@ export const noUnboundedModuleCache = defineDiagnostic({
   tags: ["memory", "lifecycle"],
   recommendation:
     "Give the cache an eviction story: a TTL sweep (`setInterval(() => cache.clear(), ...)`), a bounded `LRUCache({ max })`, or a `WeakMap` that self-evicts. A write-only module-scope Map/Set grows without bound.",
+  // The key's type may be declared in another file.
+  refute: (id, { module, graph }) => !!id.parent && hasClosedKeys(id.parent, openWrites(module).get(String(id.name)) ?? [], module, graph),
   create: (ctx) => {
     const caches = new Map<string, AstNode>(); // name → id node of the declaration
 
@@ -145,7 +163,7 @@ export const noUnboundedModuleCache = defineDiagnostic({
         if (!init || init.type !== "NewExpression") return;
         const ctor = getCalleeName(init);
         if (ctor !== "Map" && ctor !== "Set") return; // WeakMap/WeakSet/LRUCache excluded
-        if (isClosedKeyType(keyTypeOf(node), ctx.program)) return;
+        if (isClosedType(keyTypeOf(node), ctx, null)) return;
         caches.set(node.id.name, node.id);
       },
 
@@ -153,28 +171,9 @@ export const noUnboundedModuleCache = defineDiagnostic({
         if (caches.size === 0) return;
         if (isShortLivedAceCommand(ctx.program, ctx.sourceText)) return;
 
-        const writes = new Set<string>();
+        const writes = openWrites(ctx);
         const evicts = new Set<string>();
-        const calls = collectDescendants(
-          ctx.program,
-          (n) =>
-            n.type === "CallExpression" &&
-            n.callee?.type === "MemberExpression" &&
-            n.callee.object?.type === "Identifier" &&
-            n.callee.property?.type === "Identifier",
-        );
-        for (const call of calls) {
-          const obj = call.callee.object.name as string;
-          const method = call.callee.property.name as string;
-          if (WRITE_METHODS.has(method)) {
-            // A write that runs while the module loads happens a fixed number of times.
-            const fn = findEnclosingFunction(call);
-            const key = (call.arguments as AstNode[])[0];
-            const literalKey = method !== "push" && (isLiteralKey(key) || isSmallKey(key, ctx.scope) || isAlwaysLiteralParam(key, ctx.program, ctx.scope));
-            if (fn && !literalKey && !REGISTRAR_RE.test(enclosingFunctionName(fn) ?? "")) writes.add(obj);
-          }
-          if (EVICT_METHODS.has(method)) evicts.add(obj);
-        }
+        for (const call of memberCalls(ctx.program)) if (EVICT_METHODS.has(call.callee.property.name)) evicts.add(call.callee.object.name);
 
         const others = collectDescendants(ctx.program, (n) => n.type === "CallExpression" || n.type === "AssignmentExpression");
         for (const n of others) {

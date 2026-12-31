@@ -9,6 +9,7 @@ import type { Category, Finding } from "../core/types.ts";
 import { CATEGORIES } from "../core/types.ts";
 import { printable, printableReport } from "./printable.ts";
 import type { ScanReport } from "../core/scan.ts";
+import { ROOT_PROJECT } from "../core/workspaces.ts";
 import { renderCodeFrame } from "./code-frame.ts";
 
 export interface RenderOptions {
@@ -72,6 +73,66 @@ const groupBy = <T, K>(items: T[], key: (item: T) => K): Map<K, T[]> => {
   return map;
 };
 
+/** Findings grouped by category, then by diagnostic, as every report lists them. */
+const findingGroups = (findings: Finding[], options: RenderOptions, p: Palette): string[] => {
+  const verbose = options.verbose ?? false;
+  const lines: string[] = [];
+
+  // Group by category, largest first (tie-break by canonical order).
+  const byCategory = groupBy(findings, (d) => d.category);
+  const orderedCategories = [...byCategory.keys()].sort((a, b) => {
+    const diff = byCategory.get(b)!.length - byCategory.get(a)!.length;
+    if (diff !== 0) return diff;
+    return CATEGORIES.indexOf(a) - CATEGORIES.indexOf(b);
+  });
+
+  for (const category of orderedCategories) {
+    const catDiags = byCategory.get(category)!;
+    lines.push("");
+    lines.push(`  ${p.bold(category as Category)} ${p.dim(`(${catDiags.length})`)}`);
+
+    // Group by diagnostic, most sites first.
+    const byRule = groupBy(catDiags, (d) => d.diagnostic);
+    const orderedRules = [...byRule.keys()].sort((a, b) => {
+      const diff = byRule.get(b)!.length - byRule.get(a)!.length;
+      if (diff !== 0) return diff;
+      return a < b ? -1 : 1;
+    });
+
+    for (const diagnostic of orderedRules) {
+      const ruleDiags = byRule.get(diagnostic)!;
+      const first = ruleDiags[0]!;
+      const siteWord = ruleDiags.length === 1 ? "site" : "sites";
+      lines.push("");
+      lines.push(
+        `  ${glyph(first.severity, p)} ${p.bold(first.title)} ${p.dim(`· ${ruleDiags.length} ${siteWord}`)}`,
+      );
+      lines.push(`     ${first.message}`);
+
+      const cap = verbose ? Infinity : DEFAULT_SITE_CAP;
+      const shown = ruleDiags.slice(0, cap);
+      for (const d of shown) {
+        const loc = `${d.normalizedFilePath}:${d.line}:${d.column}`;
+        lines.push(p.cyan(`     ${hyperlink(`file://${printable(d.filePath)}`, loc, options.hyperlinks ?? false)}`));
+        if (d.suppressionHint) lines.push(p.yellow(`       ↳ suppression near-miss: ${d.suppressionHint}`));
+        if (verbose && options.sourceFor) {
+          const src = options.sourceFor(d);
+          if (src) {
+            const frame = renderCodeFrame({ sourceText: src, line: d.line, column: d.column, dim: p.dim, caret: p.red });
+            if (frame) lines.push(frame);
+          }
+        }
+      }
+      const remaining = ruleDiags.length - shown.length;
+      if (remaining > 0) lines.push(p.dim(`     … ${remaining} more`));
+
+      lines.push(p.dim(`     → ${first.recommendation}`));
+      lines.push(p.dim(`     node-doctor/${diagnostic}`));
+    }
+  }
+  return lines;
+};
+
 /** Produce the terminal-formatted string for a report. */
 export const renderReport = (raw: ScanReport, options: RenderOptions = {}): string => {
   const report = printableReport(raw);
@@ -130,64 +191,16 @@ export const renderReport = (raw: ScanReport, options: RenderOptions = {}): stri
     return lines.join("\n");
   }
 
-  // Group by category, largest first (tie-break by canonical order).
-  const byCategory = groupBy(findings, (d) => d.category);
-  const orderedCategories = [...byCategory.keys()].sort((a, b) => {
-    const diff = byCategory.get(b)!.length - byCategory.get(a)!.length;
-    if (diff !== 0) return diff;
-    return CATEGORIES.indexOf(a) - CATEGORIES.indexOf(b);
-  });
-
-  for (const category of orderedCategories) {
-    const catDiags = byCategory.get(category)!;
-    lines.push("");
-    lines.push(`  ${p.bold(category as Category)} ${p.dim(`(${catDiags.length})`)}`);
-
-    // Group by diagnostic, most sites first.
-    const byRule = groupBy(catDiags, (d) => d.diagnostic);
-    const orderedRules = [...byRule.keys()].sort((a, b) => {
-      const diff = byRule.get(b)!.length - byRule.get(a)!.length;
-      if (diff !== 0) return diff;
-      return a < b ? -1 : 1;
-    });
-
-    for (const diagnostic of orderedRules) {
-      const ruleDiags = byRule.get(diagnostic)!;
-      const first = ruleDiags[0]!;
-      const siteWord = ruleDiags.length === 1 ? "site" : "sites";
-      lines.push("");
-      lines.push(
-        `  ${glyph(first.severity, p)} ${p.bold(first.title)} ${p.dim(`· ${ruleDiags.length} ${siteWord}`)}`,
-      );
-      lines.push(`     ${first.message}`);
-
-      const cap = verbose ? Infinity : DEFAULT_SITE_CAP;
-      const shown = ruleDiags.slice(0, cap);
-      for (const d of shown) {
-        const loc = `${d.normalizedFilePath}:${d.line}:${d.column}`;
-        lines.push(p.cyan(`     ${hyperlink(`file://${printable(d.filePath)}`, loc, options.hyperlinks ?? false)}`));
-        if (d.suppressionHint) lines.push(p.yellow(`       ↳ suppression near-miss: ${d.suppressionHint}`));
-        if (verbose && options.sourceFor) {
-          const src = options.sourceFor(d);
-          if (src) {
-            const frame = renderCodeFrame({ sourceText: src, line: d.line, column: d.column, dim: p.dim, caret: p.red });
-            if (frame) lines.push(frame);
-          }
-        }
-      }
-      const remaining = ruleDiags.length - shown.length;
-      if (remaining > 0) lines.push(p.dim(`     … ${remaining} more`));
-
-      lines.push(p.dim(`     → ${first.recommendation}`));
-      lines.push(p.dim(`     node-doctor/${diagnostic}`));
-    }
-  }
+  lines.push(...findingGroups(findings, options, p));
 
   lines.push("");
   return lines.join("\n");
 };
 
-/** Render a monorepo/workspace report: worst-of headline + per-project scores. */
+/**
+ * Render a monorepo/workspace report: worst-of headline + per-project scores. What was
+ * found outside every package is listed here, since no `--project` can show it.
+ */
 export const renderWorkspaceReport = (
   report: {
     rootDirectory: string;
@@ -202,8 +215,10 @@ export const renderWorkspaceReport = (
   const p = makePalette(options.color ?? true);
   const version = options.version ? `v${options.version}` : "";
   const lines: string[] = [""];
+  const packages = report.projects.filter((proj) => proj.name !== ROOT_PROJECT);
+  const root = report.projects.find((proj) => proj.name === ROOT_PROJECT)?.report;
 
-  lines.push(`  ${p.bold("node.doctor")} ${p.dim(version)}  ${p.dim("workspace")} · ${p.bold(String(report.projectCount))} projects`);
+  lines.push(`  ${p.bold("node.doctor")} ${p.dim(version)}  ${p.dim("workspace")} · ${p.bold(String(packages.length))} projects`);
   lines.push(
     `  ${bar(report.score.score, p)}  ${p.bold(`${report.score.score}/100`)}  ${scoreColor(report.score.label, p)(report.score.label)}  ${p.dim("(worst-of)")}`,
   );
@@ -211,16 +226,22 @@ export const renderWorkspaceReport = (
   lines.push("");
 
   // Projects, worst score first.
-  const ordered = report.projects
+  const ordered = packages
     .slice()
     .sort((a, b) => a.report.score.score - b.report.score.score || (a.name < b.name ? -1 : 1));
   for (const proj of ordered) {
     const s = proj.report.score;
     const count = proj.report.findings.length;
+    // A gap in what was read is never silent.
+    const notRead = proj.report.project.parseFailures.length;
     const mark = scoreColor(s.label, p);
     lines.push(
-      `  ${mark(`${String(s.score).padStart(3)}/100`)}  ${p.bold(printable(proj.name))} ${p.dim(printable(proj.normalizedRoot))}  ${p.dim(`· ${count} finding(s)`)}`,
+      `  ${mark(`${String(s.score).padStart(3)}/100`)}  ${p.bold(printable(proj.name))} ${p.dim(printable(proj.normalizedRoot))}  ${p.dim(`· ${count} finding(s)`)}${notRead > 0 ? p.yellow(` · ${notRead} file(s) could not be parsed`) : ""}`,
     );
+  }
+  if (root) {
+    lines.push(`       –  ${p.bold(ROOT_PROJECT)}  ${p.dim(`· ${root.findings.length} finding(s) in files outside every package, not part of the score`)}`);
+    if (root.findings.length > 0) lines.push(...findingGroups(printableReport(root).findings, options, p));
   }
   lines.push("");
   lines.push(p.dim(`  Scan one project:  node-doctor . --project <name>`));

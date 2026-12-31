@@ -1,8 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName, looksCallerControlled } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { findEnclosingFunction, getCalleeName, getMethodName, getReceiverName, looksCallerControlled } from "../../core/ast.ts";
 import { calleeSource } from "../../core/import-source.ts";
 import { isOnRequestPath } from "../../core/request-path.ts";
+import { collectDescendants } from "../../core/walk.ts";
 
 /**
  * A database client, pool, or connection constructed on the request path.
@@ -24,6 +25,19 @@ import { isOnRequestPath } from "../../core/request-path.ts";
  * comes from a package that is not a database driver (`new Client()` from
  * `ssh2-sftp-client`, `net.createConnection()`); or the address or user to connect with is in
  * the request, as in a "test these credentials" endpoint, where there is nothing to share.
+ *
+ * ## `createClient` of ClickHouse and Redis
+ *
+ * ❌ static async getRows(query) { const client = createClient({ url }); return (await client.query({ query })).json(); }
+ * ✅ const client = createClient({ url });  // module scope
+ * ✅ this.client = createClient({ url });   // kept, returned, passed on or closed
+ *
+ * Usually written in the helper that runs every query, which is nobody's handler, so this
+ * one is judged by what the function does with the client and not by where it is called
+ * from: only used, never kept and never closed. The harm is not a full pool either, so it
+ * has its own text. A ClickHouse client drops its idle sockets after a few seconds; what it
+ * costs is a new handshake per call, and no limit that all calls share. Measured: 7 such
+ * helpers in three backends, called from 389 places.
  */
 
 /** Constructor names that create a DB client/pool holding connections. */
@@ -42,9 +56,85 @@ const isOtherPackage = (source: string | null): boolean =>
 
 const TARGET_KEYS = /^(?:host|hostname|server|user|username|connectionString|uri|url)$/;
 
+/** Packages whose `createClient` opens connections. Supabase's, for one, only wraps `fetch`. */
+const CLIENT_PACKAGES = new Map([
+  ["@clickhouse/client", "clickhouse"],
+  ["redis", "redis"],
+  ["@redis/client", "redis"],
+]);
+
+const PER_CALL_MESSAGE = {
+  clickhouse:
+    "`createClient()` builds a new ClickHouse client every time this function runs. Each one has its own connections, so every call pays for a new handshake, and no limit is shared between calls that run at the same time.",
+  redis:
+    "`createClient()` builds a new Redis client every time this function runs, and nothing here closes it. Each call that connects leaves one more open connection behind, until Redis refuses new ones.",
+};
+
+/** Ends the client, or keeps it open on purpose. */
+const ENDS_OR_KEEPS = /^(?:close|quit|disconnect|destroy|end|unref|duplicate|[ps]?subscribe)$/i;
+/** `createClient().on("error", log).connect()` hands back the client itself. */
+const RETURNS_CLIENT = /^(?:on|once|connect)$/;
+/** Callbacks of these run as part of the call, not later. */
+const RUNS_CALLBACK_NOW = /^(?:map|forEach|filter|reduce|flatMap|some|every|then|catch|finally)$/;
+
+const SCRIPT_PATH = /(?:^|\/)(?:scripts?|commands|tests?)\//i;
+
+/** Does this expression depend on a parameter? Then each call may connect somewhere else. */
+const readsParameter = (expr: AstNode, ctx: DiagnosticContext, hops = 2): boolean =>
+  collectDescendants(expr, (n) => n.type === "Identifier", undefined, true).some((id) => {
+    if (id.parent?.type === "MemberExpression" && id.parent.property === id && !id.parent.computed) return false;
+    if (id.parent?.type === "Property" && id.parent.key === id && !id.parent.shorthand) return false;
+    const binding = ctx.scope.resolveIdentifier(id);
+    if (binding?.kind === "param") return true;
+    return hops > 0 && binding?.scopeKind === "function" && !!binding.initNode && binding.initNode !== expr && readsParameter(binding.initNode, ctx, hops - 1);
+  });
+
+/** `(async () => { … })()` at the top of a file runs once, and so does a `main` that only one line there calls. */
+const runsOnce = (fn: AstNode, ctx: DiagnosticContext): boolean => {
+  const isCalledAtTop = (n: AstNode): boolean => n.parent?.type === "CallExpression" && n.parent.callee === n && findEnclosingFunction(n) === null;
+  if (isCalledAtTop(fn)) return true;
+  const id = (fn.type === "FunctionDeclaration" ? fn.id : fn.parent?.type === "VariableDeclarator" ? fn.parent.id : null) as AstNode | null;
+  if (id?.type !== "Identifier") return false;
+  const binding = ctx.scope.resolveIdentifier(id);
+  const uses = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === id.name && n !== id && ctx.scope.resolveIdentifier(n) === binding);
+  const statement = (fn.type === "FunctionDeclaration" ? fn : fn.parent!.parent) as AstNode;
+  return !String(statement.parent?.type).startsWith("Export") && uses.length === 1 && isCalledAtTop(uses[0]!);
+};
+
+/** Is this client made and used inside one function, and then neither kept, handed on nor closed? */
+const isThrownAway = (create: AstNode, ctx: DiagnosticContext): boolean => {
+  const fn = findEnclosingFunction(create);
+  if (!fn || runsOnce(fn, ctx)) return false;
+  let value = create;
+  for (let up = value.parent as AstNode; ; up = value.parent as AstNode) {
+    if (up.type === "AwaitExpression" || up.type === "ParenthesizedExpression") value = up;
+    else if (up.type === "MemberExpression" && up.object === value && up.parent?.type === "CallExpression" && up.parent.callee === up) {
+      const method = getMethodName(up) ?? "";
+      if (!RETURNS_CLIENT.test(method)) return !ENDS_OR_KEEPS.test(method);
+      value = up.parent;
+    } else break;
+  }
+  const holder = value.parent as AstNode;
+  // `await using client = createClient()` is closed at the end of the block.
+  if (holder.type !== "VariableDeclarator" || holder.id?.type !== "Identifier" || /using/.test(String(holder.parent?.kind))) return false;
+  const binding = ctx.scope.resolveIdentifier(holder.id);
+  const uses = collectDescendants(fn, (n) => n.type === "Identifier" && n.name === holder.id.name && n !== holder.id && ctx.scope.resolveIdentifier(n) === binding);
+  return (
+    uses.length > 0 &&
+    uses.every((use) => {
+      const parent = use.parent as AstNode;
+      const user = findEnclosingFunction(use);
+      // A callback that runs later, such as a route, shares the client between its calls.
+      if (user !== fn && !(user?.parent?.type === "CallExpression" && RUNS_CALLBACK_NOW.test(getMethodName(user.parent) ?? ""))) return false;
+      if (parent.type === "MemberExpression") return parent.property === use || !ENDS_OR_KEEPS.test(getMethodName(parent) ?? "close");
+      return parent.type === "CallExpression" && /^console\./.test(getCalleeName(parent) ?? "");
+    })
+  );
+};
+
 export const noDbConnectionPerRequest = defineDiagnostic({
   id: "no-db-connection-per-request",
-  title: "Database client/pool constructed inside a handler",
+  title: "Database client/pool constructed per request",
   severity: "error",
   category: "Performance",
   tags: ["db", "performance"],
@@ -74,6 +164,15 @@ export const noDbConnectionPerRequest = defineDiagnostic({
         if (!method) return;
         if (CLIENT_FACTORIES.has(method)) {
           flag(node, `\`${method}()\``);
+          return;
+        }
+        if (method === "createClient" && !SCRIPT_PATH.test(ctx.normalizedFilePath)) {
+          const product = CLIENT_PACKAGES.get(calleeSource(node, ctx) ?? "") as keyof typeof PER_CALL_MESSAGE | undefined;
+          if (!product || (node.arguments as AstNode[]).some((arg) => readsParameter(arg, ctx)) || !isThrownAway(node, ctx)) return;
+          ctx.report(node, PER_CALL_MESSAGE[product], {
+            severity: "warn",
+            recommendation: "Create the client once, at module scope or on first use, and let every call use that one.",
+          });
           return;
         }
         // mongoose.connect(...) — opening the shared connection per request.

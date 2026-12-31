@@ -21,7 +21,7 @@ export type ImportUse = "type" | "call" | "load";
 
 const RANK: Record<ImportUse, number> = { type: 0, call: 1, load: 2 };
 
-/** Subtrees that TypeScript erases. An enum, a namespace and `x as T`'s `x` are real code. */
+/** Subtrees that TypeScript erases. An enum and a namespace are real code. */
 const TYPE_ONLY = new Set([
   "TSTypeAnnotation",
   "TSTypeParameterInstantiation",
@@ -111,7 +111,8 @@ const findUses = (program: AstNode, names: ReadonlySet<string>): Map<string, Imp
       const later = child.type !== "Decorator" && ((isFunction && !called) || (isInstanceField && node.value === child) || node.type === "ExportSpecifier");
       stack.push({
         node: child,
-        erased: typeOnly,
+        // `x as T`: the parser hangs `T` on `x`.
+        erased: typeOnly || (node.castTypes as AstNode[] | undefined)?.includes(child) === true,
         deferred: deferred || later,
         // A type written inside a method body is never emitted.
         metadata: inMetadata && !(isFunction && node.body === child),

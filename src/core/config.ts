@@ -10,12 +10,12 @@
  * config is never an error — the tool is zero-config by default.
  */
 
-import { existsSync } from "node:fs";
-import { join, dirname, parse as parsePath } from "node:path";
+import { existsSync, lstatSync, realpathSync } from "node:fs";
+import { basename, join, dirname, parse as parsePath, relative, resolve, sep } from "node:path";
 import { pathToFileURL } from "node:url";
 import type { Severity } from "./types.ts";
 import { noticeOnce } from "./notice.ts";
-import { readText } from "./safe-fs.ts";
+import { isInside, readSettingsFile, readText } from "./safe-fs.ts";
 import { readStaticConfig } from "./static-config.ts";
 import { repositoryGlobs } from "./repo-globs.ts";
 
@@ -69,6 +69,11 @@ export interface LoadedConfig {
  */
 export const BUILTIN_IGNORES: readonly string[] = [
   "**/node_modules/**",
+  // Git's own files: thousands of them, and none is a file of the project.
+  "**/.git/**",
+  // Copies of the repository that Claude Code makes, one per running agent. Measured: one
+  // copy gave 35 findings, each of them a repeat.
+  "**/.claude/worktrees/**",
   "**/dist/**",
   "**/build/**",
   "**/.next/**",
@@ -88,6 +93,98 @@ export const BUILTIN_IGNORES: readonly string[] = [
   // Playwright's HTML report carries its own minified trace viewer.
   "**/playwright-report/**",
 ];
+
+interface GitLink {
+  /** The git directory every worktree of one repository shares. */
+  common: string;
+  /** Made by `git worktree add`. */
+  linked: boolean;
+}
+
+const real = (path: string): string => {
+  try {
+    return realpathSync(path);
+  } catch {
+    return resolve(path);
+  }
+};
+
+/** What the `.git` in `folder` says: a folder in a normal checkout, a file in a worktree or a submodule. */
+const readGitLink = (folder: string): GitLink | null => {
+  const path = join(folder, ".git");
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  if (!info) return null;
+  if (info.isDirectory()) return { common: real(path), linked: false };
+  const target = /^gitdir:[ \t]*(\S.*?)\s*$/m.exec(readSettingsFile(path) ?? "")?.[1];
+  if (target === undefined) return null;
+  const admin = resolve(folder, target);
+  // A submodule can be called `worktrees/x`; only a worktree's folder has a `commondir`.
+  const linked = basename(dirname(admin)) === "worktrees" && existsSync(join(admin, "commondir"));
+  return { common: real(linked ? dirname(dirname(admin)) : admin), linked };
+};
+
+export interface CheckoutFilter {
+  /** False for a file that belongs to a checkout this scan leaves out. */
+  keep(filePath: string): boolean;
+  /** The checkouts left out so far, relative to the scan root. */
+  left: Set<string>;
+}
+
+/**
+ * Leaves out worktrees of the scanned repository that lie inside the scanned folder.
+ * `git worktree add` puts a full copy of the code wherever it is told, and each finding
+ * in the copy repeats one the scan has. The scan root itself is never asked, so a scan
+ * that starts inside a worktree reads it. Read as before:
+ *  - a submodule, which is code the project ships and not a copy;
+ *  - a worktree of a repository whose own files are not in this scan. Some people keep a
+ *    bare repository with every branch in a worktree beside it, and there is no other copy.
+ *
+ * With `every`, any folder that has a `.git` of its own is left out.
+ */
+export const createCheckoutFilter = (rootDirectory: string, every = false): CheckoutFilter => {
+  const root = resolve(rootDirectory);
+  const left = new Set<string>();
+  const known = new Map<string, boolean>();
+
+  let home: { link: GitLink; below: string } | null | undefined;
+  /** The repository the scan root is in, and where in it. */
+  const homeRepository = (): { link: GitLink; below: string } | null => {
+    if (home !== undefined) return home;
+    for (let dir = root; ; dir = dirname(dir)) {
+      const link = readGitLink(dir);
+      if (link) return (home = { link, below: relative(dir, root) });
+      if (dirname(dir) === dir) return (home = null);
+    }
+  };
+
+  const isCopy = (folder: string): boolean => {
+    const link = readGitLink(folder);
+    if (every) return link !== null;
+    if (!link?.linked) return false;
+    const here = homeRepository();
+    // A bare repository has no index, because it has no files of its own.
+    const hasMainCheckout = existsSync(join(link.common, "index"));
+    if (here?.link.common === link.common) return (here.link.linked || hasMainCheckout) && existsSync(join(folder, here.below));
+    // The scan root holds several repositories, and this one's main checkout is among them.
+    return hasMainCheckout && basename(link.common) === ".git" && isInside(root, dirname(link.common));
+  };
+
+  const isLeftOut = (folder: string): boolean => {
+    if (folder.length <= root.length) return false;
+    let answer = known.get(folder);
+    if (answer === undefined) {
+      answer = isLeftOut(dirname(folder));
+      if (!answer && isCopy(folder)) {
+        answer = true;
+        left.add(relative(root, folder).split(sep).join("/"));
+      }
+      known.set(folder, answer);
+    }
+    return answer;
+  };
+
+  return { keep: (filePath) => !isLeftOut(resolve(dirname(filePath))), left };
+};
 
 const JS_CONFIG_FILES = ["node-doctor.config.js", "node-doctor.config.mjs", "node-doctor.config.cjs"];
 const JSON_CONFIG_FILES = ["node-doctor.config.json", "node-doctor.config.jsonc"];
@@ -327,10 +424,15 @@ export const globToRegExp = (glob: string): RegExp => {
     const c = glob[i]!;
     if (c === "*") {
       if (glob[i + 1] === "*") {
-        // ** matches across path separators
-        re += "[^\\0]*";
+        // ** matches across path separators; `**/` is any number of whole folders, so
+        // that an override for `**/test/**` leaves `src/latest/` alone.
         i++;
-        if (glob[i + 1] === "/") i++; // consume trailing slash of **/
+        if (glob[i + 1] === "/") {
+          re += "(?:[^\\0]*/)?";
+          i++;
+        } else {
+          re += "[^\\0]*";
+        }
       } else {
         re += "[^/]*";
       }
@@ -357,9 +459,14 @@ export const matchesGlob = (glob: string, path: string): boolean => {
     const next = new Array<boolean>(path.length + 1).fill(false);
     const star = glob[g] === "*";
     const deep = star && glob[g + 1] === "*";
-    if (deep) g += glob[g + 2] === "/" ? 2 : 1;
+    const folders = deep && glob[g + 2] === "/";
+    if (deep) g += folders ? 2 : 1;
+    let started = false; // some shorter part of the path was reached
     for (let i = 0; i <= path.length; i++) {
-      if (star) next[i] = reached[i]! || (i > 0 && next[i - 1]! && (deep || path[i - 1] !== "/"));
+      if (folders) {
+        next[i] = reached[i]! || (started && path[i - 1] === "/");
+        started ||= reached[i]!;
+      } else if (star) next[i] = reached[i]! || (i > 0 && next[i - 1]! && (deep || path[i - 1] !== "/"));
       else if (i > 0 && reached[i - 1]) next[i] = glob[g] === "?" ? path[i - 1] !== "/" : path[i - 1] === glob[g];
     }
     reached = next;

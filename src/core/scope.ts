@@ -35,6 +35,8 @@ export interface Binding {
   /** The initializer expression, if any. */
   initNode: AstNode | null;
   scopeKind: "module" | "function";
+  /** Some read may find another value than the initializer's. See `holdsOneValue`. */
+  rewritten?: true;
 }
 
 interface Scope {
@@ -119,6 +121,18 @@ export class ScopeResolver {
   }
 
   private build(program: AstNode): void {
+    /** Every name that is assigned after its declaration, where that happens. */
+    const written: AstNode[] = [];
+    const writes = (target: AstNode | null | undefined): void => {
+      if (target?.type === "Identifier") written.push(target);
+      else if (target?.type === "ObjectPattern" || target?.type === "ArrayPattern") {
+        const names: [AstNode, string][] = [];
+        patternNames(target, names);
+        for (const [id] of names) written.push(id);
+      }
+    };
+    const vars = new Map<string, Binding[]>();
+
     // Parents come before children, so by the time a binding is placed every scope
     // around it exists: one walk creates the scopes and fills them.
     walk(program, {
@@ -143,13 +157,14 @@ export class ScopeResolver {
               const owner = this.enclosingScope(node);
               const target = kind === "var" ? ScopeResolver.hoistTarget(owner) : owner;
               for (const [declNode, name] of names) {
-                this.define(target, {
-                  name,
-                  kind,
-                  declNode,
-                  initNode: decl.init ?? null,
-                  scopeKind: ScopeResolver.kindOf(target),
-                });
+                const binding: Binding = { name, kind, declNode, initNode: decl.init ?? null, scopeKind: ScopeResolver.kindOf(target) };
+                this.define(target, binding);
+                if (kind !== "var") continue;
+                // `var x = 1; … var x = 2;` is one variable, written twice.
+                if (target.bindings.get(name) !== binding && (decl.init || /^For(?:Of|In)/.test(parent!.type))) written.push(declNode);
+                const same = vars.get(name);
+                if (same) same.push(binding);
+                else vars.set(name, [binding]);
               }
             }
             break;
@@ -164,6 +179,9 @@ export class ScopeResolver {
                 initNode: node,
                 scopeKind: ScopeResolver.kindOf(target),
               });
+              // Declared twice: which one a caller gets depends on where it stands.
+              const holder = target.bindings.get(node.id.name)!;
+              if (holder.declNode !== node) holder.rewritten = true;
             }
             this.defineParams(node);
             break;
@@ -199,6 +217,16 @@ export class ScopeResolver {
             }
             break;
           }
+          case "AssignmentExpression":
+            writes(node.left);
+            break;
+          case "UpdateExpression":
+            writes(node.argument);
+            break;
+          case "ForOfStatement":
+          case "ForInStatement":
+            writes(node.left);
+            break;
           case "ImportDeclaration": {
             for (const spec of node.specifiers as AstNode[]) {
               if (spec.local?.type === "Identifier") {
@@ -216,6 +244,43 @@ export class ScopeResolver {
           default:
             break;
         }
+      },
+    });
+
+    for (const id of written) {
+      const binding = this.getBinding(id.name, id);
+      if (binding) binding.rewritten = true;
+    }
+    if (vars.size > 0) this.markVarsReadUnset(program, vars);
+  }
+
+  /**
+   * A `var` exists before its line runs and outside its block, and is `undefined`
+   * there: `if (a) { var found = true; } if (found) …`. A `const` cannot be read in
+   * either place, so such a `var` does not stand for its initializer.
+   */
+  private markVarsReadUnset(program: AstNode, vars: ReadonlyMap<string, readonly Binding[]>): void {
+    /** Where the declaration is certain to have run: its block, or the whole function. */
+    const regions = new Map<Binding, AstNode>();
+    for (const bindings of vars.values()) {
+      for (const binding of bindings) {
+        if (binding.rewritten || !binding.initNode) continue;
+        let at = binding.declNode;
+        while (at.type !== "VariableDeclaration") at = at.parent!;
+        const holder = at.parent!;
+        regions.set(binding, holder.type === "ExportNamedDeclaration" ? program : holder);
+      }
+    }
+    if (regions.size === 0) return;
+    walk(program, {
+      enter: (node) => {
+        if (node.type !== "Identifier" || !vars.has(node.name)) return;
+        const parent = node.parent;
+        if (parent?.type === "MemberExpression" && parent.property === node && !parent.computed) return;
+        if (parent?.type === "Property" && parent.key === node && !parent.computed && !parent.shorthand) return;
+        const binding = this.getBinding(node.name, node);
+        const region = binding ? regions.get(binding) : undefined;
+        if (region && (node.start < binding!.declNode.start || node.end > region.end)) binding!.rewritten = true;
       },
     });
   }
@@ -312,11 +377,62 @@ export class ScopeResolver {
 export const resolveScopes = (program: AstNode): ScopeResolver => new ScopeResolver(program);
 
 /**
- * The initializer of a plain `const name = …`, or null. A destructured or
- * reassignable binding has no single expression that says what it holds.
+ * Does this name stand for its initializer wherever it is read? A `const` does. So does
+ * a `let` or `var` that nothing writes after its declaration, which is how most older
+ * code spells a constant. One that any function writes to later stays a variable.
+ *
+ * A rule for which such a `let` proves less than a `const` can compare `kind` itself.
+ */
+export const holdsOneValue = (binding: Binding | null | undefined): boolean =>
+  binding?.kind === "const" || ((binding?.kind === "let" || binding?.kind === "var") && binding.rewritten !== true);
+
+/**
+ * The initializer of a plain `const name = …`, or of a `let` or `var` that keeps its
+ * first value; otherwise null. A destructured or reassigned name has no single
+ * expression that says what it holds.
  */
 export const constInitializer = (binding: Binding | null | undefined): AstNode | null => {
   const decl = binding?.declNode;
-  if (binding?.kind !== "const" || !binding.initNode) return null;
+  if (!binding?.initNode || !holdsOneValue(binding)) return null;
   return decl?.parent?.type === "VariableDeclarator" && decl.parent.id === decl ? binding.initNode : null;
+};
+
+/**
+ * The function behind an argument: written in place, or declared in this file and passed
+ * by its name. Null for an imported name, a parameter and a name that is written again.
+ */
+export const functionArgument = (arg: AstNode | null | undefined, scope: ScopeResolver): AstNode | null => {
+  let fn: AstNode | null = arg ?? null;
+  if (arg?.type === "Identifier") {
+    const binding = scope.resolveIdentifier(arg);
+    fn = binding?.kind === "function" && !binding.rewritten ? binding.initNode : constInitializer(binding);
+  }
+  return fn && FUNCTION_TYPES.has(fn.type) ? fn : null;
+};
+
+const MAX_NAME_HOPS = 4;
+
+/**
+ * The number written here, directly or through a name: `12`, or `ROUNDS` after
+ * `const ROUNDS = 12`. `fixedText` answers the same question for strings.
+ */
+export const fixedNumber = (node: AstNode | null | undefined, scope: ScopeResolver, hops = MAX_NAME_HOPS): number | null => {
+  if (node?.type === "Literal") return typeof node.value === "number" ? node.value : null;
+  if (node?.type !== "Identifier" || hops === 0) return null;
+  return fixedNumber(constInitializer(scope.resolveIdentifier(node)), scope, hops - 1);
+};
+
+/**
+ * What a destructured name was taken from: `const { body: data } = req` gives `data` the
+ * member `body` of `req`. Null for `...rest`, a nested pattern, an array and a computed key.
+ */
+export const destructuredMember = (binding: Binding | null | undefined): { object: AstNode; key: string } | null => {
+  if (!binding?.initNode || !holdsOneValue(binding)) return null;
+  const holder = binding.declNode.parent?.type === "AssignmentPattern" ? binding.declNode.parent : binding.declNode;
+  const property = holder.parent;
+  if (property?.type !== "Property" || property.computed || property.value !== holder) return null;
+  const declarator = property.parent?.parent;
+  if (declarator?.type !== "VariableDeclarator" || declarator.id !== property.parent) return null;
+  const key = property.key?.name ?? property.key?.value;
+  return typeof key === "string" ? { object: binding.initNode, key } : null;
 };

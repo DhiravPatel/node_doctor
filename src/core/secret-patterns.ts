@@ -11,7 +11,7 @@ export const SECRET_NAME_RE =
 
 // Known provider key prefixes anchored to the start of a value — unambiguous.
 export const KEY_PREFIX_RE =
-  /^(sk_live_|sk_test_|sk-[A-Za-z0-9]|rk_live_|AKIA[0-9A-Z]{4}|ghp_|gho_|github_pat_|xox[baprs]-|AIza[0-9A-Za-z_-]{4}|-----BEGIN )/;
+  /^(sk_live_|sk_test_|sk-[A-Za-z0-9]|rk_live_|AKIA[0-9A-Z]{4}|ghp_|gho_|github_pat_|xox[baprs]-|AIza[0-9A-Za-z_-]{4}|-----BEGIN (?!(?:[A-Z0-9]+ )*(?:PUBLIC KEY|CERTIFICATE|CERTIFICATE REQUEST|X509 CRL|DH PARAMETERS|EC PARAMETERS)-----))/;
 
 export const PLACEHOLDER_RE =
   /^(changeme|change-me|placeholder|example|dummy|sample|redacted|your[-_.]|<.*>|\{.*\}|x{3,}|\.{3,})/i;
@@ -181,6 +181,46 @@ export const looksGeneratedCredential = (v: string): boolean =>
 // bounds so a short prefix alone doesn't match). Used for whole-file text scans.
 export const PROVIDER_KEY_INLINE_RE =
   /(sk_live_[A-Za-z0-9]{16,}|rk_live_[A-Za-z0-9]{16,}|AKIA[0-9A-Z]{16}|ghp_[A-Za-z0-9]{36}|gho_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{22,}|xox[baprs]-[A-Za-z0-9-]{10,}|AIza[0-9A-Za-z_-]{35}|glpat-[A-Za-z0-9_-]{20})/;
+
+/** A blockchain address is public, and `claude-3-5-sonnet-20241022` is a name with a version. */
+const PUBLIC_ID_RE = /^0x[0-9a-fA-F]{40}$|^[a-z]{3,}(?:[-_](?:[a-z]+|v?\d+[a-z]?))+$/;
+
+/** Letters and digits with nothing a person would write: the shape a generator prints. */
+export const looksGeneratedToken = (v: string): boolean =>
+  !PUBLIC_ID_RE.test(v) &&
+  /^[A-Za-z0-9+/=_-]{16,}$/.test(v) && /[A-Za-z]/.test(v) && /[0-9]/.test(v) && !PLACEHOLDER_RE.test(v) && !looksLikeStandIn(v);
+
+/**
+ * A Meta (Facebook, WhatsApp, Instagram) access token: `EAA` and a long run of letters
+ * and digits. Asked only of a whole value. Inside base64 the same letters turn up by
+ * chance, and the corpus has hundreds of such runs in SVG, wasm and font data; none of
+ * them is a complete quoted string.
+ */
+export const META_TOKEN_RE = /^EAA[A-Za-z0-9]{80,}$/;
+
+/** `mongodb+srv://user:password@host`: the password, then the first host. */
+const CONNECTION_URL_RE =
+  /\b(?:mongodb(?:\+srv)?|postgres(?:ql)?|mysql|mariadb|rediss?|amqps?|mssql|sqlserver):\/\/[^\s:/?#@"'`]*:([^\s/"'`]{8,})@([^\s/:,?#@"'`]+)/gi;
+/** Text that stands for a password, or that a template fills in later. */
+const NOT_A_PASSWORD_RE = /passw|change.?me|example|placeholder|secret|sample|your|x{4,}|\*{3,}|[<>{}$%]\w*[<>{}]|\$\{?\w|%[sd]/i;
+/** Hosts nobody else can reach, and hosts that exist only in documentation. */
+const NOT_A_REAL_HOST_RE =
+  /^(?:localhost|0\.|10\.|127\.|169\.254\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)|(?:^|\.)example\.|\.(?:example|internal|local|localhost|invalid|test)$|(?:^|[.-])(?:your|my-?host|host|hostname|x{3,})[\d.-]|[<>{}$%]/i;
+
+/**
+ * Where a database or queue URL with a real password in it starts, or -1. The host has
+ * to be one other people could reach: `postgres://app:app@db:5432` in a compose file
+ * opens nothing outside that machine.
+ */
+export const connectionUrlWithPassword = (text: string): number => {
+  if (!text.includes("://")) return -1;
+  for (const m of text.matchAll(CONNECTION_URL_RE)) {
+    const [, password, host] = m as unknown as [string, string, string];
+    if (!/[A-Za-z]/.test(password) || !/[0-9]/.test(password) || NOT_A_PASSWORD_RE.test(password)) continue;
+    if (host.includes(".") && !NOT_A_REAL_HOST_RE.test(host)) return m.index;
+  }
+  return -1;
+};
 
 /** A PEM private-key header — an unambiguous committed-key signal. */
 export const PEM_PRIVATE_KEY_RE = /-----BEGIN (?:RSA |EC |OPENSSH |DSA |PGP )?PRIVATE KEY-----/;

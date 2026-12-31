@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getCalleeName, getMethodName, getStaticStringValue, looksCallerControlled } from "../../core/ast.ts";
+import { getCalleeName, getMethodName, getStaticStringValue } from "../../core/ast.ts";
+import { comesFromCaller } from "../../core/sql-text.ts";
 import { constInitializer } from "../../core/scope.ts";
 
 /**
@@ -13,6 +14,7 @@ import { constInitializer } from "../../core/scope.ts";
  * ❌ app.get("/find", (req, res) => { const re = new RegExp(req.query.q); ... });
  * ✅ const re = new RegExp("^[a-z0-9_]+$"); // fixed, literal pattern
  * ✅ const re = new RegExp(escapeRegExp(userInput)); // escaped, not raw
+ * ✅ const field = await Fields.findById(req.body.id); new RegExp(field.pattern); // stored, not sent
  */
 /** A function whose name says it escapes: `escapeRegExp`, `escapeStringRegexp`, `_.escapeRegExp`. */
 const ESCAPE_NAME_RE = /escape|quotemeta/i;
@@ -40,7 +42,8 @@ const PRESERVING_METHODS = new Set(["trim", "trimStart", "trimEnd", "toLowerCase
  * must pass through an escape; a plain `const` is followed to its initializer.
  */
 const carriesRawInput = (node: AstNode | null | undefined, ctx: DiagnosticContext, hops: number): boolean => {
-  if (!node || !looksCallerControlled(node, ctx.taintedBindings)) return false;
+  // A pattern stored with a form field is the server's, though the caller chose the form.
+  if (!node || !comesFromCaller(node, ctx)) return false;
   const any = (nodes: AstNode[]): boolean => nodes.some((n) => carriesRawInput(n, ctx, hops));
   switch (node.type) {
     case "ParenthesizedExpression":

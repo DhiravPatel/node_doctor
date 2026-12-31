@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getStaticStringValue } from "../../core/ast.ts";
+import { getMethodName } from "../../core/ast.ts";
+import { fixedText } from "../../core/fixed-text.ts";
+import { calleeImport } from "../../core/import-source.ts";
 
 /**
  * A weak or misused symmetric cipher. DES/3DES and RC4 are broken; ECB mode
@@ -14,7 +16,8 @@ import { getMethodName, getStaticStringValue } from "../../core/ast.ts";
  * ✅ crypto.createCipheriv("aes-256-gcm", key, iv);   // authenticated — silent
  *
  * Fires when: a weak algorithm string (DES/RC4/ECB) is named, or the no-IV
- * `createCipher`/`createDecipher` API is used at all.
+ * `createCipher`/`createDecipher` API is used at all. The algorithm may be held in a
+ * constant of the same file, and the function may be imported under another name.
  */
 
 const CIPHER_IV_METHODS = new Set(["createCipheriv", "createDecipheriv"]);
@@ -31,7 +34,8 @@ export const noWeakCipher = defineDiagnostic({
     "Use an authenticated cipher with a random IV: `crypto.createCipheriv('aes-256-gcm', key, iv)`. DES/3DES and RC4 are broken, ECB leaks structure, and `createCipher` derives keys insecurely.",
   create: (ctx) => ({
     CallExpression: (node) => {
-      const method = getMethodName(node);
+      const from = calleeImport(node, ctx);
+      const method = from?.module === "crypto" ? from.name : getMethodName(node);
       if (!method) return;
 
       // Deprecated, IV-less API — insecure regardless of algorithm.
@@ -42,7 +46,7 @@ export const noWeakCipher = defineDiagnostic({
 
       // IV-based API — flag only weak algorithm names.
       if (CIPHER_IV_METHODS.has(method)) {
-        const algo = getStaticStringValue((node.arguments as AstNode[])[0]);
+        const algo = fixedText((node.arguments as AstNode[])[0], ctx.scope);
         if (algo && WEAK_ALGO_RE.test(algo)) {
           ctx.report(node, `Weak cipher \`${algo}\` — DES/RC4 are broken and ECB leaks plaintext structure. Use an authenticated mode such as aes-256-gcm.`);
         }
@@ -55,7 +59,7 @@ export const noWeakCipher = defineDiagnostic({
       const key = node.key;
       const keyName = key?.type === "Identifier" ? key.name : key?.type === "Literal" ? key.value : null;
       if (keyName !== "algorithm") return;
-      const algo = getStaticStringValue(node.value);
+      const algo = fixedText(node.value, ctx.scope);
       if (algo && WEAK_ALGO_RE.test(algo)) {
         ctx.report(node.value, `Weak cipher algorithm \`${algo}\` configured — DES/RC4/ECB are insecure. Use aes-256-gcm with a random IV.`);
       }

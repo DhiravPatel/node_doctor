@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { findAncestor, getMethodName, isFunctionLike, rootObjectName } from "../../core/ast.ts";
+import { findAncestor, findEnclosingFunction, getMethodName, isFunctionLike, rootObjectName, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -49,6 +49,21 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * exactly as `response.status(200).json({ status: false })` is. A payload declared in
  * the catch and sent by name (`const body = { error: err.message }; res.json(body)`) is
  * read through its declaration.
+ *
+ * **A body filled in by the catch.** `result.error = err.message; res.send(result)` sends
+ * the same answer as an object literal. Only assignments that always run before the send
+ * count, and the last one to a key wins. It is one finding per file, with the number of
+ * places in it: this is the habit of a whole codebase (464 places in one application),
+ * and 464 findings would say no more than one.
+ *
+ * **A body returned from an AdonisJS action.** Adonis sends what an action returns, so
+ * `return { status: false, error }` is a 200 as well. The method has to take the HTTP
+ * context as its own parameter and be neither private nor called through `this.` in the
+ * file: `buildContext(request)` returns `{ error }` to its caller, not to the client. A
+ * method that takes `next` is middleware, whose return value Adonis drops.
+ *
+ * **A status set further out counts.** After `res.status(500)` in a catch, a send in a
+ * `try`/`catch` nested below it is a 500 too, when that call always runs first.
  *
  * Excluded, each for a reason found in real code rather than imagined:
  *
@@ -120,6 +135,63 @@ const chainedStatus = (node: AstNode): number | "dynamic" | null => {
   return null;
 };
 
+/** Adonis's request context, by the names of its type. */
+const ADONIS_CONTEXT_TYPES = new Set(["HttpContext", "HttpContextContract"]);
+/** Calls on the response that decide neither its status nor its body. */
+const HEADER_SETTERS = new Set(["header", "safeHeader", "removeHeader", "append", "type", "cookie", "plainCookie", "encryptedCookie", "clearCookie", "vary"]);
+
+/** Is this call made on the response, as `response.x()` or `ctx.response.x()`? */
+const isOnResponse = (call: AstNode): boolean => {
+  for (let at = unwrapChain(call.callee as AstNode); at; at = unwrapChain((at.type === "CallExpression" ? at.callee : at.object) as AstNode)) {
+    if (at.type === "Identifier") return RESPONSE_RECEIVERS.has(String(at.name));
+    if (at.type === "MemberExpression" && at.property?.name === "response") return true;
+    if (at.type !== "MemberExpression" && at.type !== "CallExpression") return false;
+  }
+  return false;
+};
+
+/** `res.statusCode = 500`: the number, `"dynamic"` for a computed one, null for anything else. */
+const assignedStatus = (n: AstNode): number | "dynamic" | null => {
+  if (n.type !== "AssignmentExpression" || n.left.type !== "MemberExpression" || getMethodName(n.left) !== "statusCode") return null;
+  if (!RESPONSE_RECEIVERS.has(rootObjectName(n.left) ?? "")) return null;
+  return n.right.type === "Literal" && typeof n.right.value === "number" ? n.right.value : "dynamic";
+};
+
+/** `class CartController`, or a class in `controllers/`. A service may take the context too, and its caller answers. */
+const isInController = (method: AstNode, path: string): boolean => {
+  const owner = method.parent?.parent;
+  return /Controller$/.test(String(owner?.id?.name ?? "")) || /(?:^|\/)controllers?\//i.test(path);
+};
+
+/** `ctx: HttpContext`, `{ request, response }: HttpContext`, or the same without a type. */
+const takesHttpContext = (fn: AstNode): boolean => {
+  const params = (fn.params as AstNode[] | undefined) ?? [];
+  const first = params[0];
+  if (!first || params.some((p) => p.type === "Identifier" && p.name === "next")) return false;
+  const type = first.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  if (type?.type === "TSTypeReference") return ADONIS_CONTEXT_TYPES.has(String(type.typeName?.name));
+  if (type && type.type !== "TSAnyKeyword") return false;
+  return first.type === "ObjectPattern" && (first.properties as AstNode[]).some((p) => p.key?.name === "request" || p.key?.name === "response");
+};
+
+/** A key and the value given to it, in an object literal or by an assignment. */
+type Field = [name: string, value: AstNode | undefined];
+
+const fieldsOf = (object: AstNode): Field[] => {
+  const fields: Field[] = [];
+  for (const property of (object.properties as AstNode[] | undefined) ?? []) {
+    if (property.type !== "Property") continue;
+    const key = property.key as AstNode | undefined;
+    const name = key?.type === "Identifier" ? (key.name as string) : key?.type === "Literal" && typeof key.value === "string" ? key.value : null;
+    if (name !== null) fields.push([name, property.value as AstNode | undefined]);
+  }
+  return fields;
+};
+
+/** What a 2xx costs, whichever way the body was sent. */
+const consequences =
+  "Every layer that reads the status instead of the body then agrees nothing went wrong: `res.ok` is true and axios resolves, so the client's error branch never runs; APM, load balancers and uptime checks record a success, so the endpoint shows a 100% success rate while it is failing and no alert fires; retry and circuit-breaker middleware treat 200 as terminal. The `success: false` in the body is read by none of them. Return 500 for an unexpected failure, or a 4xx the caller can act on.";
+
 export const noErrorResponseWithSuccessStatus = defineDiagnostic({
   id: "no-error-response-with-success-status",
   title: "Caught error returned to the client with a 2xx status",
@@ -150,12 +222,12 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
     /**
      * Does an `error`/`errors` key's value actually hold an error? `null`,
-     * `undefined`, `false` and `[]` are all the absence of one — a response
-     * keeping its shape stable, not reporting a failure.
+     * `undefined`, `false`, `0`, `""` and `[]` are all the absence of one — a
+     * response keeping its shape stable, not reporting a failure.
      */
     const carriesError = (value: AstNode | undefined): boolean => {
       if (!value) return false;
-      if (value.type === "Literal" && (value.value === null || value.value === false)) return false;
+      if (value.type === "Literal" && !value.regex && !value.bigint && !value.value) return false;
       if (value.type === "Identifier" && value.name === "undefined") return false;
       if (value.type === "ArrayExpression" && ((value.elements as AstNode[] | undefined) ?? []).length === 0) {
         return false;
@@ -163,40 +235,126 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
       return true;
     };
 
+    /** Do these fields declare a failure? */
+    const fieldsDeclareFailure = (fields: Field[]): { failed: boolean; graphql: boolean } => {
+      let failed = false;
+      for (const [name, value] of fields) {
+        // An `error` key only claims failure when it actually holds one. A
+        // recovery path may return `{ data, error: null }` to keep the
+        // response shape stable, and that is a success, not a defect.
+        if (FAILURE_KEYS.has(name) && carriesError(value)) failed = true;
+        if (!SUCCESS_FLAGS.has(name) || value?.type !== "Literal") continue;
+        if (value.value === false || (typeof value.value === "string" && FAILURE_WORDS.test(value.value))) failed = true;
+        // Not `status: 0`: that is a code, and some clients read it as "no error".
+        if (value.value === 0 && name !== "status") failed = true;
+      }
+      const has = (key: string): boolean => fields.some(([name]) => name === key);
+      // `{ data, errors }` is the GraphQL response envelope, where 200 is correct.
+      return { failed, graphql: has("data") && has("errors") };
+    };
+
     /** Does this payload declare its own failure? */
     const declaresFailure = (arg: AstNode): { failed: boolean; graphql: boolean } => {
-      let failed = carriesCaughtError(arg);
-      let hasData = false;
-      let hasErrors = false;
-      if (arg.type === "ObjectExpression") {
-        for (const property of (arg.properties as AstNode[] | undefined) ?? []) {
-          if (property.type !== "Property") continue;
-          const key = property.key as AstNode | undefined;
-          const name =
-            key?.type === "Identifier"
-              ? (key.name as string)
-              : key?.type === "Literal" && typeof key.value === "string"
-                ? key.value
-                : null;
-          if (name === null) continue;
-          if (name === "data") hasData = true;
-          if (name === "errors") hasErrors = true;
-          // An `error` key only claims failure when it actually holds one. A
-          // recovery path may return `{ data, error: null }` to keep the
-          // response shape stable, and that is a success, not a defect.
-          if (FAILURE_KEYS.has(name) && carriesError(property.value as AstNode | undefined)) failed = true;
-          if (SUCCESS_FLAGS.has(name)) {
-            const value = property.value as AstNode | undefined;
-            if (value?.type !== "Literal") continue;
-            if (value.value === false || (typeof value.value === "string" && FAILURE_WORDS.test(value.value))) failed = true;
-            // Not `status: 0`: that is a code, and some clients read it as "no error".
-            if (value.value === 0 && name !== "status") failed = true;
-          }
+      const { failed, graphql } = fieldsDeclareFailure(arg.type === "ObjectExpression" ? fieldsOf(arg) : []);
+      return { failed: failed || carriesCaughtError(arg), graphql };
+    };
+
+    /**
+     * What the catch has put into the variable `sent` by the time `node` runs. Reads the
+     * statements before it in each block around it, so an assignment in another branch,
+     * which may not have run, is not counted.
+     */
+    const fieldsAssigned = (sent: AstNode, node: AstNode, clause: AstNode): Field[] => {
+      const variable = ctx.scope.resolveIdentifier(sent);
+      const isSent = (n: AstNode | undefined): boolean =>
+        n?.type === "Identifier" && n.name === sent.name && ctx.scope.resolveIdentifier(n) === variable;
+      const before: AstNode[][] = [];
+      for (let at = node, parent = node.parent; parent && at !== clause; at = parent, parent = parent.parent) {
+        if (parent.type === "BlockStatement") before.unshift((parent.body as AstNode[]).slice(0, (parent.body as AstNode[]).indexOf(at)));
+      }
+      const fields = new Map<string, AstNode | undefined>();
+      for (const statement of before.flat()) {
+        const set = statement.type === "ExpressionStatement" ? (statement.expression as AstNode) : null;
+        if (set?.type !== "AssignmentExpression" || set.operator !== "=") continue;
+        const left = set.left as AstNode;
+        if (isSent(left)) {
+          fields.clear();
+          if (set.right.type === "ObjectExpression") for (const [name, value] of fieldsOf(set.right)) fields.set(name, value);
+        } else if (left.type === "MemberExpression" && isSent(left.object)) {
+          const name = getMethodName(left);
+          if (name !== null) fields.set(name, set.right);
         }
       }
-      // `{ data, errors }` is the GraphQL response envelope, where 200 is correct.
-      return { failed, graphql: hasData && hasErrors };
+      return [...fields];
     };
+
+    /** A status set for sure before the `try` this catch belongs to: in an enclosing catch, or in the function itself. */
+    const statusSetBefore = (clause: AstNode): number | "dynamic" | null => {
+      for (let at = clause, parent = clause.parent; parent && !isFunctionLike(parent); at = parent, parent = parent.parent) {
+        if (parent.type !== "BlockStatement") continue;
+        const body = parent.body as AstNode[];
+        for (const statement of body.slice(0, body.indexOf(at)).reverse()) {
+          const call = statement.type === "ExpressionStatement" ? unwrapChain(statement.expression as AstNode) : null;
+          const assigned = call && assignedStatus(call);
+          if (assigned) return assigned;
+          if (call?.type !== "CallExpression" || !isOnResponse(call)) continue;
+          if (!STATUS_SETTERS.has(getMethodName(call) ?? "")) continue;
+          const arg = (call.arguments as AstNode[])[0];
+          return arg?.type === "Literal" && typeof arg.value === "number" ? arg.value : "dynamic";
+        }
+      }
+      return null;
+    };
+
+    /** The status a body sent from this catch goes out with, when nothing in its own chain says. */
+    const statusInCatch = (clause: AstNode | undefined): number | "dynamic" =>
+      // No status anywhere in the catch: Express, Adonis and Fastify default to 200.
+      clause ? (statusSetOutOfChain.get(clause) ?? statusSetBefore(clause) ?? 200) : 200;
+
+    const isProvenSuccess = (status: number | "dynamic"): status is number =>
+      status !== "dynamic" && status >= 200 && status <= 299;
+
+    // Webhook acknowledgements and OAuth callbacks return 2xx on purpose.
+    const isDeliberate = (node: AstNode): boolean =>
+      DELIBERATE_2XX_CONTEXT.test(`${ctx.normalizedFilePath} ${functionNameAround(node)}`);
+
+    /** Bodies filled in by assignment, reported together at the end of the file. */
+    const filledIn: Array<{ node: AstNode; name: string; status: number }> = [];
+
+    /** `return { … }` in a catch, to the clause it is in. */
+    const returnedInCatch = new Map<AstNode, AstNode>();
+    /** Every `this.x` in the file. */
+    let ownMembers: Set<string> | null = null;
+    const actions = new Map<AstNode, boolean>();
+
+    /** Is this the method of a controller, whose return value AdonisJS sends? */
+    const isAdonisAction = (fn: AstNode | null): boolean => {
+      if (!fn) return false;
+      let answer = actions.get(fn);
+      if (answer === undefined) {
+        const method = fn.parent;
+        const name = method?.key?.type === "Identifier" ? String(method.key.name) : null;
+        answer = method?.type === "MethodDefinition" && method.kind === "method" && !method.static && name !== null && !/^(?:private|protected)$/.test(method.accessibility ?? "") && takesHttpContext(fn) && isInController(method, ctx.normalizedFilePath);
+        if (answer) {
+          ownMembers ??= new Set(
+            collectDescendants(ctx.program, (n) => n.type === "MemberExpression" && n.object?.type === "ThisExpression").map((n) => String(n.property?.name ?? n.property?.value)),
+          );
+          answer = !ownMembers.has(name!);
+        }
+        actions.set(fn, answer);
+      }
+      return answer;
+    };
+
+    /** Is anything but a plain status or a header done to the response here? Then the returned value may not be the answer. */
+    const answersItself = (clause: AstNode): boolean =>
+      findDescendant(clause.body, (n) => {
+        if (n.type !== "CallExpression" || !isOnResponse(n)) return false;
+        const method = getMethodName(n) ?? "";
+        if (HEADER_SETTERS.has(method)) return false;
+        const code = STATUS_SETTERS.has(method) ? (n.arguments as AstNode[])[0] : null;
+        return typeof code?.value !== "number" || code.value < 200 || code.value > 299;
+      }) !== null;
 
     return {
       Program: (root) => {
@@ -216,7 +374,16 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
           const body = clause.body as AstNode | undefined;
           if (!body) continue;
-          for (const call of collectDescendants(body, (n) => n.type === "CallExpression")) {
+          if (ctx.hasCapability("adonis")) {
+            // An inner clause comes later and takes over the returns that are its own.
+            for (const statement of collectDescendants(body, (n) => n.type === "ReturnStatement", isFunctionLike)) returnedInCatch.set(statement, clause);
+          }
+          for (const call of collectDescendants(body, (n) => n.type === "CallExpression" || n.type === "AssignmentExpression")) {
+            if (call.type === "AssignmentExpression") {
+              const status = assignedStatus(call);
+              if (status !== null) statusSetOutOfChain.set(clause, status);
+              continue;
+            }
             const method = getMethodName(call);
             if (method === null) continue;
             // A status set as its own statement — `res.status(500); res.json(…)`.
@@ -258,33 +425,48 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         if (body.type === "CallExpression" && /^render/.test(getMethodName(body) ?? "")) return;
 
         const { failed, graphql } = declaresFailure(payload);
-        if (!failed || graphql) return;
+        const filled = !failed && sent.type === "Identifier";
+        if (graphql || (!failed && !(filled && fillsInFailure(sent, node, owningCatch.get(node)!)))) return;
 
         // The status must be PROVABLY 2xx, from the chain or from the block.
-        const chained = NAMED_SUCCESS.get(getMethodName(node) ?? "") ?? chainedStatus(node);
-        if (chained === "dynamic") return;
-        let status: number;
-        if (typeof chained === "number") {
-          status = chained;
-        } else {
-          const clause = owningCatch.get(node);
-          const outOfChain = clause ? statusSetOutOfChain.get(clause) : undefined;
-          if (outOfChain === "dynamic") return;
-          // No status anywhere in the catch: Express, Adonis and Fastify default to 200.
-          status = typeof outOfChain === "number" ? outOfChain : 200;
-        }
-        if (status < 200 || status > 299) return;
+        const status = NAMED_SUCCESS.get(getMethodName(node) ?? "") ?? chainedStatus(node) ?? statusInCatch(owningCatch.get(node));
+        if (!isProvenSuccess(status) || isDeliberate(node)) return;
 
-        // Webhook acknowledgements and OAuth callbacks return 2xx on purpose.
-        const context = `${ctx.normalizedFilePath} ${functionNameAround(node)}`;
-        if (DELIBERATE_2XX_CONTEXT.test(context)) return;
+        if (filled) filledIn.push({ node, name: String(sent.name), status });
+        else ctx.report(node, `The handler threw, and this reports it with HTTP ${status}. ${consequences}`);
+      },
 
+      ReturnStatement: (node) => {
+        const clause = returnedInCatch.get(node);
+        const sent = node.argument as AstNode | null;
+        if (!clause || graphqlFile || (sent?.type !== "ObjectExpression" && sent?.type !== "Identifier")) return;
+        if (!isAdonisAction(findEnclosingFunction(node)) || answersItself(clause)) return;
+        const { failed, graphql } = declaresFailure(sent);
+        const filled = !failed && sent.type === "Identifier";
+        if (graphql || (!failed && !(filled && fillsInFailure(sent, node, clause)))) return;
+        const status = statusInCatch(clause);
+        if (!isProvenSuccess(status) || isDeliberate(node)) return;
+        if (filled) filledIn.push({ node, name: String(sent.name), status });
+        else ctx.report(node, `The handler threw, and AdonisJS sends the object this action returns with HTTP ${status}. ${consequences}`);
+      },
+
+      "Program:exit": () => {
+        const first = filledIn[0];
+        if (!first) return;
+        const more = filledIn.length - 1;
         ctx.report(
-          node,
-          `The handler threw, and this reports it with HTTP ${status}. Every layer that reads the status instead of the body then agrees nothing went wrong: \`res.ok\` is true and axios resolves, so the client's error branch never runs; APM, load balancers and uptime checks record a success, so the endpoint shows a 100% success rate while it is failing and no alert fires; retry and circuit-breaker middleware treat 200 as terminal. The \`success: false\` in the body is read by none of them. Return 500 for an unexpected failure, or a 4xx the caller can act on.`,
+          first.node,
+          `The handler threw, and the failure written into \`${first.name}\` goes out with HTTP ${first.status}${more > 0 ? `, here and in ${more} more ${more === 1 ? "place" : "places"} in this file` : ""}. ${consequences}`,
         );
       },
     };
+
+    /** `result.error = err.message` before `res.send(result)`. */
+    function fillsInFailure(sent: AstNode, node: AstNode, clause: AstNode): boolean {
+      const fields = fieldsAssigned(sent, node, clause);
+      const { failed, graphql } = fieldsDeclareFailure(fields);
+      return !graphql && (failed || fields.some(([, value]) => value !== undefined && carriesCaughtError(value)));
+    }
 
     /** The nearest enclosing function's name, for the webhook/callback exclusion. */
     function functionNameAround(node: AstNode): string {

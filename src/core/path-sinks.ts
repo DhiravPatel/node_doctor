@@ -12,7 +12,7 @@ import type { RequestDataContext } from "./request-data.ts";
 import { getMethodName, getObjectProperty, rootObjectName, unwrapChain } from "./ast.ts";
 import { calleeSource } from "./import-source.ts";
 import { isRawRequestData } from "./request-data.ts";
-import { textPieces, writesTo } from "./sql-text.ts";
+import { objectArgument, textPieces, writesTo } from "./sql-text.ts";
 
 /** Calls that open, write or remove the path in their first argument. */
 const FS_SINKS = /^(?:readFile|writeFile|appendFile|unlink|rm|rmdir|readdir|truncate|copyFile|rename)(?:Sync)?$|^create(?:Read|Write)Stream$/;
@@ -22,7 +22,7 @@ const RESPONSE_RECEIVERS = new Set(["res", "response", "reply"]);
 const PATH_BUILDERS = new Set(["join", "resolve", "normalize"]);
 
 /** The path argument of a filesystem call or of `res.sendFile`, or null. */
-export const pathArgument = (call: AstNode, ctx: Pick<RequestDataContext, "scope">): AstNode | null => {
+export const pathArgument = (call: AstNode, ctx: Pick<RequestDataContext, "program" | "scope">): AstNode | null => {
   const method = getMethodName(call);
   const args = (call.arguments as AstNode[]) ?? [];
   if (!method) return null;
@@ -33,8 +33,9 @@ export const pathArgument = (call: AstNode, ctx: Pick<RequestDataContext, "scope
     return isFs ? (args[0] ?? null) : null;
   }
   // `{ root }` makes Express resolve the name under it and refuse `..`.
-  const confined = args[1]?.type === "ObjectExpression" && getObjectProperty(args[1], "root") !== null;
-  return RESPONSE_RECEIVERS.has(rootObjectName(call.callee) ?? "") && (method === "sendFile" || method === "download") && !confined ? (args[0] ?? null) : null;
+  if ((method !== "sendFile" && method !== "download") || !RESPONSE_RECEIVERS.has(rootObjectName(call.callee) ?? "")) return null;
+  const options = objectArgument(args[1], ctx);
+  return options && getObjectProperty(options, "root") !== null ? null : (args[0] ?? null);
 };
 
 /** `path.join(…)`, or `join(…)` imported from `path`. */

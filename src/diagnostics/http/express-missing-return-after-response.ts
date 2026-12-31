@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getMethodName, isFunctionLike, rootObjectName } from "../../core/ast.ts";
-import { findDescendant } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * A guard clause sends a response but does not `return`, so execution falls
@@ -44,7 +44,9 @@ import { findDescendant } from "../../core/walk.ts";
  * The other branch shape is the same bug: `if (order) { … } else { res.send(notFound); }`
  * followed by the work and a second `res.send(…)`. An `if` with an `else` is not a guard
  * by itself, so there it takes proof: the later response must be one that always runs
- * after this one, with no way out in between.
+ * after this one, with no way out in between. A way out that answers first
+ * (`if (!valid) { res.status(400).send(e); return; }`) is not one: that path has answered
+ * twice too. The message then promises less, since the code between may throw.
  *
  * The gate is now `requiresAny: ["express", "fastify", "adonis"]` — the family
  * form added for exactly this, since `requires` is ALL and dropping the gate
@@ -94,14 +96,34 @@ const containingBody = (node: AstNode): AstNode[] | null => {
 
 const EXITS = new Set(["ReturnStatement", "ThrowStatement", "BreakStatement", "ContinueStatement"]);
 
+/** Does this expression answer on `root`? `res.end()` with nothing to add is harmless on a response already sent. */
+const answersOn = (root: string | null, value: AstNode | null | undefined, adonis: boolean): boolean =>
+  !!value &&
+  isResponseTerminalCall(value, adonis) &&
+  rootObjectName(value.callee) === root &&
+  !(getMethodName(value) === "end" && (value.arguments as AstNode[]).length === 0);
+
+/**
+ * `res.status(400).send(…); return;` and `return res.send(…)`: whoever leaves here has
+ * answered on the way out, so an earlier response makes this path answer twice as well.
+ */
+const answersBeforeLeaving = (exit: AstNode, root: string | null, adonis: boolean): boolean => {
+  if (exit.type === "ReturnStatement" && answersOn(root, exit.argument, adonis)) return true;
+  const block = containingBody(exit);
+  const before = block?.[block.indexOf(exit) - 1];
+  return before?.type === "ExpressionStatement" && answersOn(root, before.expression, adonis);
+};
+
 /**
  * The response that is certain to follow this one, or null. Climbs out of the branches
  * around it and reads what comes next in each block. Stops at a loop, a function, and at
- * any statement that might leave first.
+ * any statement that might leave first without answering. `direct` is false when a branch
+ * on the way may leave with an answer of its own.
  */
-const certainSecondResponse = (statement: AstNode, adonis: boolean): AstNode | null => {
+const certainSecondResponse = (statement: AstNode, adonis: boolean): { response: AstNode; direct: boolean } | null => {
   const root = rootObjectName(statement.expression.callee);
   let node = statement;
+  let direct = true;
   while (node.parent) {
     const parent: AstNode = node.parent;
     if (parent.type === "BlockStatement") {
@@ -109,10 +131,12 @@ const certainSecondResponse = (statement: AstNode, adonis: boolean): AstNode | n
       for (const next of body.slice(body.indexOf(node) + 1)) {
         const value = (next.type === "ExpressionStatement" ? next.expression : next.type === "ReturnStatement" ? next.argument : null) as AstNode | null;
         if (value && isResponseTerminalCall(value, adonis) && rootObjectName(value.callee) === root) {
-          // `res.end()` with nothing to add is harmless on a response already sent.
-          return getMethodName(value) === "end" && (value.arguments as AstNode[]).length === 0 ? null : value;
+          return answersOn(root, value, adonis) ? { response: value, direct } : null;
         }
-        if (EXITS.has(next.type) || findDescendant(next, (n) => EXITS.has(n.type), isFunctionLike)) return null;
+        if (EXITS.has(next.type)) return null;
+        const exits = collectDescendants(next, (n) => EXITS.has(n.type), isFunctionLike);
+        if (!exits.every((exit) => answersBeforeLeaving(exit, root, adonis))) return null;
+        if (exits.length > 0) direct = false;
       }
     } else if (!["IfStatement", "TryStatement", "CatchClause"].includes(parent.type)) {
       return null;
@@ -172,11 +196,13 @@ export const expressMissingReturnAfterResponse = defineDiagnostic({
         if (reported.has(node) || !isResponseTerminalCall(node.expression, adonis)) return;
         const second = certainSecondResponse(node, adonis);
         // Two in a row in one block is not a branch that forgot to return.
-        if (!second || second.parent?.parent === node.parent) return;
-        const line = ctx.sourceText.slice(0, second.start).split("\n").length;
+        if (!second || second.response.parent?.parent === node.parent) return;
+        const line = ctx.sourceText.slice(0, second.response.start).split("\n").length;
         ctx.report(
           node.expression,
-          `This response is sent without a \`return\`, so the handler carries on past it, does the work below, and answers again on line ${line}. If this branch was refusing the request, the refused work still runs.`,
+          second.direct
+            ? `This response is sent without a \`return\`, so the handler carries on past it, does the work below, and answers again on line ${line}. If this branch was refusing the request, the refused work still runs.`
+            : `This response is sent without a \`return\`, so the handler carries on past it into code written for a request that still needs an answer (it sends one on line ${line}). If this branch was refusing the request, the refused work still starts.`,
         );
       },
     };

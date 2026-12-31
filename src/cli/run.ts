@@ -6,8 +6,8 @@
  */
 
 import { mkdtemp, readFile, writeFile } from "node:fs/promises";
-import { readFileSync, existsSync, statSync } from "node:fs";
-import { resolve, join, dirname, basename } from "node:path";
+import { readFileSync, existsSync, realpathSync, statSync } from "node:fs";
+import { resolve, join, dirname, basename, isAbsolute } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 
@@ -19,12 +19,12 @@ import { startSpinner } from "./spinner.ts";
 import { applyConfigActions, parseConfigAction } from "./config-writer.ts";
 import { installCiWorkflow } from "./ci.ts";
 import { installGitHook } from "../install/git-hook.ts";
-import { scanProject } from "../core/scan.ts";
+import { scanProject, SOURCE_FILE as SOURCE_EXT } from "../core/scan.ts";
 import type { ScanReport } from "../core/scan.ts";
 import { computeDelta, deltaHasBlocking } from "../core/delta.ts";
 import { renderReport, renderDelta, renderWorkspaceReport, renderImpact, renderAttackPaths, renderContextHygiene, renderObservability, renderDataMap, renderSchemaDrift, renderQueueTopology, renderApiSemver, renderOpenApi, renderArchitecture, renderChurn, renderReviewRouting, renderReadiness, renderChangeShape, renderI18n, renderNodeUpgrade, renderSupplyChain, renderPackageApi, renderExportsCheck, renderAiAttribution, renderDrift, renderFindingBlame } from "../report/terminal.ts";
 import { scanAgentContext, applyContextHygiene } from "../core/agent-context.ts";
-import { isWorkspaceRoot, scanWorkspaces, workspaceFindings, discoverWorkspaces } from "../core/workspaces.ts";
+import { flattenWorkspace, isWorkspaceReport, isWorkspaceRoot, scanWorkspaces, workspaceFindings, discoverWorkspaces } from "../core/workspaces.ts";
 import { toJson, toJsonError } from "../report/json.ts";
 import { toSarif } from "../report/sarif.ts";
 import { toAnnotations } from "../report/annotations.ts";
@@ -79,7 +79,7 @@ import { runAgentFix } from "../agent/fix.ts";
 import { lintSource } from "../core/scan.ts";
 import { shouldEnableDiagnostic, discoverProject } from "../core/project.ts";
 import { createTypeSource } from "../core/type-source.ts";
-import { BUILTIN_IGNORES, loadConfig, loadConfigWithSource, effectiveSetting, type LoadedConfig } from "../core/config.ts";
+import { BUILTIN_IGNORES, createCheckoutFilter, loadConfig, loadConfigWithSource, effectiveSetting, type LoadedConfig } from "../core/config.ts";
 import type { NodeDoctorConfig } from "../core/config.ts";
 import { startMcpServer } from "../mcp/server.ts";
 import { startLanguageServer } from "../lsp/server.ts";
@@ -179,8 +179,6 @@ const readRepoUrl = async (): Promise<string | undefined> => {
   }
 };
 
-const SOURCE_EXT = /\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
-
 const readVersion = async (): Promise<string> => {
   try {
     const raw = await readFile(new URL("../../package.json", import.meta.url), "utf8");
@@ -220,6 +218,43 @@ const hasScopeSelector = (args: ParsedArgs): boolean =>
   args.staged || args.diff !== undefined || !!args.only || !!args.changedFilesFrom;
 
 /**
+ * `path`, written below `dir` when it is in there by way of a link: `/tmp/app/a.js`
+ * for a scan of `/private/tmp/app`. Reports and the diff name files by that path.
+ */
+const belowDir = (dir: string, path: string): string => {
+  const isBelow = (rel: string): boolean => rel !== ".." && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
+  if (isBelow(relative(dir, path))) return path;
+  const real = relative(realpathSync(dir), join(realpathSync(dirname(path)), basename(path)));
+  return isBelow(real) ? join(dir, real) : path;
+};
+
+/**
+ * The files a run is limited to, without those a full scan ignores: a committed bundle in
+ * `dist/` is no more the user's code when it is part of a change. `--only` can still name
+ * such a folder (`dist/**`), because then nothing else matches.
+ */
+const selectFiles = async (dir: string, changed: string[], glob: string | undefined, config: NodeDoctorConfig): Promise<string[]> => {
+  const fg = (await import("fast-glob")).default;
+  const options = { cwd: dir, absolute: true, dot: true, onlyFiles: true, followSymbolicLinks: false, suppressErrors: true };
+  const ignore = [...BUILTIN_IGNORES, ...(config.ignore ?? [])];
+  const literal = changed.map((f) => fg.escapePath(relative(dir, f).split(sep).join("/")));
+  const files = literal.length > 0 ? await fg(literal, { ...options, ignore }) : [];
+  if (glob) {
+    let matched = await fg([glob], { ...options, ignore });
+    // Only a pattern that names something can mean an ignored folder. `**/*.mjs` does not mean `node_modules`.
+    if (matched.length === 0 && glob.split("/").some((part) => part !== "." && !fg.isDynamicPattern(part))) matched = await fg([glob], options);
+    matched = matched.filter(createCheckoutFilter(dir).keep);
+    // `**` means the source tree, and a full scan does not read source in `.cache/` or
+    // `.storybook/` either. A pattern that writes the dot asks for it.
+    const hidden = /(?:^|\/)\.(?!\.?\/)/;
+    const wantsHidden = hidden.test(glob);
+    const inHidden = (f: string): boolean => hidden.test(relative(dir, f).split(sep).join("/"));
+    files.push(...matched.map((f) => belowDir(dir, f)).filter((f) => wantsHidden || !SOURCE_EXT.test(f) || !inHidden(f)));
+  }
+  return [...new Set(files)];
+};
+
+/**
  * Resolve the scope of a run: which files, and which of their lines are new.
  *
  * The git-backed selectors (`--diff`, `--staged`, `--changed-files-from`) are
@@ -234,6 +269,7 @@ const hasScopeSelector = (args: ParsedArgs): boolean =>
 const resolveScope = async (
   args: ParsedArgs,
   dir: string,
+  config: NodeDoctorConfig = {},
 ): Promise<{ only: string[] | undefined; scope: DiffScope | null }> => {
   const scope = await resolveDiffScope(
     {
@@ -246,15 +282,6 @@ const resolveScope = async (
     dir,
   );
 
-  const files = new Set<string>();
-  if (scope) for (const file of scope.files) files.add(file.absPath);
-
-  if (args.only) {
-    const fg = (await import("fast-glob")).default;
-    const matched = await fg([args.only], { cwd: dir, absolute: true, dot: false, followSymbolicLinks: false, suppressErrors: true });
-    for (const f of matched) if (SOURCE_EXT.test(f)) files.add(f);
-  }
-
   if (scope === null && !args.only) {
     if (args.includeUntracked) {
       process.stderr.write("node-doctor: --include-untracked needs a scope (--staged/--diff/--only); ignoring.\n");
@@ -262,12 +289,12 @@ const resolveScope = async (
     return { only: undefined, scope: null };
   }
 
-  return { only: [...files], scope };
+  return { only: await selectFiles(dir, scope?.files.map((f) => f.absPath) ?? [], args.only, config), scope };
 };
 
-/** Back-compat wrapper for the commands that only need the file list. */
-const resolveOnly = async (args: ParsedArgs, dir: string): Promise<string[] | undefined> =>
-  (await resolveScope(args, dir)).only;
+/** The source files in scope, for the commands that follow imports from them. */
+const resolveOnly = async (args: ParsedArgs, dir: string, config?: NodeDoctorConfig): Promise<string[] | undefined> =>
+  (await resolveScope(args, dir, config)).only?.filter((f) => SOURCE_EXT.test(f));
 
 /**
  * Changed line ranges per file (normalized path → [start,end] inclusive), from
@@ -525,12 +552,18 @@ const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
  */
 const applyFixes = async (
   dir: string,
+  config: NodeDoctorConfig,
   only?: string[],
   mode: "write" | "diff" = "write",
 ): Promise<{ files: number; edits: number; diff: string }> => {
   const fg = (await import("fast-glob")).default;
+  // The files a scan reads: not a path the config ignores, nor another branch's checkout.
+  const ignore = [...BUILTIN_IGNORES, ...(config.ignore ?? [])];
   const targets =
-    only ?? (await fg([SOURCE_GLOB], { cwd: dir, ignore: [...BUILTIN_IGNORES], absolute: true, suppressErrors: true, followSymbolicLinks: false }));
+    only ??
+    (await fg([SOURCE_GLOB], { cwd: dir, ignore, absolute: true, suppressErrors: true, followSymbolicLinks: false })).filter(
+      createCheckoutFilter(dir).keep,
+    );
   let files = 0;
   let edits = 0;
   const patches: string[] = [];
@@ -566,6 +599,70 @@ const applyFixes = async (
   return { files, edits, diff: patches.join("") };
 };
 
+/** Display-only filters (category, warnings). They never change score or gating. */
+const visibleFindings = (args: ParsedArgs, findings: Finding[]): Finding[] =>
+  findings.filter((f) => (args.categories.length === 0 || args.categories.includes(f.category)) && (args.warnings || f.severity === "error"));
+
+/** SARIF, HTML and Markdown files: always the complete, canonical report. */
+const writeArtifacts = async (args: ParsedArgs, report: ScanReport, version: string): Promise<void> => {
+  if (args.sarifOut) await writeReport(resolve(args.sarifOut), toSarif(report, { version }) + "\n");
+  if (args.htmlOut) await writeReport(resolve(args.htmlOut), toHtml(report, { version }));
+  if (args.mdOut) await writeReport(resolve(args.mdOut), renderReportMarkdown(report));
+};
+
+/**
+ * Annotations land after the closing brace of the JSON — measured, JSON.parse then fails
+ * at the first `::`. Refuse the combination and name the flag that does what was meant.
+ */
+const refusesJsonWithAnnotations = (args: ParsedArgs): boolean => {
+  if (!args.json || !args.annotations) return false;
+  process.stderr.write(
+    "node-doctor: --json and --annotations both write to stdout, which produces unparseable output. " +
+      "Use --json-out <path> with --annotations.\n",
+  );
+  return true;
+};
+
+/** §89 — route findings to the team that owns the file. */
+const printOwners = async (args: ParsedArgs, dir: string, shown: Finding[]): Promise<void> => {
+  if (!args.owners || args.json || shown.length === 0) return;
+  const rules = await loadCodeowners(dir);
+  if (rules.length === 0) {
+    process.stderr.write("  (no CODEOWNERS file found — nothing to route)\n");
+    return;
+  }
+  process.stdout.write("\n  By owner\n");
+  for (const group of groupByOwner(shown, rules)) {
+    process.stdout.write(`    ${group.owner.padEnd(24)} ${group.findings.length} finding(s)\n`);
+  }
+  process.stdout.write("\n");
+};
+
+/**
+ * §68 — history secrets are reported alongside the scan, not scored (they are historical
+ * facts about the repo, not defects in the current tree).
+ */
+const printHistorySecrets = async (args: ParsedArgs, dir: string): Promise<void> => {
+  if (!args.history) return;
+  const historic = await scanGitHistoryForSecrets(dir);
+  if (historic.length === 0 || args.json) return;
+  process.stdout.write(`\n  Git history — ${historic.length} secret(s) committed in the past:\n`);
+  for (const h of historic.slice(0, 20)) {
+    process.stdout.write(
+      `    ${h.commit}  ${h.label}  ${h.file}${h.removedFromHead ? "  (deleted from HEAD — ROTATE IT)" : ""}\n`,
+    );
+  }
+  process.stdout.write("    A deleted secret is still in history and in every clone. Rotate, do not just delete.\n");
+};
+
+/** Time budget exhausted: results are advisory, not a clean bill of health. */
+const warnStoppedEarly = (args: ParsedArgs, project: ScanReport["project"]): void => {
+  if (args.maxDuration === undefined || project.complete) return;
+  process.stderr.write(
+    `  ⚠ stopped early after the ${args.maxDuration}s budget — ${project.analyzedFileCount} file(s) analyzed; results are advisory.\n`,
+  );
+};
+
 const runWorkspaceScan = async (
   args: ParsedArgs,
   version: string,
@@ -599,17 +696,40 @@ const runWorkspaceScan = async (
   }
 
   const all = workspaceFindings(report);
+  // One list of files for the outputs that know nothing of packages. These flags used to
+  // be accepted here and do nothing.
+  const flat = flattenWorkspace(report);
+  const shown = visibleFindings(args, flat.findings);
 
   if (args.jsonOut) {
     await writeReport(resolve(args.jsonOut), (args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n");
   }
+  await writeArtifacts(args, flat, version);
+  if (refusesJsonWithAnnotations(args)) return 2;
 
   if (args.json) {
     process.stdout.write((args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n");
   } else if (args.scoreOnly) {
     process.stdout.write(`${report.score.score}\n`);
   } else {
-    process.stdout.write(renderWorkspaceReport(report, { color: useColor(args), version }) + "\n");
+    const visible = report.projects.map((p) => ({ ...p, report: { ...p.report, findings: visibleFindings(args, p.report.findings) } }));
+    process.stdout.write(
+      renderWorkspaceReport(
+        { ...report, projects: visible },
+        { verbose: args.verbose, color: useColor(args), version, hyperlinks: supportsHyperlinks(args), sourceFor: args.verbose ? makeSourceReader() : undefined },
+      ) + "\n",
+    );
+  }
+
+  if (args.annotations) process.stdout.write(toAnnotations(flat) + "\n");
+  await printOwners(args, dir, shown);
+  await printHistorySecrets(args, dir);
+  warnStoppedEarly(args, flat.project);
+  const unsupported = [args.typed && "--typed", args.deadCode === true && "--dead-code", args.risk && "--risk"].filter(Boolean);
+  if (unsupported.length > 0) {
+    process.stderr.write(
+      `node-doctor: ${unsupported.join(", ")} did nothing: a workspace scan does not support it. Name one package's folder, or pass --no-workspaces.\n`,
+    );
   }
 
   if (!args.json && !args.scoreOnly && process.stdout.isTTY && all.length > 0) {
@@ -621,14 +741,16 @@ const runWorkspaceScan = async (
 
 const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
   const { dir, config } = await resolveScanTarget(args);
-  const { only, scope } = await resolveScope(args, dir);
+  const { only, scope } = await resolveScope(args, dir, config);
 
   // A selector that matched nothing reviews nothing. Saying so explicitly is the
   // difference between "this change is clean" and the old silent full scan.
-  if (scope !== null && scope.empty && !args.only) {
-    if (!args.json && !args.scoreOnly) {
-      process.stderr.write(`node-doctor: no changed source files in scope (${scope.describe}) — nothing to review.\n`);
-    }
+  if (only?.length === 0 && !args.json && !args.scoreOnly) {
+    process.stderr.write(
+      args.only
+        ? `node-doctor: --only "${args.only}" matches no file — nothing to review.${existsSync(resolve(dir, args.only)) ? ` For everything in a folder, write "${args.only.replace(/\/+$/, "")}/**".` : ""}\n`
+        : `node-doctor: no changed source files in scope (${scope!.describe}) — nothing to review.\n`,
+    );
   }
   for (const drifted of scope?.driftWarnings ?? []) {
     process.stderr.write(
@@ -639,13 +761,13 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
 
   // Monorepo: when the root declares workspaces and this isn't a scoped/targeted
   // scan, scan every member project and aggregate a worst-of report.
-  if (args.workspaces && only === undefined && !args.fix && (await isWorkspaceRoot(dir))) {
+  if (args.workspaces && only === undefined && !args.fix && !args.fixDiff && (await isWorkspaceRoot(dir))) {
     return await runWorkspaceScan(args, version, dir, config);
   }
 
   if (args.fixDiff) {
     // Patch mode: emit the diff on stdout and stop — never write, never scan.
-    const { files, edits, diff } = await applyFixes(dir, only, "diff");
+    const { files, edits, diff } = await applyFixes(dir, config, only, "diff");
     // As bytes when piped, so `git apply` gets the patch exactly.
     if (diff) process.stdout.write(process.stdout.isTTY ? diff : Buffer.from(diff));
     process.stderr.write(
@@ -656,7 +778,7 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
     return 0;
   }
   if (args.fix) {
-    const { files, edits } = await applyFixes(dir, only);
+    const { files, edits } = await applyFixes(dir, config, only);
     process.stderr.write(`node-doctor --fix: applied ${edits} safe edit(s) across ${files} file(s).\n`);
   }
 
@@ -718,33 +840,15 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
     }
   }
 
-  // Display-only filters (category, warnings) never change score or gating.
-  let shown = gated;
-  if (args.categories.length > 0) {
-    const set = new Set(args.categories);
-    shown = shown.filter((f) => set.has(f.category));
-  }
-  if (!args.warnings) shown = shown.filter((f) => f.severity === "error");
+  const shown = visibleFindings(args, gated);
 
   // The scoped report is what stdout/annotations reflect; file artifacts stay full.
   const scopedReport: ScanReport = args.scope === "lines" ? { ...report, findings: gated } : report;
 
   // File artifacts are always the complete, canonical report.
   if (args.jsonOut) await writeReport(resolve(args.jsonOut), toJson(report) + "\n");
-  if (args.sarifOut) await writeReport(resolve(args.sarifOut), toSarif(report, { version }) + "\n");
-  if (args.htmlOut) await writeReport(resolve(args.htmlOut), toHtml(report, { version }));
-  if (args.mdOut) await writeReport(resolve(args.mdOut), renderReportMarkdown(report));
-
-  if (args.json && args.annotations) {
-    // Both write to stdout, and the annotation lines land AFTER the closing
-    // brace — measured, JSON.parse then fails at the first `::`. Refuse the
-    // combination and name the flag that does what the user meant.
-    process.stderr.write(
-      "node-doctor: --json and --annotations both write to stdout, which produces unparseable output. " +
-        "Use --json-out <path> with --annotations.\n",
-    );
-    return 2;
-  }
+  await writeArtifacts(args, report, version);
+  if (refusesJsonWithAnnotations(args)) return 2;
 
   if (args.json) {
     const payload = dead ? { ...scopedReport, deadCode: dead } : scopedReport;
@@ -773,19 +877,7 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
 
   if (args.annotations) process.stdout.write(toAnnotations(scopedReport) + "\n");
 
-  // §89 — route findings to the team that owns the file.
-  if (args.owners && !args.json && shown.length > 0) {
-    const rules = await loadCodeowners(dir);
-    if (rules.length === 0) {
-      process.stderr.write("  (no CODEOWNERS file found — nothing to route)\n");
-    } else {
-      process.stdout.write("\n  By owner\n");
-      for (const group of groupByOwner(shown, rules)) {
-        process.stdout.write(`    ${group.owner.padEnd(24)} ${group.findings.length} finding(s)\n`);
-      }
-      process.stdout.write("\n");
-    }
-  }
+  await printOwners(args, dir, shown);
 
   // §90 — PR risk for the change under review. Only meaningful with a diff scope:
   // without one, "introduced" would be the whole codebase, which is not a PR risk.
@@ -808,27 +900,8 @@ const runScan = async (args: ParsedArgs, version: string): Promise<number> => {
     }
   }
 
-  // §68 — history secrets are reported alongside the scan, not scored (they are
-  // historical facts about the repo, not defects in the current tree).
-  if (args.history) {
-    const historic = await scanGitHistoryForSecrets(dir);
-    if (historic.length > 0 && !args.json) {
-      process.stdout.write(`\n  Git history — ${historic.length} secret(s) committed in the past:\n`);
-      for (const h of historic.slice(0, 20)) {
-        process.stdout.write(
-          `    ${h.commit}  ${h.label}  ${h.file}${h.removedFromHead ? "  (deleted from HEAD — ROTATE IT)" : ""}\n`,
-        );
-      }
-      process.stdout.write("    A deleted secret is still in history and in every clone. Rotate, do not just delete.\n");
-    }
-  }
-
-  // Time budget exhausted: results are advisory, not a clean bill of health.
-  if (args.maxDuration !== undefined && !report.project.complete) {
-    process.stderr.write(
-      `  ⚠ stopped early after the ${args.maxDuration}s budget — ${report.project.analyzedFileCount} file(s) analyzed; results are advisory.\n`,
-    );
-  }
+  await printHistorySecrets(args, dir);
+  warnStoppedEarly(args, report.project);
 
   // In an interactive terminal, point the user at the agent-fix flow.
   if (!args.json && !args.scoreOnly && process.stdout.isTTY && shown.length > 0) {
@@ -867,6 +940,12 @@ const runWatch = async (args: ParsedArgs, version: string): Promise<number> => {
   return new Promise<number>(() => {});
 };
 
+/** A report from `--json-out`. That of a workspace holds one report per package, and is read as one. */
+const readSavedReport = async (path: string): Promise<ScanReport> => {
+  const report = JSON.parse(await readFile(resolve(path), "utf8")) as unknown;
+  return isWorkspaceReport(report) ? flattenWorkspace(report) : (report as ScanReport);
+};
+
 const runDelta = async (args: ParsedArgs): Promise<number> => {
   if (!args.baseline || !args.current) {
     process.stderr.write("node-doctor delta: --baseline and --current are required\n");
@@ -875,8 +954,8 @@ const runDelta = async (args: ParsedArgs): Promise<number> => {
   let baseline: ScanReport;
   let current: ScanReport;
   try {
-    baseline = JSON.parse(await readFile(resolve(args.baseline), "utf8")) as ScanReport;
-    current = JSON.parse(await readFile(resolve(args.current), "utf8")) as ScanReport;
+    baseline = await readSavedReport(args.baseline);
+    current = await readSavedReport(args.current);
   } catch (err) {
     process.stderr.write(`node-doctor delta: ${err instanceof Error ? err.message : String(err)}\n`);
     return 2;
@@ -1287,7 +1366,7 @@ const runImpact = async (args: ParsedArgs): Promise<number> => {
   const config = loaded.config;
 
   // Changed files: a diff scope, or explicit positional paths/globs.
-  let changed = (await resolveOnly(args, dir)) ?? [];
+  let changed = (await resolveOnly(args, dir, config)) ?? [];
   if (args.positionals.length > 0) {
     const fg = (await import("fast-glob")).default;
     for (const p of args.positionals) {
@@ -1686,7 +1765,7 @@ const runReview = async (args: ParsedArgs): Promise<number> => {
   // Same change-set resolution as `impact`: an explicit path list, or a diff
   // scope (--diff <base> / --staged). Reusing it keeps the two commands
   // answering questions about exactly the same set of files.
-  let files = (await resolveOnly(args, dir)) ?? [];
+  let files = (await resolveOnly(args, dir, config)) ?? [];
   if (args.positionals.length > 0) {
     // `computeImpact` keys on ABSOLUTE paths, so positionals are globbed the
     // same way `impact` does it rather than passed through as written.
@@ -1978,17 +2057,16 @@ const runDrift = async (args: ParsedArgs): Promise<number> => {
     process.stderr.write("node-doctor drift: --baseline <file> and --current <file> are both required\n");
     return 2;
   }
-  const read = async (path: string): Promise<unknown> => JSON.parse(await readFile(resolve(path), "utf8"));
-  let baseline: unknown;
-  let current: unknown;
+  let baseline: ScanReport;
+  let current: ScanReport;
   try {
-    baseline = await read(baselinePath);
-    current = await read(currentPath);
+    baseline = await readSavedReport(baselinePath);
+    current = await readSavedReport(currentPath);
   } catch (error) {
     process.stderr.write(`node-doctor drift: ${(error as Error).message}\n`);
     return 2;
   }
-  const report = explainDrift(baseline as never, current as never);
+  const report = explainDrift(baseline, current);
   if (args.json) {
     process.stdout.write((args.jsonCompact ? JSON.stringify(report) : JSON.stringify(report, null, 2)) + "\n");
   } else {
@@ -2031,7 +2109,7 @@ const runAiAttribution = async (args: ParsedArgs): Promise<number> => {
 
 const runFix = async (args: ParsedArgs, version: string): Promise<number> => {
   const dir = resolve(args.positionals[0] ?? ".");
-  const only = await resolveOnly(args, dir);
+  const { only } = await resolveScope(args, dir, await loadConfig(dir, args.config ? resolve(args.config) : undefined));
   // The exact scan the verification pass must repeat, so before/after are comparable.
   const scanOptions = {
     rootDirectory: dir,

@@ -12,7 +12,7 @@ import type { RequestDataContext } from "./request-data.ts";
 import { getMethodName, getPropertyValue, rootObjectName, unwrapChain } from "./ast.ts";
 import { calleeSource } from "./import-source.ts";
 import { isRawRequestData } from "./request-data.ts";
-import { textPieces, writesTo } from "./sql-text.ts";
+import { objectArgument, textPieces, writesTo } from "./sql-text.ts";
 
 const CLIENT_MODULE_RE = /^(?:node:)?https?$|^(?:axios|got|needle|superagent|request|request-promise(?:-native)?|undici|node-fetch|cross-fetch|ky|phin)$/;
 const CLIENT_NAMES = new Set(["axios", "http", "https"]);
@@ -32,9 +32,10 @@ const destination = (call: AstNode, ctx: RequestDataContext): AstNode | null => 
         : !bare && CLIENT_NAMES.has(name ?? "");
   if (!isClient || (!bare && !CLIENT_METHODS.has(getMethodName(call) ?? ""))) return null;
   const first = unwrapChain((call.arguments as AstNode[])[0]);
-  if (first?.type !== "ObjectExpression") return first ?? null;
+  const options = objectArgument(first, ctx);
+  if (!options) return first ?? null;
   for (const key of URL_KEYS) {
-    const value = getPropertyValue(first, key);
+    const value = getPropertyValue(options, key);
     if (value) return value;
   }
   return null;

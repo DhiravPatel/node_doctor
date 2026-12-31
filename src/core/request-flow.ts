@@ -12,8 +12,8 @@
 import type { AstNode } from "./types.ts";
 import type { ModuleFacts, ProjectGraph } from "./graph.ts";
 import type { Binding } from "./scope.ts";
-import { getCalleeName, getMethodName, getPropertyValue, isFunctionLike } from "./ast.ts";
-import { isRawRequestData, type RequestDataContext } from "./request-data.ts";
+import { getCalleeName, getMethodName, getPropertyValue } from "./ast.ts";
+import { enclosingFunction, isRawRequestData, requestText, type RequestDataContext } from "./request-data.ts";
 import { ALWAYS_SHELL, enablesShell, isChildProcessCall, OPTIONAL_SHELL } from "./shell.ts";
 import { injectedPart, interpolatedParts, textPieces, writesTo } from "./sql-text.ts";
 import { calleeSource } from "./import-source.ts";
@@ -44,12 +44,6 @@ export interface TaintedSinkSite {
 
 /** Longest chain of calls followed. */
 const MAX_ROUNDS = 8;
-
-const enclosingFunction = (n: AstNode): AstNode | null => {
-  let at = n.parent as AstNode | null | undefined;
-  while (at && !isFunctionLike(at)) at = at.parent as AstNode | null | undefined;
-  return at ?? null;
-};
 
 const nameOf = (fn: AstNode): string => {
   const parent = fn.parent as AstNode | undefined;
@@ -106,19 +100,26 @@ const codePart = (call: AstNode, ctx: RequestDataContext): AstNode | null => {
   return null;
 };
 
-const sinkAt = (call: AstNode, ctx: RequestDataContext): { kind: TaintedSinkSite["kind"]; part: AstNode } | null => {
+interface Sink {
+  kind: TaintedSinkSite["kind"];
+  part: AstNode;
+  /** Where to read the names in `part`. */
+  ctx: RequestDataContext;
+}
+
+const sinkAt = (call: AstNode, ctx: RequestDataContext, seen?: ReadonlySet<AstNode>): Sink | null => {
   const code = codePart(call, ctx);
-  if (code) return { kind: "eval", part: code };
+  if (code) return { kind: "eval", part: code, ctx };
   const name = getMethodName(call);
   if (!name || call.type !== "CallExpression") return null;
   const shell = shellPart(call, name, ctx);
-  if (shell) return { kind: "shell", part: shell };
-  const sql = injectedPart(call, name, ctx);
-  if (sql) return { kind: "sql", part: sql };
+  if (shell) return { kind: "shell", part: shell, ctx };
+  const sql = injectedPart(call, name, ctx, seen);
+  if (sql) return { kind: "sql", part: sql.node, ctx: sql.ctx };
   const path = pathPart(call, ctx);
-  if (path) return { kind: "path", part: path };
+  if (path) return { kind: "path", part: path, ctx };
   const host = hostPart(call, ctx);
-  return host && { kind: "url", part: host };
+  return host && { kind: "url", part: host, ctx };
 };
 
 const VOUCHES_RE = /safe|saniti[sz]|valid|allow|authori[sz]ed|whitelist|assert|verify|ensure|check/i;
@@ -137,11 +138,16 @@ const isGuarded = (fn: AstNode, kind: TaintedSinkSite["kind"], ctx: RequestDataC
     return VOUCHES_RE.test(name) && (n.arguments as AstNode[]).some((a) => isRawRequestData(a, ctx, writesTo));
   }) !== null;
 
+interface Step {
+  fn: AstNode;
+  facts: ModuleFacts;
+}
+
 export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkSite[] => {
   const files = [...graph.modules.keys()].sort();
   const raw = new Set<Binding>();
-  /** Function → the functions the text went through to reach it, itself last. */
-  const pathTo = new Map<AstNode, { fn: AstNode; facts: ModuleFacts }[]>();
+  /** Parameter → the functions its text went through to reach it, its own last. */
+  const pathTo = new Map<Binding, Step[]>();
   const calls = new Map<string, AstNode[]>();
   const created = new Map<string, AstNode[]>();
   const contexts = new Map<string, RequestDataContext>();
@@ -157,23 +163,26 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
   }
 
   /** Mark the names one parameter binds, given what is passed for it. True if any is new. */
-  const receive = (param: AstNode, arg: AstNode, callee: ModuleFacts, from: RequestDataContext): boolean => {
-    if (param.type === "AssignmentPattern") return receive(param.left, arg, callee, from);
-    if (param.type === "TSParameterProperty") return receive(param.parameter, arg, callee, from);
+  const receive = (param: AstNode, arg: AstNode, callee: ModuleFacts, from: RequestDataContext, at: { caller: Step | null; callee: Step }): boolean => {
+    if (param.type === "AssignmentPattern") return receive(param.left, arg, callee, from, at);
+    if (param.type === "TSParameterProperty") return receive(param.parameter, arg, callee, from, at);
     if (param.type === "ObjectPattern") {
       let grew = false;
       for (const p of param.properties as AstNode[]) {
         if (p.type !== "Property" || p.computed) continue;
         // `save({ name: body.name })` into `save({ name })`: field by field.
         const passed = arg.type === "ObjectExpression" ? getPropertyValue(arg, String(p.key?.name ?? p.key?.value)) : arg;
-        if (passed) grew = receive(p.value, passed, callee, from) || grew;
+        if (passed) grew = receive(p.value, passed, callee, from, at) || grew;
       }
       return grew;
     }
     if (param.type !== "Identifier") return false;
     const binding = callee.scope.resolveIdentifier(param);
-    if (!binding || raw.has(binding) || !isRawRequestData(arg, from, writesTo)) return false;
-    raw.add(binding);
+    const text = binding && !raw.has(binding) ? requestText(arg, from, writesTo) : null;
+    if (!text) return false;
+    raw.add(binding!);
+    // The way this very value came, which another argument of the same call may not share.
+    pathTo.set(binding!, [...((text.through && pathTo.get(text.through)) ?? (at.caller ? [at.caller] : [])), at.callee]);
     return true;
   };
 
@@ -192,18 +201,16 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
         const target = graph.resolveCall(call, file);
         if (!target) continue;
         const { fn, module: callee } = target;
+        const caller = enclosingFunction(call);
+        const at = { caller: caller && { fn: caller, facts }, callee: { fn, facts: callee } };
         let grew = false;
         for (const [i, param] of (fn.params as AstNode[]).entries()) {
           if (!args[i] || args[i]!.type === "SpreadElement") break;
-          grew = receive(param, args[i]!, callee, from) || grew;
+          grew = receive(param, args[i]!, callee, from, at) || grew;
         }
         if (!grew) continue;
         next.add(callee.filePath);
         reached.add(callee.filePath);
-        if (!pathTo.has(fn)) {
-          const caller = enclosingFunction(call);
-          pathTo.set(fn, [...(caller ? (pathTo.get(caller) ?? [{ fn: caller, facts }]) : []), { fn, facts: callee }]);
-        }
       }
     }
     pending = next;
@@ -215,13 +222,17 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
     if (!reached.has(file)) continue;
     const facts = graph.modules.get(file)!;
     const alone = contexts.get(file)!;
+    const fed: RequestDataContext = { ...alone, rawParams: raw };
+    /** One text that feeds several queries is one mistake, as in the file rule. */
+    const seen = new Set<AstNode>();
     for (const call of [...calls.get(file)!, ...created.get(file)!]) {
-      const sink = sinkAt(call, { ...alone, rawParams: raw });
+      const sink = sinkAt(call, fed, seen);
       // Provable inside this file: the file rules already report it.
       if (!sink || sinkAt(call, alone)) continue;
       const { kind, part } = sink;
-      let trail: { fn: AstNode; facts: ModuleFacts }[] = [];
-      for (let fn = enclosingFunction(call); fn && trail.length === 0; fn = enclosingFunction(fn)) trail = pathTo.get(fn) ?? [];
+      seen.add(part);
+      const { through } = requestText(part, sink.ctx, writesTo) ?? { through: null };
+      const trail = (through && pathTo.get(through)) ?? [];
       if (trail.some((t) => isGuarded(t.fn, kind, { ...contexts.get(t.facts.filePath)!, rawParams: raw }))) continue;
       const hops = trail.map((t) => hopFor(t.fn, t.facts));
       sites.push({

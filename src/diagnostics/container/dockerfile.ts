@@ -140,14 +140,20 @@ export const parseImageRef = (image: string): ImageRef => {
   return { repository: rest, tag, digest };
 };
 
+/**
+ * Where AWS keeps the same official images: `public.ecr.aws/docker/library/node`, and
+ * a private registry's pull-through cache under the prefixes the AWS docs suggest.
+ */
+const OFFICIAL_IMAGE_MIRROR_RE = /^(?:(?:ecr-public\/)?docker|docker-hub)\/(?=library\/)/;
+
 /** `docker.io/library/node` → `node`, so an allowlist can be written once. */
 export const canonicalRepository = (repository: string): string => {
-  const parts = repository.split("/");
-  if (parts.length > 1 && (parts[0]!.includes(".") || parts[0]!.includes(":") || parts[0] === "localhost")) {
-    parts.shift();
+  let path = repository.toLowerCase();
+  const host = path.split("/")[0]!;
+  if (host !== path && (host.includes(".") || host.includes(":") || host === "localhost")) {
+    path = path.slice(host.length + 1).replace(OFFICIAL_IMAGE_MIRROR_RE, "");
   }
-  if (parts.length > 1 && parts[0] === "library") parts.shift();
-  return parts.join("/").toLowerCase();
+  return path.replace(/^library\/(?=.)/, "");
 };
 
 /** A `${BASE}`/`$BASE` reference resolves at build time — we cannot know its value. */

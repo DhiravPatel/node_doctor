@@ -11,6 +11,48 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: about 700 more real problems found, 52 findings gone
+
+Compared on 73 real projects: every finding that went away was read, and those of the
+larger rules were sampled by hand. Covered by the `tests/diagnostics/phase25-*.test.ts`
+and `tests/engine/phase25-*.test.ts` files.
+
+- **SQL injection, over 200 more places.** Writing one field of the request
+  (`data.now = new Date()`) no longer hides the others. The caller's text is followed
+  through `id = id.trim()`, longer chains of variables, lists that are filled and joined,
+  `for … in` keys, options kept in a `const`, and ClickHouse `ALTER … DELETE`. A database
+  row, a proven number or a fixed list is not the caller's text, and an `if` that only
+  sometimes replaces a value no longer counts as cleaning it.
+- **TypeScript no longer hides anything.** `x as T`, `x!`, `satisfies` and a template
+  without values are read as the plain expression by every rule.
+- `no-error-leak-to-client` reports the raw error as one field of a reply, in AdonisJS
+  helpers and in callbacks. It is an error when an axios, got or superagent call came
+  before it, because such an error can carry the API key that was sent. A stack that only
+  development sees is fine.
+- `require-fetch-timeout` covers axios, unless the project sets a default timeout.
+- `no-error-response-with-success-status` reads AdonisJS actions that return the failure.
+- `no-query-in-loop` follows a project's own query helpers and database wrappers.
+  `no-unbounded-promise-all` follows promises kept in a variable first.
+- `no-async-executor` reports async callbacks inside a promise that can fail without
+  settling it. `no-constant-condition` reports `typeof x !== undefined` and a value
+  compared with itself.
+- Secrets: connection URLs with a password, encryption under a fixed or environment IV,
+  and more token shapes. A certificate, public key, search key or model name is not one.
+- `dockerfile-runs-as-root` knows the AWS mirror of the official images.
+- Fewer false alarms from `no-open-redirect`, `no-path-traversal`,
+  `no-prototype-pollution`, `no-timing-unsafe-secret-compare`, `no-unbounded-module-cache`,
+  `no-unsafe-regexp-from-input` and `no-unchecked-allsettled-result`.
+
+### Coverage and command line
+
+- **Monorepos: files outside every package are checked**, such as `.github/workflows`, a
+  root `Dockerfile` and config files. Source code there is only counted and named.
+- `--sarif-out`, `--html-out`, `--md-out`, `--annotations`, `--owners` and `--history` now work for a
+  workspace. Flags that do not are named instead of being ignored.
+- `--only` and `--diff` leave out what a full scan leaves out, accept Dockerfiles and
+  workflows, and say so when nothing matches. `--fix` respects `ignore`.
+- Known limit: in a monorepo, `--only` and `--diff` read the root config, not a member's own.
+
 ### Speed: large projects scan in about a third of the CPU time
 
 Measured on one backend of the corpus, n8n's CLI and cal.com's features package:

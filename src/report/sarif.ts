@@ -12,6 +12,9 @@ import type { ScanReport } from "../core/scan.ts";
 const sarifLevel = (severity: string): "error" | "warning" =>
   severity === "error" ? "error" : "warning";
 
+/** SARIF wants a URI here: a space, `[id].ts` or `café/` as it stands is not one. Half a surrogate pair would throw. */
+const toUri = (path: string): string => encodeURI(Buffer.from(path).toString("utf8")).replace(/[?#]/g, encodeURIComponent);
+
 export interface SarifOptions {
   version?: string;
 }
@@ -49,7 +52,7 @@ export const toSarif = (report: ScanReport, options: SarifOptions = {}): string 
     locations: [
       {
         physicalLocation: {
-          artifactLocation: { uri: d.normalizedFilePath },
+          artifactLocation: { uri: toUri(d.normalizedFilePath) },
           region: { startLine: d.line, startColumn: d.column },
         },
       },

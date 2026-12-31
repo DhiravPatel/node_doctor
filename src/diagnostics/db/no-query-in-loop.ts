@@ -1,5 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { ModuleFacts } from "../../core/graph.ts";
 import {
   getCalleeName,
   getMethodName,
@@ -12,7 +13,20 @@ import {
 } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { isDbReceiver } from "../../core/db-receiver.ts";
+import { isDbReceiver, isTransactionHandle } from "../../core/db-receiver.ts";
+import {
+  FILTER_METHODS,
+  SINGLE_READS,
+  SINGLE_WRITES,
+  isAwaitedSqlTag,
+  isModelClass,
+  isWaitedFor,
+  isWriteQuery,
+  queryProofOf,
+  receiverOf,
+  rootOf,
+  type QueryProof,
+} from "../../core/query-calls.ts";
 import { QUERY_METHODS } from "../../core/signals.ts";
 
 /**
@@ -53,7 +67,8 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *
  *  5. ONE STATEMENT PER TABLE — `TRUNCATE TABLE "${table}"`: the loop supplies
  *     the table's NAME. An identifier cannot be bound or put in an `IN` list, so
- *     there is no single query to batch into.
+ *     there is no single query to batch into. A whole subquery, `FROM (${sql})`, is no
+ *     different.
  *
  *  6. A LIST FIXED BY THE CODE — `for (const field of ["a", "b", "c"])`,
  *     `Object.keys(ALL_ROLES)`, `for (let i = 0; i < 3; i++)`. The number of
@@ -89,8 +104,35 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *     `updateOne` changed a row. The claim has no batched form, and a runner that saved the
  *     outcomes for the end would lose them all in a crash. A plain insert is still reported.
  *
+ * 13. STATE AROUND AN OUTSIDE CALL — `await charge(sub); await Sub.updateOne(…)`: the pass
+ *     calls a payment, mail or other service, and the write notes how that went. Kept back
+ *     for one write at the end, a crash halfway would lose track of money already taken.
+ *     Decided with the project in hand (`refute`), as the outside call is usually in
+ *     another file. A read in such a loop is still reported.
+ *
+ * 14. A DATABASE PER ELEMENT — `const db = await tenantDb(tenant)` in the loop: each pass
+ *     asks another database, and no single query reaches them all.
+ *
  * A `for…of`/`for…in` loop iterates a collection by construction, so shapes
  * 2, 3 and 4 do not apply to it.
+ *
+ * ## Queries that do not say so by name
+ *
+ * The connection of a transaction (`$transaction(async (tx) => …)`) can be called anything
+ * and is known by where it comes from. An awaited `sql\`UPDATE …\`` is a query as well.
+ *
+ * A project's own wrapper, `const plans = new MongoHelper("plans")`, is one only when its
+ * class proves it: the called method runs a query, and either has the name of a database
+ * method or does nothing else. `create` puts such a call forward and `refute` drops it
+ * unless the class was found and does.
+ *
+ * `await Contact.create({ … })` and `await new Contact({ … }).save()` insert one row. They get
+ * their own message: a bulk insert can skip the save hooks they run. Silent when the
+ * `catch` around it expects a duplicate key, since the insert then claims something.
+ *
+ * These are held to more than a query known by name: a loop over the keys of one object
+ * (a handful), over groups or batches of rows, over ready-made filters, or one that ends at
+ * the first hit stays silent, and so does any `while`.
  *
  * Mongoose and Sequelize models are receivers too, though `User` says nothing about a
  * database: the import does (`#models/user`), or the `mongoose.model(…)` it holds.
@@ -145,6 +187,7 @@ const runsAtMostOnce = (node: AstNode, loop: AstNode): boolean => {
   // Ancestors strictly between the call and the loop, innermost first.
   const chain: AstNode[] = [];
   for (let n: AstNode | null | undefined = node.parent; n && n !== loop; n = n.parent) chain.push(n);
+  if (chain.some((n) => n.type === "ReturnStatement")) return true; // `return await db.user.create(row)`
   let cur: AstNode = node;
   for (const [i, block] of chain.entries()) {
     if (block.type === "BlockStatement" || block.type === "StaticBlock") {
@@ -254,6 +297,24 @@ const isReferenceIdentifier = (n: AstNode): boolean => {
 
 const within = (n: AstNode, outer: AstNode): boolean => n.start >= outer.start && n.end <= outer.end;
 
+/** What the query is given: its arguments, or the text and values of a tagged statement. */
+const argumentsOf = (node: AstNode): AstNode[] =>
+  node.type === "TaggedTemplateExpression" ? [node.quasi as AstNode] : ((node.arguments as AstNode[]) ?? []);
+
+const calleeOf = (node: AstNode): AstNode => (node.type === "TaggedTemplateExpression" ? node.tag : node.callee) as AstNode;
+
+/** The arguments given further along the chain: `batch` in `db.insert(rows).values(batch)`. */
+const chainedArguments = (node: AstNode): AstNode[] => {
+  const later: AstNode[] = [];
+  for (let n = node; ; ) {
+    const member = n.parent as AstNode | null | undefined;
+    const call = member?.type === "MemberExpression" && member.object === n ? (member.parent as AstNode | null | undefined) : null;
+    if (call?.type !== "CallExpression" || call.callee !== member) return later;
+    later.push(...(call.arguments as AstNode[]));
+    n = call;
+  }
+};
+
 /**
  * Shape 4: does `expr` read one of the loop's counters — directly, or through a
  * binding declared inside the loop whose initializer does (`const u = users[i]`)?
@@ -272,17 +333,17 @@ const readsCounter = (expr: AstNode, counters: Set<string>, loop: AstNode, ctx: 
   return false;
 };
 
-/** SQL that ends where a table (or other object) name goes, optionally quoted. */
-const ENDS_BEFORE_OBJECT_NAME = /\b(?:FROM|INTO|UPDATE|TABLE|VIEW|JOIN|DATABASE|SCHEMA|INDEX|SEQUENCE)\s+(?:IF\s+(?:NOT\s+)?EXISTS\s+)?["'`[]?$/i;
+/** SQL that ends where a table (or other object) name goes, optionally quoted, or a query in its place: `FROM (`. */
+const ENDS_BEFORE_OBJECT_NAME = /\b(?:FROM|INTO|UPDATE|TABLE|VIEW|JOIN|DATABASE|SCHEMA|INDEX|SEQUENCE)\s+(?:\(\s*|(?:IF\s+(?:NOT\s+)?EXISTS\s+)?["'`[]?)$/i;
 
 /** Shape 5: does the loop supply the name of the table this SQL addresses, or of the MongoDB collection? */
 const namesTableFromLoop = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
-  const source = (node.callee as AstNode | undefined)?.object as AstNode | undefined;
+  const source = calleeOf(node).object as AstNode | undefined;
   if (source?.type === "CallExpression" && getMethodName(source) === "collection") {
     const names = (source.arguments as AstNode[]).flatMap((arg) => collectDescendants(arg, (n) => n.type === "Identifier", undefined, true));
     if (names.some((id) => isReferenceIdentifier(id) && within(ctx.scope.resolveIdentifier(id)?.declNode ?? ctx.program, loop))) return true;
   }
-  let sql = ((node.arguments as AstNode[]) ?? [])[0];
+  let sql: AstNode | undefined = argumentsOf(node)[0];
   if (sql?.type === "Identifier") sql = (ctx.scope.resolveIdentifier(sql)?.initNode as AstNode | undefined) ?? sql;
   if (sql?.type !== "TemplateLiteral") return false;
   const quasis = sql.quasis as AstNode[];
@@ -394,15 +455,14 @@ const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext)
   if (runsAtMostOnce(node, loop) || namesTableFromLoop(node, loop, ctx)) return false;
   if (iteratesFixedList(loop, ctx) || runsListedStatement(node, loop, ctx)) return false;
   if (queriesWholeElement(node, loop, ctx) || followsChain(node, loop, ctx) || loadsOnce(node, loop, ctx)) return false;
-  if (recordsClaim(node, loop, ctx)) return false;
+  if (recordsClaim(node, loop, ctx) || picksDatabase(node, loop, ctx)) return false;
   if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") return true;
   if (isStrideLoop(loop)) return false;
   if (isPaginatedQuery(node, ctx)) return false;
   if (loop.type === "ForStatement") {
     const counters = counterNames(loop);
-    const args = (node.arguments as AstNode[]) ?? [];
     // Include the receiver chain: `db.users.where({ id: ids[i] }).first()`.
-    const reads = [...args, node.callee as AstNode].some((a) => a && readsCounter(a, counters, loop, ctx, 3));
+    const reads = queryInputs(node).some((a) => a && readsCounter(a, counters, loop, ctx, 3));
     if (!reads) return false;
   }
   return true;
@@ -422,11 +482,32 @@ const isWrite = (n: AstNode): boolean => n.type === "AssignmentExpression" || n.
 /** The variable an assignment changes: `x = …`, `x.y = …`, `x++`. */
 const writtenName = (write: AstNode): string | null => rootObjectName((write.left ?? write.argument) as AstNode);
 
+/** What a loop contains does not change, and a long body asks about it for each of its calls. */
+const onceIn = <T>(compute: (loop: AstNode) => T): ((loop: AstNode) => T) => {
+  const known = new WeakMap<AstNode, { value: T }>();
+  return (loop) => {
+    let found = known.get(loop);
+    if (!found) known.set(loop, (found = { value: compute(loop) }));
+    return found.value;
+  };
+};
+
+const writesIn = onceIn((loop) => new Set(collectDescendants(loop, isWrite).map(writtenName)));
+const assignmentsIn = onceIn((loop) => collectDescendants(loop, (n) => n.type === "AssignmentExpression" && n.left?.type === "Identifier", isFunctionLike));
+/** Branches that leave the loop: `if (…) return x;`, `if (…) break;`. */
+const exitsIn = onceIn((loop) =>
+  collectDescendants(loop.body as AstNode, (n) => n.type === "IfStatement", (n) => isFunctionLike(n) || LOOP_TYPES.has(n.type)).filter((branch) => {
+    const taken = branch.consequent as AstNode;
+    const last = taken.type === "BlockStatement" ? (taken.body as AstNode[]).at(-1) : taken;
+    return last?.type === "ReturnStatement" || last?.type === "BreakStatement";
+  }),
+);
+
 const referencesIn = (expr: AstNode): AstNode[] =>
   collectDescendants(expr, (n) => n.type === "Identifier", undefined, true).filter(isReferenceIdentifier);
 
 /** Every part of the query that decides what it asks for: its arguments, and those of the chain before it. */
-const queryInputs = (node: AstNode): AstNode[] => [...((node.arguments as AstNode[]) ?? []), node.callee as AstNode];
+const queryInputs = (node: AstNode): AstNode[] => [...argumentsOf(node), calleeOf(node)];
 
 /**
  * Can this expression differ between two passes of the loop? A call may return
@@ -436,7 +517,7 @@ const variesInLoop = (expr: AstNode, loop: AstNode, ctx: DiagnosticContext, dept
   if (depth <= 0) return true;
   const calls = collectDescendants(expr, (n) => n.type === "CallExpression" || n.type === "AwaitExpression", undefined, true);
   if (calls.some((c) => getCalleeName(c) !== "Date.now")) return true;
-  const writes = new Set(collectDescendants(loop, isWrite).map(writtenName));
+  const writes = writesIn(loop);
   if (writes.has(null)) return true;
   if (writes.has("this") && findDescendant(expr, (n) => n.type === "ThisExpression")) return true;
   return referencesIn(expr).some((id) => {
@@ -460,7 +541,7 @@ const comesFromQuery = (expr: AstNode, node: AstNode, loop: AstNode, ctx: Diagno
 
 /** Variables from outside the loop that a pass sets from this query's answer. */
 const carriedFromQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): { name: string; write: AstNode }[] =>
-  collectDescendants(loop, (n) => n.type === "AssignmentExpression" && n.left?.type === "Identifier", isFunctionLike)
+  assignmentsIn(loop)
     .filter((write) => {
       const binding = ctx.scope.resolveIdentifier(write.left);
       return !!binding && !within(binding.declNode, loop) && comesFromQuery(write.right, node, loop, ctx, 3);
@@ -478,7 +559,7 @@ const followsChain = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boo
       const binding = depth > 0 ? ctx.scope.resolveIdentifier(id) : null;
       return binding?.kind === "const" && !!binding.initNode && within(binding.declNode, loop) && readsCarried(binding.initNode, depth - 1);
     });
-  return ((node.arguments as AstNode[]) ?? []).some((arg) => readsCarried(arg, 2));
+  return argumentsOf(node).some((arg) => readsCarried(arg, 2));
 };
 
 /** Is this test true only while `name` is still empty: `!x`, `x == null`, `x === 0`? */
@@ -588,20 +669,32 @@ const queriesWholeElement = (node: AstNode, loop: AstNode, ctx: DiagnosticContex
     // `{ status: { in: ACTIVE } }` is the same list every pass; a level or a worklist moves on.
     return collectDescendants(loop, (w) => w.type === "AssignmentExpression" && writtenName(w) === n.name).length > 0;
   };
-  const args = (node.arguments as AstNode[]) ?? [];
+  const own = argumentsOf(node);
+  const args = [...own, ...chainedArguments(node)];
   const source = unwrapType(loop.right as AstNode | undefined);
   if (declared?.type === "Identifier" && source?.type === "CallExpression" && CHUNKERS.test((getCalleeName(source) ?? "").split(".").pop()!)) {
     // `batch[0].id` or `batch.length` is not the batch.
     const whole = args.flatMap(referencesIn).filter((id) => id.parent?.type !== "MemberExpression" || id.parent.object !== id);
     if (whole.some((id) => ctx.scope.resolveIdentifier(id)?.declNode === declared)) return true;
   }
-  if (LIST_WRITES.has(getMethodName(node) ?? "") && args[0]) {
-    return isElement(args[0]) || isElement(getObjectProperty(args[0], "data")?.value);
+  if (LIST_WRITES.has(getMethodName(node) ?? "") && own[0]) {
+    return isElement(own[0]) || isElement(getObjectProperty(own[0], "data")?.value);
   }
   return args.some(
     (arg) =>
       findDescendant(arg, (n) => n.type === "Property" && !n.computed && LIST_OPERATORS.has(String(n.key?.name ?? n.key?.value)) && isElement(n.value)) !== null,
   );
+};
+
+/** Shape 14: is what the query runs on opened in this pass, from a value of this pass? */
+const picksDatabase = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const root = rootOf(calleeOf(node));
+  const binding = root?.type === "Identifier" ? ctx.scope.resolveIdentifier(root) : null;
+  if (!binding || !within(binding.declNode, loop)) return false;
+  const init = unwrapType(constInitializer(binding));
+  const opened = init?.type === "AwaitExpression" ? unwrapChain(init.argument as AstNode) : init;
+  if (opened?.type !== "CallExpression" && opened?.type !== "NewExpression") return false;
+  return (opened.arguments as AstNode[]).flatMap(referencesIn).some((id) => within(ctx.scope.resolveIdentifier(id)?.declNode ?? ctx.program, loop));
 };
 
 const PERSISTING_METHODS = new Set(["save", "persist", "persistAndFlush", "insert", "upsert"]);
@@ -628,13 +721,6 @@ const buildsEntity = (node: AstNode, ctx: DiagnosticContext): boolean => {
   );
 };
 
-/** Names only a database API uses; each reads one row or document. */
-const SINGLE_READS = new Set(["findOne", "findById", "findByPk"]);
-/** The MongoDB writes that `bulkWrite` or `insertMany` would send together. */
-const SINGLE_WRITES = new Set(["updateOne", "deleteOne", "insertOne", "replaceOne"]);
-/** `Array.find` takes a function, so a literal filter marks these as queries. */
-const FILTER_METHODS = new Set(["find", "findAll"]);
-
 /** `await User.updateOne(…).exec();` as a statement of its own: nobody reads how it went. */
 const dropsResult = (node: AstNode): boolean => {
   let n = node.parent as AstNode | null | undefined;
@@ -645,23 +731,13 @@ const dropsResult = (node: AstNode): boolean => {
   return n?.type === "ExpressionStatement";
 };
 
-const MODEL_SOURCE_RE = /(?:^|[/#@.])(?:models?|entit(?:y|ies)|schemas?)(?:[/.]|$)/i;
-const MODEL_FACTORIES = new Set(["model", "define"]);
-
-/** `User` from `#models/user`, or `const User = mongoose.model("User", schema)`. */
-const isModelClass = (object: AstNode | null | undefined, ctx: DiagnosticContext): boolean => {
-  if (object?.type !== "Identifier" || !/^[A-Z]/.test(object.name)) return false;
-  const binding = ctx.scope.resolveIdentifier(object);
-  if (binding?.kind === "import") return MODEL_SOURCE_RE.test(String((binding.initNode?.source as AstNode | undefined)?.value ?? ""));
-  const init = constInitializer(binding);
-  return init?.type === "CallExpression" && MODEL_FACTORIES.has((getCalleeName(init) ?? "").split(".").pop()!);
-};
-
 /** Nobody waits on a backfill, and one row at a time lets it resume after a failure. */
 const ONE_OFF_PATH = /(?:^|\/)(?:scripts?|commands)\//i;
 
+type LoopFile = Pick<ModuleFacts, "scope" | "normalizedFilePath">;
+
 /** Is this call a query, by its method and by what it is called on? */
-const isQuery = (node: AstNode, ctx: DiagnosticContext): boolean => {
+const isQuery = (node: AstNode, file: LoopFile): boolean => {
   const method = getMethodName(node);
   if (!method) return false;
   const receiver = getReceiverName(node);
@@ -671,13 +747,138 @@ const isQuery = (node: AstNode, ctx: DiagnosticContext): boolean => {
     SINGLE_READS.has(method) ||
     (SINGLE_WRITES.has(method) && dropsResult(node)) ||
     (FILTER_METHODS.has(method) && (node.arguments as AstNode[])[0]?.type === "ObjectExpression");
-  if (!specific || ONE_OFF_PATH.test(ctx.normalizedFilePath)) return false;
+  if (!specific || ONE_OFF_PATH.test(file.normalizedFilePath)) return false;
   if (onDatabase) return true;
-  const object = unwrapChain(unwrapChain(node.callee as AstNode)?.object as AstNode | undefined);
+  const object = receiverOf(node);
   // `db.collection("users").updateOne(…)`, the MongoDB driver's own form.
   if (object?.type === "CallExpression") return getMethodName(object) === "collection";
-  return isModelClass(object, ctx);
+  return isModelClass(object, file);
 };
+
+/** Is this call, or the chain it starts, waited for? */
+const isAwaited = (node: AstNode): boolean => {
+  let n = node;
+  for (let p = n.parent as AstNode | null | undefined; p; p = p.parent as AstNode | null | undefined) {
+    if (p.type === "AwaitExpression") return true;
+    const chained = (p.type === "MemberExpression" && p.object === n) || (p.type === "CallExpression" && p.callee === n) || p.type === "ChainExpression";
+    if (!chained) return false;
+    n = p;
+  }
+  return false;
+};
+
+/** `tx.user.update(…)` in `db.$transaction(async (tx) => …)`. */
+const isTransactionQuery = (node: AstNode, file: LoopFile): boolean =>
+  QUERY_METHODS.has(getMethodName(node) ?? "") && isAwaited(node) && isTransactionHandle(rootOf(node.callee as AstNode), file.scope);
+
+/** `Contact.create({ name })`, `new Contact({ name }).save()`: one row, saved the way that runs the model's hooks. */
+const isModelInsert = (node: AstNode, file: LoopFile): boolean => {
+  const method = getMethodName(node);
+  if ((method !== "create" && method !== "save") || !isAwaited(node) || ONE_OFF_PATH.test(file.normalizedFilePath)) return false;
+  const object = receiverOf(node);
+  if (method === "save") return object?.type === "NewExpression" && isModelClass(object.callee as AstNode, file);
+  if (!isModelClass(object, file)) return false;
+  const row = unwrapType((node.arguments as AstNode[])[0]);
+  return (row?.type === "Identifier" ? unwrapType(constInitializer(file.scope.resolveIdentifier(row))) : row)?.type === "ObjectExpression";
+};
+
+const DUPLICATE_KEY = /^(?:11000|23505|1062|P2002|ER_DUP_ENTRY|.*(?:duplicate|unique).*)$/i;
+
+/** Is a duplicate row expected and caught here? The insert is then a claim, and one bulk insert would not say who won. */
+const expectsDuplicate = (node: AstNode, loop: AstNode): boolean => {
+  for (let n = node; n !== loop && n.parent; n = n.parent as AstNode) {
+    const p = n.parent as AstNode;
+    if (p.type !== "TryStatement" || p.block !== n || !p.handler) continue;
+    if (findDescendant(p.handler, (c) => DUPLICATE_KEY.test(String(c.type === "Identifier" ? c.name : c.type === "Literal" ? c.value : "")))) return true;
+  }
+  return false;
+};
+
+/**
+ * Is this an awaited method of something this code constructed, imported or holds in a field?
+ * Whether that is a wrapper around the database only its class can tell.
+ */
+const mayBeWrapper = (node: AstNode, file: LoopFile): boolean => {
+  if (unwrapChain(node.callee as AstNode)?.type !== "MemberExpression" || !isAwaited(node) || ONE_OFF_PATH.test(file.normalizedFilePath)) return false;
+  const object = receiverOf(node);
+  if (object?.type === "NewExpression") return true;
+  if (object?.type === "MemberExpression") return unwrapChain(object.object as AstNode)?.type === "ThisExpression";
+  if (object?.type !== "Identifier") return false;
+  const binding = file.scope.resolveIdentifier(object);
+  return binding?.kind === "import" || binding?.kind === "class" || unwrapChain(binding?.initNode)?.type === "NewExpression";
+};
+
+const KEYS_OF_ONE_OBJECT = new Set(["Object.keys", "Object.values", "Object.entries"]);
+
+/** `const open = await carts.findOpen(id); if (open) return open;`: a search that ends at the first hit. */
+const stopsAtAnswer = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const carried = new Set(carriedFromQuery(node, loop, ctx).map((c) => c.name));
+  return exitsIn(loop).some((branch) => comesFromQuery(branch.test, node, loop, ctx, 2) || referencesIn(branch.test).some((id) => carried.has(id.name)));
+};
+
+/** Is there a list worth batching here, or the few keys of one settings object? */
+const walksKeys = (loop: AstNode, file: LoopFile): boolean => {
+  const walked = unwrapType(loop.right as AstNode | undefined);
+  const list = walked?.type === "Identifier" ? unwrapType(constInitializer(file.scope.resolveIdentifier(walked))) : walked;
+  return loop.type === "ForInStatement" || (list?.type === "CallExpression" && KEYS_OF_ONE_OBJECT.has(getCalleeName(list) ?? ""));
+};
+
+const LIST_METHODS = new Set(["map", "join", "flatMap", "reduce", "filter", "forEach"]);
+
+/** Does the loop walk lists: `batch.map(…)`, `...batch`, `for (const [key, rows] of byKey)`? One query per list is a batch. */
+const walksBatches = (loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const element = loop.left?.type === "VariableDeclaration" ? ((loop.left.declarations as AstNode[])[0]?.id as AstNode | undefined) : null;
+  const names = (element?.type === "ArrayPattern" ? (element.elements as (AstNode | null)[]) : [element]).filter((n) => n?.type === "Identifier");
+  if (names.some((n) => /batch|chunk|slice|page/i.test(n!.name))) return true;
+  return referencesIn(loop.body as AstNode).some((id) => {
+    if (!names.some((n) => n!.name === id.name) || !names.includes(ctx.scope.resolveIdentifier(id)?.declNode)) return false;
+    const user = id.parent as AstNode;
+    if (user.type === "SpreadElement") return user.parent?.type === "ArrayExpression" || user.parent?.type === "CallExpression";
+    return user.type === "MemberExpression" && user.object === id && LIST_METHODS.has(getMethodName(user) ?? "");
+  });
+};
+
+const TAKES_FILTER = /^(?:find|findOne|findAll|findMany|count|update(?:One|Many)|delete(?:One|Many))$/;
+
+/** `for (const match of [{ id }, { code: id }]) await users.findOne(match)`: each pass asks something else. */
+const bringsOwnFilter = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean =>
+  TAKES_FILTER.test(getMethodName(node) ?? "") && comesFromLoopElement(argumentsOf(node)[0], loop, ctx, 1);
+
+type Range = { start: number; end: number };
+
+const LEAVES_PASS = /^(?:Continue|Break|Return|Throw)Statement$/;
+
+/** The parts of the loop that do not run in a pass that runs `node`: other branches, and what a `continue` after it skips. */
+const notRunWith = (node: AstNode, loop: AstNode): Range[] => {
+  const parts: Range[] = [];
+  let skipsRest = false;
+  for (let n = node; n !== loop && n.parent; n = n.parent as AstNode) {
+    const p = n.parent as AstNode;
+    if (p.type === "IfStatement" && p.test !== n) parts.push((p.consequent === n ? p.alternate : p.consequent) ?? { start: 0, end: 0 });
+    if (p.type === "BlockStatement") skipsRest ||= (p.body as AstNode[]).slice((p.body as AstNode[]).indexOf(n) + 1).some((later) => LEAVES_PASS.test(later.type));
+  }
+  if (skipsRest) parts.push({ start: node.end, end: loop.end });
+  return parts;
+};
+
+/**
+ * Shape 13: does the same pass call an outside service, whose outcome this write would record?
+ * `careful` is for writes only the project gives away: there an outside call in another
+ * branch, or a single call nobody can explain, is reason enough to say nothing.
+ */
+const recordsOutsideWork = (node: AstNode, loop: AstNode, module: ModuleFacts, proof: QueryProof, careful: boolean): boolean => {
+  const elsewhere = careful ? [] : notRunWith(node, loop);
+  const calls = collectDescendants(loop.body as AstNode, (n) => n.type === "CallExpression" && n !== node && isWaitedFor(n), (n) => n.type === "CatchClause");
+  return calls.some(
+    (call) =>
+      !elsewhere.some((part) => call.start >= part.start && call.end <= part.end) &&
+      (proof.changesOutside(call, module) || (careful && call.parent?.type === "AwaitExpression" && !proof.staysInside(call, module))),
+  );
+};
+
+const BATCH_IT = "Batch it into a single query.";
+const ONE_ROW_AT_A_TIME =
+  "This loop inserts one row per pass and waits for each — N round trips one after another. Collect the rows and insert them together (`insertMany`, `createMany`, `bulkCreate`). A bulk insert can skip the model's save hooks, so first set what a hook would fill in, such as an id from a counter.";
 
 export const noQueryInLoop = defineDiagnostic({
   id: "no-query-in-loop",
@@ -686,19 +887,46 @@ export const noQueryInLoop = defineDiagnostic({
   category: "Performance",
   tags: ["db", "n+1", "performance"],
   recommendation:
-    "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). A query per iteration is N round trips for one request.",
-  create: (ctx) => ({
-    CallExpression: (node) => {
-      if (!isQuery(node, ctx)) return;
-
-      const loop = enclosingLoopInSameFunction(node);
-      if (!loop) return;
-      if (!isPerElementQuery(node, loop, ctx) || buildsEntity(node, ctx)) return;
-
-      ctx.report(
-        node,
-        "A database query runs once per loop iteration — N round trips for one request. Batch it into a single query.",
-      );
-    },
-  }),
+    "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips for one request.",
+  create: (ctx) => {
+    const isOverBatches = onceIn((loop) => walksBatches(loop, ctx));
+    /** The queries only this code's own shape gives away: held to what a name-matched one is not. */
+    const isListQuery = (node: AstNode, loop: AstNode): boolean =>
+      loop.type.startsWith("For") &&
+      !walksKeys(loop, ctx) && !isOverBatches(loop) && !bringsOwnFilter(node, loop, ctx) && !stopsAtAnswer(node, loop, ctx) && isPerElementQuery(node, loop, ctx);
+    const perQuery = `A database query runs once per loop iteration — N round trips for one request. ${BATCH_IT}`;
+    return {
+      CallExpression: (node) => {
+        const kind = isQuery(node, ctx) ? "query" : isTransactionQuery(node, ctx) ? "transaction" : isModelInsert(node, ctx) ? "insert" : mayBeWrapper(node, ctx) ? "wrapper" : null;
+        const loop = kind && enclosingLoopInSameFunction(node);
+        if (!loop) return;
+        if (kind === "query") {
+          if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) ctx.report(node, perQuery);
+        } else if (kind === "transaction") {
+          if (isListQuery(node, loop)) ctx.report(node, perQuery);
+        } else if (kind === "insert") {
+          if (isListQuery(node, loop) && !expectsDuplicate(node, loop)) ctx.report(node, ONE_ROW_AT_A_TIME);
+        } else if (isListQuery(node, loop)) {
+          ctx.report(node, `\`${getMethodName(node)}()\` runs a database query, and this loop waits for it once per item — N round trips one after another. ${BATCH_IT}`);
+        }
+      },
+      TaggedTemplateExpression: (node) => {
+        if (!isAwaitedSqlTag(node)) return;
+        const loop = enclosingLoopInSameFunction(node);
+        if (loop && isListQuery(node, loop)) ctx.report(node, perQuery);
+      },
+    };
+  },
+  // Drops a wrapper call whose class was not found or does not query, and shape 13.
+  refute: (node, { module, graph, settles }) => {
+    const loop = enclosingLoopInSameFunction(node);
+    if (!loop) return false;
+    const proof = queryProofOf(graph, settles);
+    const named = node.type === "TaggedTemplateExpression" || isQuery(node, module) || isTransactionQuery(node, module);
+    const inserts = !named && isModelInsert(node, module);
+    const wrapper = named || inserts ? null : proof.wrapperOf(node, module);
+    if (!named && !inserts && !wrapper) return true;
+    const writes = inserts || (wrapper ? wrapper.writes : isWriteQuery(node, module));
+    return writes && recordsOutsideWork(node, loop, module, proof, !named);
+  },
 });

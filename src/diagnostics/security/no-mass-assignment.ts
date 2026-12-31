@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName, REQUEST_ROOTS, unwrapChain } from "../../core/ast.ts";
+import { getMethodName, getReceiverName, REQUEST_ROOTS } from "../../core/ast.ts";
+import { destructuredMember } from "../../core/scope.ts";
 
 /**
  * §6 — the whole request body written straight into a record.
@@ -41,8 +42,9 @@ import { getMethodName, getReceiverName, REQUEST_ROOTS, unwrapChain } from "../.
  *     A `find({ where: req.body })` is a query, not a write — a different bug
  *     with a different rule (`no-nosql-object-injection`).
  *   - The value must be the request body OBJECT — `req.body` written out, or a
- *     binding whose initializer is exactly that. **Not** merely a value derived
- *     from the request.
+ *     binding whose initializer is exactly that, or `const { body } = req`. **Not**
+ *     merely a value derived from the request. A cast changes nothing: the parser
+ *     wrapper removes `as UserDto`, which performs no check at run time.
  *
  * That last point is the whole rule, and getting it wrong the first time made
  * this fire 743 times across 106,000 files. Treating any request-DERIVED
@@ -95,37 +97,6 @@ const NARROWING_CALLS = new Set([
   "validateUsing",
 ]);
 
-/**
- * Wrappers TypeScript ERASES. `req.body as UserDto` compiles to `req.body` —
- * the assertion performs no runtime check and produces the identical value, so
- * it is not a narrowing and must not read as one.
- *
- * This mattered: the structural match below is deliberately exact (it is what
- * fixed 743 false positives), and being exact meant every TypeScript spelling
- * slipped past — `as T`, `as any`, `satisfies T`, `!`, `<T>x`, and each of them
- * wrapped in parentheses. In a TypeScript codebase `create({ data: req.body as
- * UserDto })` is the IDIOMATIC form, so the rule was close to blind exactly
- * where the assertion makes the developer most confident it was validated.
- */
-const TYPE_WRAPPERS = new Set([
-  "TSAsExpression",
-  "TSSatisfiesExpression",
-  "TSNonNullExpression",
-  "TSTypeAssertion",
-  "TSInstantiationExpression",
-  "ParenthesizedExpression",
-]);
-
-/** Strip every erased wrapper to reach the value that actually exists at runtime. */
-const unwrapErased = (node: AstNode | null | undefined): AstNode | null | undefined => {
-  let current = node;
-  for (let depth = 0; current && depth < 8; depth++) {
-    if (!TYPE_WRAPPERS.has(current.type as string)) return current;
-    current = (current.expression ?? current.argument) as AstNode | undefined;
-  }
-  return current;
-};
-
 /** The request members that are the caller's own object, whole. */
 const BODY_MEMBERS = new Set(["body", "query", "params"]);
 
@@ -146,11 +117,10 @@ const BODY_MEMBERS = new Set(["body", "query", "params"]);
  */
 const ADONIS_BODY_CALLS = new Set(["all", "body", "qs", "params"]);
 
-const isAdonisBodyCall = (raw: AstNode | null | undefined): boolean => {
-  const node = unwrapErased(raw);
-  if (!node || node.type !== "CallExpression") return false;
+const isAdonisBodyCall = (node: AstNode): boolean => {
+  if (node.type !== "CallExpression") return false;
   if (((node.arguments as AstNode[] | undefined) ?? []).length > 0) return false;
-  const callee = unwrapChain(node.callee as AstNode);
+  const callee = node.callee as AstNode | undefined;
   if (!callee || callee.type !== "MemberExpression" || callee.computed) return false;
   const object = callee.object as AstNode | undefined;
   const property = callee.property as AstNode | undefined;
@@ -174,18 +144,11 @@ const isAdonisBodyCall = (raw: AstNode | null | undefined): boolean => {
 const LUCID_WRITE_METHODS = new Set(["merge", "fill"]);
 
 /** Is this literally `<requestRoot>.body` / `.query` / `.params`? */
-const isBodyMember = (raw: AstNode | null | undefined): boolean => {
-  const node = unwrapErased(raw);
-  if (!node || node.type !== "MemberExpression" || node.computed) return false;
-  const object = node.object as AstNode | undefined;
-  const property = (node.property as AstNode | undefined)?.name;
-  return (
-    object?.type === "Identifier" &&
-    REQUEST_ROOTS.has(object.name as string) &&
-    typeof property === "string" &&
-    BODY_MEMBERS.has(property)
-  );
-};
+const isBodyMember = (node: AstNode): boolean =>
+  node.type === "MemberExpression" && !node.computed && isRequestPart(node.object, node.property?.name);
+
+const isRequestPart = (object: AstNode | undefined, name: unknown): boolean =>
+  object?.type === "Identifier" && REQUEST_ROOTS.has(object.name) && typeof name === "string" && BODY_MEMBERS.has(name);
 
 export const noMassAssignment = defineDiagnostic({
   id: "no-mass-assignment",
@@ -208,8 +171,7 @@ export const noMassAssignment = defineDiagnostic({
     /** AdonisJS accessor spellings, only on a project that depends on Adonis. */
     const adonis = ctx.hasCapability("adonis");
 
-    const isWholeBody = (raw: AstNode | null | undefined, depth = 0): boolean => {
-      const node = unwrapErased(raw);
+    const isWholeBody = (node: AstNode | null | undefined, depth = 0): boolean => {
       if (!node || depth > 4) return false;
       if (isBodyMember(node)) return true;
       if (adonis && isAdonisBodyCall(node)) return true;
@@ -236,7 +198,9 @@ export const noMassAssignment = defineDiagnostic({
       // carrying every attacker-settable key but one, which IS the bug. So a
       // `Property` key is a field and ends the claim; a `RestElement` keeps it.
       // Fixed here rather than in `ScopeResolver`, whose 23 other consumers
-      // depend on the current behaviour.
+      // depend on the current behaviour. `const { body } = req` takes the body itself.
+      const taken = destructuredMember(binding);
+      if (taken) return isRequestPart(taken.object, taken.key);
       const declarationParent = (binding.declNode as AstNode | undefined)?.parent as AstNode | undefined;
       if (declarationParent?.type === "Property") return false;
 

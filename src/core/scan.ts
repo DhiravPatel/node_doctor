@@ -25,7 +25,7 @@ import { computeTaint } from "./taint.ts";
 import { collectRequestHandlers } from "./request-path.ts";
 import { createLocator, type Locator } from "./location.ts";
 import { discoverProject, shouldEnableDiagnostic, capabilitiesSatisfied } from "./project.ts";
-import { loadConfig, BUILTIN_IGNORES, effectiveSetting, settingsForFile, type NodeDoctorConfig, looksVendoredLibrary } from "./config.ts";
+import { loadConfig, BUILTIN_IGNORES, createCheckoutFilter, effectiveSetting, settingsForFile, type NodeDoctorConfig, looksVendoredLibrary } from "./config.ts";
 import { classifyFileContext, isRelaxedInContext, type FileContext } from "./file-context.ts";
 import { extractImportSpecifiers, findClientOnlyModules, type ModuleRecord } from "./client-modules.ts";
 import { createImportResolver } from "./module-resolution.ts";
@@ -50,6 +50,10 @@ import {
 import { DIAGNOSTICS } from "./registry.ts";
 import { toolVersion } from "./version.ts";
 import { readText, leadsOutside } from "./safe-fs.ts";
+import { noticeOnce } from "./notice.ts";
+
+/** The size a scan is scored at when it read no source, only files such as a Dockerfile. */
+const LINES_WITHOUT_SOURCE = 1000;
 
 /** Every text-scan diagnostic: committed secrets + infrastructure config. */
 
@@ -71,6 +75,8 @@ const stableStringify = (value: unknown): string => {
 };
 
 const SOURCE_GLOB = "**/*.{js,mjs,cjs,jsx,ts,mts,cts,tsx}";
+/** The same files by name. Everything else is read by the text rules only. */
+export const SOURCE_FILE = /\.(js|mjs|cjs|jsx|ts|mts|cts|tsx)$/i;
 
 /** The synthetic finding raised for a suppression that lacks a reason. */
 const SUPPRESSION_META = {
@@ -526,8 +532,18 @@ export interface ScanProjectOptions {
   rootDirectory: string;
   /** Diagnostic families to skip (from `--ignore-tag`). */
   ignoredTags?: Set<string>;
-  /** Explicit absolute file list (diff/staged mode) instead of globbing. */
+  /**
+   * Explicit absolute file list (diff/staged mode) instead of globbing. It limits what is
+   * reported by every rule: name the Dockerfile too, or no rule reports on it.
+   */
   only?: string[];
+  /** Globs, relative to the root, that another scan covers. */
+  exclude?: readonly string[];
+  /**
+   * Run the text rules only, on files of this checkout: the root of a monorepo, whose
+   * packages are scanned on their own.
+   */
+  textOnly?: boolean;
   /** Pre-loaded config (else loaded from disk). */
   config?: NodeDoctorConfig;
   /** Explicit config file path. */
@@ -640,16 +656,15 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   const config = options.config ?? (await loadConfig(rootDirectory, options.configPath));
   const ignoredTags = options.ignoredTags ?? new Set<string>();
 
-  const { diagnostics, effectiveSeverity } = selectDiagnostics(
-    project.capabilities,
-    config,
-    ignoredTags,
-    options.typeSource !== undefined,
-  );
+  const { diagnostics, effectiveSeverity } = options.textOnly
+    ? { diagnostics: [], effectiveSeverity: new Map<string, Severity>() }
+    : selectDiagnostics(project.capabilities, config, ignoredTags, options.typeSource !== undefined);
   options.onDiagnosticsSelected?.(diagnostics.map((d) => d.id));
 
   const fileDiagnostics = diagnostics.filter((r) => (r.scope ?? "file") === "file");
   const projectDiagnostics = diagnostics.filter((r) => r.scope === "project");
+
+  const checkouts = createCheckoutFilter(rootDirectory, options.textOnly);
 
   // Resolve the file set.
   //
@@ -663,14 +678,20 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     (
       await fg([SOURCE_GLOB], {
         cwd: rootDirectory,
-        ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? [])],
+        ignore: [...BUILTIN_IGNORES, ...(config.ignore ?? []), ...(options.exclude ?? [])],
         absolute: true,
         dot: false,
         followSymbolicLinks: false,
         suppressErrors: true,
       })
-    ).sort();
-  const files: string[] = options.only !== undefined ? options.only.filter((f) => !leadsOutside(rootDirectory, f)).sort() : await globSourceFiles();
+    )
+      .filter(checkouts.keep)
+      .sort();
+  const files: string[] = options.textOnly
+    ? []
+    : options.only !== undefined
+      ? options.only.filter((f) => SOURCE_FILE.test(f) && !leadsOutside(rootDirectory, f)).sort()
+      : await globSourceFiles();
 
   const pending: PendingFinding[] = [];
   const moduleRecords = new Map<string, ModuleRecord>();
@@ -990,8 +1011,32 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         ignoredTags,
         capabilities: project.capabilities,
         deadlineEpochMs: options.deadlineEpochMs,
+        only: options.only,
+        exclude: options.exclude,
+        keep: checkouts.keep,
+        onTimeout: () => {
+          timedOut = true;
+        },
       });
     }
+  }
+  if (options.textOnly) {
+    // `eslint.config.js` and `.eslintrc.js` belong at a root and are nobody's application.
+    const unread = (await globSourceFiles()).filter((f) => !/\.config\.[cm]?[jt]sx?$|\.d\.[cm]?ts$/.test(f));
+    if (unread.length > 0) {
+      const names = unread.map((f) => relative(rootDirectory, f).split(sep).join("/"));
+      noticeOnce(
+        `${unread.length} source file(s) belong to no workspace package and were not checked: ${names.slice(0, 3).join(", ")}${unread.length > 3 ? ", …" : ""}. ` +
+          "Scan the whole folder as one project with --no-workspaces.",
+      );
+    }
+  }
+  if (!options.textOnly && checkouts.left.size > 0) {
+    const left = [...checkouts.left].sort();
+    noticeOnce(
+      `not scanning ${left.length} git worktree(s) inside ${rootDirectory}: ${left.slice(0, 3).join(", ")}${left.length > 3 ? ", …" : ""}. ` +
+        "Each one is a second copy of this code. Scan it by path.",
+    );
   }
 
   // Provenance (§104): the inputs that determine this output. The ruleset is
@@ -1013,7 +1058,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   };
 
   const findings = sortFindings([...astFindings, ...textFindings]);
-  const score = calculateScore(findings, { totalLines });
+  // With no source to spread them over, one Dockerfile finding would make the score 0.
+  const score = calculateScore(findings, { totalLines: totalLines || LINES_WITHOUT_SOURCE });
 
   return {
     schemaVersion: SCHEMA_VERSION,

@@ -1,11 +1,12 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { findEnclosingFunction, getCalleeName, getObjectProperty, getStaticStringValue, isFunctionLike } from "../../core/ast.ts";
+import { findEnclosingFunction, getCalleeName, getMethodName, getObjectProperty, getStaticStringValue, isFunctionLike } from "../../core/ast.ts";
+import { axiosCall, axiosLimitsOf, axiosUrl, isClientLimitedLater, isTimedByCaller } from "../../core/axios-calls.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
- * An outbound `fetch` with no `signal` / timeout. Node's built-in `fetch` waits
+ * An outbound `fetch` or axios call with no `signal` / timeout. Node's built-in `fetch` waits
  * five minutes for a server that accepts the socket and then never answers.
  * Measured on Node 22.21 against a TCP server that reads and never writes: the
  * call rejected after 301 s with `UND_ERR_HEADERS_TIMEOUT`, undici's default.
@@ -27,6 +28,23 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * (unanalyzable without types — we stay quiet rather than guess). Options spread
  * from a parameter are judged only when every caller is in this file, and a
  * `const options = { … }` only when nothing else can add a signal to it.
+ *
+ * ## axios
+ *
+ * axios is worse: its `timeout` is 0, which is no limit at all. Measured on Node 22
+ * against the same kind of server: still pending when the test ended.
+ *
+ * ❌ await axios.post(url, body, { headers });
+ * ❌ const api = axios.create({ baseURL });          // reported once, here
+ * ✅ await axios.post(url, body, { headers, timeout: 5_000 });
+ * ✅ axios.defaults.timeout = 5_000;                 // in any file of the project
+ * ✅ axios.interceptors.request.use((c) => { c.timeout ??= 5_000; return c; });
+ * ✅ timeout: 0                                      // written down, so somebody chose it
+ * ✅ await Promise.race([axios.get(url), after(5_000)]);
+ *
+ * A file that leaves out the limit usually does so everywhere: one project had about
+ * 160 such calls in 37 files. So the first call of a file is reported, with the number
+ * of others. A config that cannot be read is not judged, and neither is a script.
  */
 /** `"/api/users"` or `` `/api/users/${id}` `` — not the protocol-relative `//host`. */
 const isRootRelative = (url: AstNode | undefined): boolean => {
@@ -144,39 +162,82 @@ const isAnotherFetch = (callee: AstNode, ctx: DiagnosticContext): boolean => {
   return isFunctionLike(own) && !passesArgumentsOn(own!);
 };
 
+/** Nobody waits on a script, and whoever started it can stop it. */
+const SCRIPT_PATH = /(?:^|\/)(?:scripts?|commands)\//i;
+
+const AXIOS_MESSAGE =
+  "This axios call has no `timeout`, and axios sets none by default. If the other server accepts the connection and never answers, the call never settles, and whatever awaits it waits with it.";
+const AXIOS_CLIENT_MESSAGE =
+  "This axios client has no `timeout`, and axios sets none by default. A request made through it that sets none of its own never settles if the other server accepts the connection and never answers.";
+const AXIOS_FIX =
+  "Set a limit on the call, `axios.get(url, { timeout: 5_000 })` or `axios.post(url, body, { timeout: 5_000 })`, or one for the whole program at startup: `axios.defaults.timeout = 5_000`.";
+const AXIOS_CLIENT_FIX = "Give the client a limit that every request inherits: `axios.create({ baseURL, timeout: 5_000 })`.";
+
 export const requireFetchTimeout = defineDiagnostic({
   id: "require-fetch-timeout",
-  title: "Outbound fetch without a timeout or abort signal",
+  title: "Outbound request without a timeout or abort signal",
   severity: "warn",
   category: "Reliability",
   tags: ["async", "network"],
   recommendation:
     "Pass an abort signal: `fetch(url, { signal: AbortSignal.timeout(5_000) })` (Node 18+). Without it a stalled upstream pins a request slot, then a connection, then the whole pool.",
-  create: (ctx) => ({
-    CallExpression: (node) => {
-      // Only bare, global `fetch(...)` — not `client.fetch(...)`.
-      if (getCalleeName(node) !== "fetch") return;
+  // The limit for all of axios is usually set in another file.
+  refute: (node, { graph }) => {
+    if (getCalleeName(node) === "fetch") return false;
+    const limits = axiosLimitsOf(graph);
+    return limits.defaults || (getMethodName(node) === "create" ? limits.clients : limits.interceptor);
+  },
+  create: (ctx) => {
+    const usesAxios = ctx.sourceText.includes("axios") && !SCRIPT_PATH.test(ctx.normalizedFilePath);
+    const unlimited: AstNode[] = [];
 
-      if (isRootRelative((node.arguments as AstNode[])[0]) || isAnotherFetch(node.callee as AstNode, ctx)) return;
+    return {
+      CallExpression: (node) => {
+        const axios = usesAxios ? axiosCall(node, ctx) : null;
+        if (axios?.unlimited) {
+          if (axios.method !== "create") {
+            const url = axiosUrl(node);
+            if (!isRootRelative(url) && getStaticStringValue(url) !== "" && !isTimedByCaller(node)) unlimited.push(node);
+          } else if (!isClientLimitedLater(node, ctx)) ctx.report(node, AXIOS_CLIENT_MESSAGE, { recommendation: AXIOS_CLIENT_FIX });
+          return;
+        }
 
-      if ((node.arguments as AstNode[])[0]?.type === "SpreadElement") return;
+        // Only bare, global `fetch(...)` — not `client.fetch(...)`.
+        if (getCalleeName(node) !== "fetch") return;
 
-      const opts = (node.arguments as AstNode[])[1];
-      if (!opts) {
+        if (isRootRelative((node.arguments as AstNode[])[0]) || isAnotherFetch(node.callee as AstNode, ctx)) return;
+
+        if ((node.arguments as AstNode[])[0]?.type === "SpreadElement") return;
+
+        const opts = (node.arguments as AstNode[])[1];
+        if (!opts) {
+          ctx.report(
+            node,
+            "This `fetch` has no options and so no timeout. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+          );
+          return;
+        }
+        // Only reason about an object literal; other options are opaque.
+        const literal = opts.type === "ObjectExpression" ? opts : optionsLiteral(opts, ctx);
+        if (!literal || mayCarrySignal(literal, ctx)) return;
+
         ctx.report(
           node,
-          "This `fetch` has no options and so no timeout. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+          "This `fetch` passes options but no `signal`. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
         );
-        return;
-      }
-      // Only reason about an object literal; other options are opaque.
-      const literal = opts.type === "ObjectExpression" ? opts : optionsLiteral(opts, ctx);
-      if (!literal || mayCarrySignal(literal, ctx)) return;
+      },
 
-      ctx.report(
-        node,
-        "This `fetch` passes options but no `signal`. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
-      );
-    },
-  }),
+      "Program:exit": () => {
+        const first = unlimited.sort((a, b) => a.start - b.start)[0];
+        if (!first) return;
+        // Reported on the name `axios`, which reads the same in every call, so that
+        // fixing the first call does not make the second look like a new finding.
+        let name = first.callee as AstNode;
+        while (name.type === "MemberExpression") name = name.object as AstNode;
+        const others = unlimited.length - 1;
+        const more = others === 0 ? "" : ` ${others} more axios ${others === 1 ? "call" : "calls"} in this file ${others === 1 ? "has" : "have"} none either.`;
+        ctx.report(name, AXIOS_MESSAGE, { recommendation: AXIOS_FIX, message: AXIOS_MESSAGE + more });
+      },
+    };
+  },
 });

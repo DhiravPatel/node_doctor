@@ -34,6 +34,8 @@ export interface ProjectInfo {
 /** dependency name → capability token (version-independent). */
 const DEP_TOKENS: Record<string, string> = {
   express: "express",
+  // Patches Express 4 so that a rejected `async` handler reaches the error middleware.
+  "express-async-errors": "express-async-errors",
   fastify: "fastify",
   hono: "hono",
   koa: "koa",
@@ -412,6 +414,11 @@ export const discoverProject = async (rootDirectory: string): Promise<ProjectInf
     deno: denoJson || denoJsonc,
     edge: wrangler,
   });
+
+  // The patch works on the Express installed beside it. A member with its own Express
+  // is not protected because another app in the monorepo declares the patch.
+  const own = allDependencies(pkg ?? {});
+  if ("express" in own && !("express-async-errors" in own)) capabilities.delete("express-async-errors");
 
   // Only an explicit declaration grants a timezone token; silence on unknown.
   const timezone = await declaredTimezone(rootDirectory);

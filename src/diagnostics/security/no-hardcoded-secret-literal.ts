@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { getMethodName, getStaticStringValue, isFunctionLike, REQUEST_ROOTS, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { findDescendant } from "../../core/walk.ts";
 import { fixedText } from "../../core/fixed-text.ts";
 import { constInitializer } from "../../core/scope.ts";
 import type { ScopeResolver } from "../../core/scope.ts";
@@ -17,6 +18,9 @@ import {
   looksLikeKeyPath,
   valueNamesItsBinding,
   announcesFakeKey,
+  looksGeneratedToken,
+  connectionUrlWithPassword,
+  META_TOKEN_RE,
 } from "../../core/secret-patterns.ts";
 import { classifyFileContext } from "../../core/file-context.ts";
 
@@ -47,6 +51,16 @@ import { classifyFileContext } from "../../core/file-context.ts";
  *    `'fake-access-token-12345'`). A generated-looking value in a test still
  *    fires: a real key pasted into a spec is a leak like any other.
  * The provider-prefix branch is unaffected by all of the above.
+ *
+ * Three more places a secret is written, none of them a secret-shaped binding:
+ *  - the check itself, `if (token !== "IRry4k…")`. The other side has to come from the
+ *    request and be named like a secret, and the text has to look generated. A startup
+ *    check on `env.JWT_SECRET === "<old default>"` compares configuration, and an `===`
+ *    whose branch only throws bans a known value, so both are silent;
+ *  - a camelCase name that ENDS in the secret word, `expectedToken = "…"`, when the value
+ *    looks generated. Not in tests: 29 such names there held made-up values;
+ *  - a database or queue URL with a password and a host others can reach. Silent in tests
+ *    and under a name such as `placeholder` or `example`, where it is there to be read.
  *
  * A key handed to `jsonwebtoken`'s `sign`/`verify`, to `createCipheriv`/
  * `createDecipheriv` or to `createHmac` is judged by its USE instead:
@@ -101,6 +115,29 @@ const assignedName = (node: AstNode): string | null => {
   return null;
 };
 
+/** `expectedToken`, `userApiKey`: the secret word comes last. `SECRET_NAME_RE` wants `_`, `.` or `-` around it. */
+const CAMEL_SECRET_RE = /[a-z0-9](?:Secret|Password|Passwd|Pwd|Token|ApiKey|SecretKey|AccessKey|PrivateKey|EncryptionKey|SigningKey)$/;
+/** Tokens that are handed out on purpose, or that mark a place in a list. */
+const OPEN_TOKEN_RE = /(?:public|publishable|anon|search|csrf|xsrf|page|cancel|sync|continuation)[A-Za-z]*(?:Token|Key)$/i;
+
+const holdsGeneratedSecret = (name: string, value: string): boolean =>
+  CAMEL_SECRET_RE.test(name) && !OPEN_TOKEN_RE.test(name) && !/^phc_/.test(value) && looksGeneratedToken(value);
+
+/** Names of text that is shown to people: `placeholder="mongodb+srv://…"`, `EXAMPLES = […]`. */
+const SHOWN_TEXT_RE = /example|placeholder|sample|demo|mock|fake|fixture|hint|help|description/i;
+
+const isShownText = (node: AstNode): boolean => {
+  for (let n = node.parent as AstNode | null | undefined; n && !isFunctionLike(n); n = n.parent) {
+    const name = n.type === "VariableDeclarator" ? n.id?.name : n.type === "Property" || n.type === "PropertyDefinition" ? (n.key?.name ?? n.key?.value) : n.type === "JSXAttribute" ? n.name?.name : null;
+    if (typeof name === "string" && SHOWN_TEXT_RE.test(name)) return true;
+    if (n.type === "JSXElement") return false;
+  }
+  return false;
+};
+
+const CONNECTION_URL_MESSAGE =
+  "The password in this connection URL is written in source. Whoever can read the repository, or an old copy of it, can log in to that server. Move the URL to the environment, and change the password: it stays in the git history.";
+
 /** What is wrong with this string literal, or null. */
 const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   if (node.type !== "Literal" || typeof node.value !== "string") return null;
@@ -111,8 +148,9 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   // only when actual key material follows the prefix. A bare `"sk_live_"`
   // constant is what a *detector* is built from, not a credential.
   if (looksLikeStandIn(value)) return null;
+  if (connectionUrlWithPassword(value) === 0) return isTestFile || isShownText(node) ? null : CONNECTION_URL_MESSAGE;
   const prefix = KEY_PREFIX_RE.exec(value);
-  if (prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) {
+  if ((prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) || META_TOKEN_RE.test(value)) {
     if (isTestFile && announcesFakeKey(value)) return null;
     return "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.";
   }
@@ -128,7 +166,8 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   if (looksLikeIdentifier(value) || looksLikeKeyPath(value)) return null;
 
   const name = assignedName(node);
-  if (!name || !SECRET_NAME_RE.test(name)) return null;
+  if (!name) return null;
+  if (!SECRET_NAME_RE.test(name) && (isTestFile || !holdsGeneratedSecret(name, value))) return null;
   if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value) || REGEX_SOURCE_RE.test(value))) return null;
   if (isReferenceName(name) || valueNamesItsBinding(name, value)) return null;
   // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
@@ -136,6 +175,46 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return null;
   if (isTestFile && !looksGeneratedCredential(value)) return null;
   return `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`;
+};
+
+const EQUALITY = new Set(["===", "!==", "==", "!="]);
+
+/** The value's own name, or the one it is read by: `token`, `req.query.token`, `request.header("x-cron-token")`. */
+const readName = (node: AstNode): string | null => {
+  if (node.type === "Identifier") return node.name;
+  if (node.type === "MemberExpression") return node.computed ? getStaticStringValue(node.property) : (node.property?.name ?? null);
+  return node.type === "CallExpression" ? getStaticStringValue(node.arguments[0]) : null;
+};
+
+/** Is this text the caller sent, rather than a row or a setting looked up with it? */
+const isFromRequest = (node: AstNode, ctx: DiagnosticContext): boolean => {
+  let root: AstNode | null = node;
+  while (root && root.type !== "Identifier") root = unwrapChain((root.type === "MemberExpression" ? root.object : root.type === "CallExpression" ? root.callee : null) as AstNode | null);
+  if (!root || !ctx.taintedBindings.hasRef(root)) return false;
+  if (REQUEST_ROOTS.has(root.name)) return root !== node;
+  const init = ctx.scope.resolveIdentifier(root)?.initNode;
+  return !!init && init.type !== "AwaitExpression" && findDescendant(init, (n) => n.type === "AwaitExpression", isFunctionLike) === null;
+};
+
+/** `if (token === "leaked") throw …`: the text is refused, not accepted. */
+const onlyThrows = (test: AstNode): boolean => {
+  if (test.operator !== "===" && test.operator !== "==") return false;
+  let at: AstNode = test;
+  while (at.parent?.type === "LogicalExpression") at = at.parent;
+  const branch = at.parent?.type === "IfStatement" && at.parent.test === at ? (at.parent.consequent as AstNode) : null;
+  const first = branch?.type === "BlockStatement" ? (branch.body as AstNode[]).at(-1) : branch;
+  return first?.type === "ThrowStatement";
+};
+
+/** The secret in `if (request.header("x-cron-token") !== "IRry4k…")`, with the name the caller sends it under. */
+const comparedSecret = (node: AstNode, ctx: DiagnosticContext): { literal: AstNode; name: string } | null => {
+  if (!EQUALITY.has(node.operator)) return null;
+  const literal = [node.left, node.right].find((n: AstNode) => n.type === "Literal" && typeof n.value === "string") as AstNode | undefined;
+  if (!literal || !looksGeneratedToken(literal.value)) return null;
+  const other = unwrapChain((literal === node.left ? node.right : node.left) as AstNode);
+  const name = other && readName(other);
+  if (!name || !SECRET_NAME_RE.test(name.replace(/([a-z0-9])([A-Z])/g, "$1_$2")) || isReferenceName(name)) return null;
+  return isFromRequest(other, ctx) && !onlyThrows(node) ? { literal, name } : null;
 };
 
 /** Is this `jsonwebtoken`'s `sign` or `verify`, under whatever name it was imported? */
@@ -161,7 +240,7 @@ const jsonwebtokenCall = (node: AstNode, scope: ScopeResolver): "sign" | "verify
   return method === "sign" || method === "verify" ? method : null;
 };
 
-const PUBLIC_PEM_RE = /^\s*-----BEGIN (?:[A-Z]+ )*(?:PUBLIC KEY|CERTIFICATE)-----/;
+const PUBLIC_PEM_RE = /^\s*-----BEGIN (?:[A-Z]+ )*(?:PUBLIC KEY|CERTIFICATE|CERTIFICATE REQUEST)-----/;
 
 /** HMAC keys a public protocol fixes; the secret is what they are applied to. */
 const PROTOCOL_HMAC_KEYS = new Set(["WebAppData", "Bitcoin seed", "ed25519 seed", "Nist256p1 seed"]);
@@ -239,6 +318,24 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
       Literal: (node) => {
         const message = literalProblem(node, isTestFile);
         if (message && !isApiDocExample(node)) ctx.report(node, message);
+      },
+
+      /** `mongodb+srv://user:pw@host/${name}`: only the end is filled in later. */
+      TemplateLiteral: (node) => {
+        const [head] = node.quasis as AstNode[];
+        const text = (head?.value?.cooked ?? "") as string;
+        if (connectionUrlWithPassword(text) !== 0 || isTestFile || isShownText(node)) return;
+        // With something still to come, the host is known only once a `/` or `?` closes it.
+        if (node.expressions.length === 0 || /@[^/?@]+[/?][^@]*$/.test(text)) ctx.report(node, CONNECTION_URL_MESSAGE);
+      },
+
+      BinaryExpression: (node) => {
+        const compared = isTestFile ? null : comparedSecret(node, ctx);
+        if (!compared) return;
+        ctx.report(
+          compared.literal,
+          `The caller's \`${compared.name}\` is checked against a secret written in source. Whoever can read the repository, or an old copy of it, passes this check, and changing the secret takes a release. Load it from the environment and compare the two with \`crypto.timingSafeEqual\`.`,
+        );
       },
 
       // A spec signs with a made-up key on purpose, so only shipped code is judged.

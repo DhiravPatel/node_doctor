@@ -2,7 +2,8 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { Binding } from "../../core/scope.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { looksCallerControlled, isFunctionLike, findAncestor, getMethodName, getStaticStringValue } from "../../core/ast.ts";
+import { comesFromCaller } from "../../core/sql-text.ts";
+import { isFunctionLike, findAncestor, getMethodName, getStaticStringValue } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -61,6 +62,9 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * Both were run. The first assignment re-parents `out` to the new object, so the
  * second lands in that object. The guarded form skips the assignment for exactly
  * the key that matters, and pollutes.
+ *
+ * Silent when the key was read from a record: in `totals[row.user][row.day] = row.n` over
+ * the answer of a query, the caller chose which rows, not what their columns say.
  *
  * CLAUSE 2b — THE WALKED POINTER. `base[k] = v` IS dangerous when `base` is
  * itself reassigned from `base = base[...]` somewhere — the `lodash.set` /
@@ -416,7 +420,8 @@ export const noPrototypePollution = defineDiagnostic({
             return;
           }
           if (property.type === "Literal") continue;
-          if (!looksCallerControlled(property, ctx.taintedBindings)) continue;
+          // A column of a row looked up by the caller's id is the server's own name.
+          if (!comesFromCaller(property, ctx)) continue;
 
           // A NUMBER CAN NEVER BE THE STRING `__proto__`. Array element writes
           // and loop-counter indexing are the largest remaining class —

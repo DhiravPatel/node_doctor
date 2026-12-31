@@ -1,5 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
+import { getMethodName, getStaticStringValue, unwrapChain } from "../../core/ast.ts";
+import { isTestFile } from "../../core/test-file.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -14,6 +16,21 @@ import { findDescendant } from "../../core/walk.ts";
  *   - `!` or `void` applied to any of the above,
  *   - a plain `=` assignment of one of the above (`if (x = 1)`) — the classic
  *     `=` vs `===` typo, which also pins the test to a constant.
+ *
+ * COMPARISONS THAT DECIDE THEMSELVES, wherever they are written
+ *   - `x !== "A" || x !== "B"` is always true and `x == 5 && x == 6` always false: one
+ *     value cannot equal two different ones. With `==` the two must also not be equal to
+ *     each other after conversion: `x == 0 && x == ""` is true for `false`.
+ *   - `typeof x == "Number"`: `typeof` has eight answers, all lower-case text. `"unknown"`
+ *     is left alone: old Internet Explorer really gave it. `typeof x !== undefined`,
+ *     without the quotes, is one finding per file (one file had it 68 times).
+ *   - `a.id === a.id`. Not `a !== a`, the usual test for NaN, and not in a test file,
+ *     where comparing a getter with itself is the point.
+ *   - `if (!list.indexOf(x)) list.push(x)`: `indexOf` gives -1 for a missing item, which
+ *     is truthy. Only with that `push`, because `!url.indexOf("#")` is an old and correct
+ *     way to write "starts with" (three times in jQuery alone).
+ *
+ * Measured: 31 findings in 73 projects, none of them right as written.
  *
  * DELIBERATE SILENCE — each of these is idiomatic, not a defect:
  *   - `while (true)`, `while (1)`, `for (;;)`, `for (; true;)`, `do … while (true)`.
@@ -38,10 +55,10 @@ import { findDescendant } from "../../core/walk.ts";
  *   - destructuring conditions (`while ([a, b] = pop())`) — never a `===` typo.
  *   - compound assignments (`if (x += 1)`) — they cannot be a `==` typo.
  *   - anything whose value is not statically known: identifiers, member
- *     expressions, calls, comparisons (`process.env.NODE_ENV === "production"`),
- *     `typeof`, logical operators, and template literals — including
- *     zero-interpolation ones, where the literal source is more likely a
- *     placeholder than a bug.
+ *     expressions, calls, any other comparison (`process.env.NODE_ENV === "production"`),
+ *     and template literals — including zero-interpolation ones, where the literal
+ *     source is more likely a placeholder than a bug.
+ *   - `x != {}`: always true, but at both places it was found nothing depended on it.
  */
 
 /** Node types that evaluate to a fresh object/function — always truthy. */
@@ -88,6 +105,91 @@ const staticTruthiness = (node: AstNode | null | undefined, depth = 0): boolean 
       return ALWAYS_TRUTHY_TYPES.has(node.type) ? true : null;
   }
 };
+
+/** Reading this twice gives the same value twice: names, members, `this`, literals, `typeof`. */
+const isPlainRead = (raw: AstNode | null | undefined, depth = 0): boolean => {
+  const n = unwrapChain(raw);
+  if (!n || depth > 32) return false;
+  switch (n.type) {
+    case "Identifier":
+    case "ThisExpression":
+    case "Literal":
+      return true;
+    case "MemberExpression":
+      return isPlainRead(n.object, depth + 1) && (!n.computed || isPlainRead(n.property, depth + 1));
+    case "UnaryExpression":
+      return n.operator === "typeof" && isPlainRead(n.argument, depth + 1);
+    case "TSNonNullExpression":
+    case "TSAsExpression":
+    case "ParenthesizedExpression":
+      return isPlainRead(n.expression, depth + 1);
+    default:
+      return false;
+  }
+};
+
+type Fixed = { value: string | number | boolean | null | undefined };
+
+/** The primitive an expression always is: a literal, `-1`, `undefined`, `void 0`. */
+const fixedValue = (n: AstNode | null | undefined): Fixed | null => {
+  if (!n) return null;
+  const text = getStaticStringValue(n);
+  if (text !== null) return { value: text };
+  if (n.type === "Identifier") return n.name === "undefined" ? { value: undefined } : null;
+  if (n.type === "UnaryExpression" && n.argument?.type === "Literal") {
+    if (n.operator === "void") return { value: undefined };
+    return n.operator === "-" && typeof n.argument.value === "number" ? { value: -n.argument.value } : null;
+  }
+  if (n.type !== "Literal" || n.regex || typeof n.bigint === "string") return null;
+  return n.value === null || typeof n.value === "number" || typeof n.value === "boolean" ? { value: n.value } : null;
+};
+
+const shown = (value: Fixed["value"]): string => (value === undefined ? "undefined" : JSON.stringify(value));
+
+/** Can one value equal both? With `==` a value is converted first, so `5` equals `"5"` and `"5.0"`. */
+const canEqualBoth = (a: Fixed["value"], b: Fixed["value"], loose: boolean): boolean => {
+  if (a === b) return true;
+  if (!loose) return false;
+  // `null` and `undefined` equal each other and nothing else.
+  if (a == null || b == null) return a == null && b == null;
+  return Number(a) === Number(b);
+};
+
+/** `x !== "A"` → what is compared, with which fixed value. */
+interface FixedComparison {
+  operand: AstNode;
+  key: string;
+  value: Fixed["value"];
+  loose: boolean;
+}
+
+/** The operands of `a || b || c`, left to right. */
+const chainOperands = (top: AstNode): AstNode[] => {
+  const operands: AstNode[] = [];
+  const stack = [top];
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (n.type === "LogicalExpression" && n.operator === top.operator) stack.push(n.right, n.left);
+    else operands.push(n);
+  }
+  return operands;
+};
+
+/** Could running this change what a later operand reads? */
+const mayChangeValues = (n: AstNode): boolean => {
+  const changes = (x: AstNode): boolean => /^(?:Assignment|Update|Call|New|Await|Yield|TaggedTemplate|Import)Expression$/.test(x.type);
+  return changes(n) || findDescendant(n, changes) !== null;
+};
+
+const TYPEOF_RESULTS = new Set([
+  "undefined", "object", "boolean", "number", "string", "function", "symbol", "bigint",
+  "unknown", // Internet Explorer, for host objects
+]);
+
+const TYPEOF_FIX =
+  "Compare with one of the names `typeof` returns, in quotes. For an array use `Array.isArray(x)`, for null `x === null`, for a whole number `Number.isInteger(x)`.";
+
+const EQUALITY = new Set(["==", "===", "!=", "!=="]);
 
 /**
  * The left-hand sides that a mistyped `===` could ever have produced. A
@@ -259,7 +361,131 @@ export const noConstantCondition = defineDiagnostic({
       }
     };
 
+    /** An expression as written, whatever the line breaks. A space inside quotes stays. */
+    const textOf = (n: AstNode): string => {
+      const raw = source.slice(n.start, n.end);
+      return /["'`]/.test(raw) ? raw : raw.replace(/\s+/g, "");
+    };
+
+    /** `operand <operator> <fixed value>`, whichever side the value is on. */
+    const fixedComparison = (n: AstNode, operators: string): FixedComparison | null => {
+      if (n.type !== "BinaryExpression" || (n.operator !== operators && n.operator !== `${operators}=`)) return null;
+      const right = fixedValue(n.right);
+      const fixed = right ?? fixedValue(n.left);
+      const operand = (right ? n.left : n.right) as AstNode;
+      if (!fixed || fixedValue(operand) || !isPlainRead(operand)) return null;
+      return { operand, key: textOf(operand), value: fixed.value, loose: n.operator === operators };
+    };
+
+    /** `x !== "A" || x !== "B"`, `x == 5 && x == 6`: no value makes this go the other way. */
+    const checkChain = (node: AstNode): void => {
+      const isOr = node.operator === "||";
+      if (!isOr && node.operator !== "&&") return;
+      // The whole chain is read once, from its top.
+      if (node.parent?.type === "LogicalExpression" && node.parent.operator === node.operator) return;
+      const seen = new Map<string, FixedComparison[]>();
+      for (const operand of chainOperands(node)) {
+        const found = fixedComparison(operand, isOr ? "!=" : "==");
+        if (!found) {
+          if (seen.size > 0 && mayChangeValues(operand)) seen.clear();
+          continue;
+        }
+        const before = seen.get(found.key) ?? [];
+        const other = before.find((b) => !canEqualBoth(b.value, found.value, b.loose || found.loose));
+        if (other) {
+          const what = snip(found.operand);
+          ctx.report(
+            node,
+            isOr
+              ? `This is always true: \`${what}\` cannot be both ${shown(other.value)} and ${shown(found.value)}, so it differs from at least one of them. To leave both values out, join the two checks with \`&&\`.`
+              : `This is always false: \`${what}\` cannot be both ${shown(other.value)} and ${shown(found.value)} at once. To accept either value, join the two checks with \`||\`.`,
+            { recommendation: isOr ? "Join the checks with `&&`: the value must differ from the first and from the second." : "Join the checks with `||`: the value may be either one." },
+          );
+          return;
+        }
+        seen.set(found.key, [...before, found]);
+      }
+    };
+
+    /** `typeof x === undefined`, without the quotes. */
+    const unquotedTypeofs: AstNode[] = [];
+
+    /** `typeof x == "Number"` and `a.id === a.id`. */
+    const checkComparison = (node: AstNode): void => {
+      if (!EQUALITY.has(node.operator)) return;
+      const { left, right } = node as { left: AstNode; right: AstNode } & AstNode;
+      const typeOf = [left, right].find((n) => n.type === "UnaryExpression" && n.operator === "typeof");
+      if (typeOf) {
+        const other = fixedValue(typeOf === left ? right : left);
+        if (!other || (typeof other.value === "string" && TYPEOF_RESULTS.has(other.value))) return;
+        if (typeof other.value !== "string") {
+          unquotedTypeofs.push(node);
+          return;
+        }
+        ctx.report(
+          node,
+          `\`typeof\` never gives ${JSON.stringify(other.value)}, so this is always ${node.operator.startsWith("=") ? "false" : "true"}. It answers only "undefined", "object", "boolean", "number", "string", "function", "symbol" or "bigint", as lower-case text.`,
+          { recommendation: TYPEOF_FIX },
+        );
+        return;
+      }
+      if (!node.operator.startsWith("=")) return;
+      if (unwrapChain(left)?.type !== "MemberExpression" || unwrapChain(right)?.type !== "MemberExpression") return;
+      if (textOf(left) !== textOf(right) || !isPlainRead(left)) return;
+      if (isTestFile(ctx.program, ctx.normalizedFilePath)) return;
+      ctx.report(
+        node,
+        `\`${snip(left)}\` is compared with itself, so this is true for every value except NaN. One side was probably meant to read another object.`,
+        { recommendation: "Read one side from the object you meant to compare with. To test for NaN, use `Number.isNaN(x)`." },
+      );
+    };
+
+    /** `if (!list.indexOf(x)) list.push(x)`: a missing item is never added. */
+    const checkMembership = (node: AstNode): void => {
+      if (node.operator !== "!") return;
+      const call = unwrapChain(node.argument);
+      if (call?.type !== "CallExpression" || call.callee?.type !== "MemberExpression" || getMethodName(call) !== "indexOf") return;
+      const args = call.arguments as AstNode[];
+      if (args.length !== 1) return;
+      // What runs when the test holds: the `if` around it, or the right side of `&&`.
+      let guarded: AstNode | null = null;
+      for (let at = node, parent = node.parent; parent && !guarded; at = parent, parent = parent.parent) {
+        if (parent.type === "IfStatement" && parent.test === at) guarded = parent.consequent as AstNode;
+        else if (parent.type !== "LogicalExpression" || parent.operator !== "&&") return;
+        else if (parent.left === at && parent.parent?.type === "ExpressionStatement") guarded = parent.right as AstNode;
+      }
+      if (!guarded) return;
+      const [list, item] = [textOf(call.callee.object as AstNode), textOf(args[0]!)];
+      const adds = (n: AstNode): boolean =>
+        n.type === "CallExpression" &&
+        n.callee?.type === "MemberExpression" &&
+        ["push", "unshift"].includes(getMethodName(n) ?? "") &&
+        textOf(n.callee.object as AstNode) === list &&
+        (n.arguments as AstNode[]).length === 1 &&
+        textOf((n.arguments as AstNode[])[0]!) === item;
+      if (!adds(guarded) && !findDescendant(guarded, adds)) return;
+      ctx.report(
+        node,
+        `This test is backwards. \`indexOf\` gives -1 for a missing item and 0 for the first one, so \`${snip(node)}\` is true only when the item is already first in the list: a missing item is never added.`,
+        { recommendation: "Use `!list.includes(x)`, or `list.indexOf(x) === -1`." },
+      );
+    };
+
     return {
+      // One habit, one finding: a file that forgets the quotes does so everywhere.
+      "Program:exit": () => {
+        const [first, ...more] = unquotedTypeofs;
+        if (!first) return;
+        const count = more.length === 0 ? "" : ` ${more.length} more ${more.length === 1 ? "test in this file has" : "tests in this file have"} the same mistake.`;
+        ctx.report(
+          first,
+          `\`${snip(first)}\` is always ${first.operator.startsWith("=") ? "false" : "true"}: \`typeof\` gives text, such as "undefined" in quotes, so the test guards nothing.${count}`,
+          { recommendation: TYPEOF_FIX },
+        );
+      },
+      LogicalExpression: checkChain,
+      BinaryExpression: checkComparison,
+      UnaryExpression: checkMembership,
       IfStatement: (node) =>
         checkBranch(node.test, 1, "if", [
           "the guard is dead and the branch always runs.",

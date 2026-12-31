@@ -150,15 +150,16 @@ export const noNonNullEnvAccess = defineDiagnostic({
       );
     };
     return {
-      // `process.env.FOO!`
-      TSNonNullExpression: (node) => {
-        const name = envVarName(node.expression as AstNode);
-        if (name !== null) fire(node.expression as AstNode, name, "assert");
-      },
-      // `process.env.FOO.something` — a member access whose object is the env read.
       MemberExpression: (node) => {
-        // `process.env.FOO?.something` is optional-chained and cannot throw.
-        if (node.optional) return;
+        // `process.env.FOO!` — the parser leaves the `!` as a mark on the read itself.
+        if (node.nonNull) {
+          const asserted = envVarName(node);
+          if (asserted !== null) fire(node, asserted, "assert");
+        }
+        // `process.env.FOO.something` — a member access whose object is the env read.
+        // `process.env.FOO?.something` is optional-chained and cannot throw, and
+        // `process.env.FOO!.something` has just been reported.
+        if (node.optional || node.object?.nonNull) return;
         const objectNode = node.object as AstNode;
         const name = envVarName(objectNode);
         if (name !== null) fire(objectNode, name, "member");

@@ -11,3 +11,6 @@ coverage/
 /scratch-probe/
 /current*.json
 /baseline.json
+
+# working copies made by coding agents
+/.claude/worktrees/

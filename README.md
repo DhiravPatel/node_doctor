@@ -320,7 +320,9 @@ it must hold plain values; `--config <file>` runs a file you name yourself.
 (npm/yarn/bun `workspaces` or `pnpm-workspace.yaml`) and it scans every member
 package, scores each separately, and reports a worst-of health score. Each
 member's config layers over the root config. Use `--project <name|path>` to scan
-one, or `--no-workspaces` to treat the root as a single project.
+one, or `--no-workspaces` to treat the root as a single project. Workflows, Dockerfiles
+and config files outside every package are checked too, and reported as `(root)`.
+`--only` and `--diff` read the root config only, not a member's own.
 
 ## Continuous integration
 

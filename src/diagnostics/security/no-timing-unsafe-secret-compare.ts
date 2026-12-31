@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { enclosingFunctionName, findEnclosingFunction, getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { enclosingFunctionName, findEnclosingFunction, getCalleeName, getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 import { isRawRequestData } from "../../core/request-data.ts";
 import { writesTo } from "../../core/sql-text.ts";
 
@@ -258,6 +258,57 @@ const isFingerprintComparison = (node: AstNode, left: AstNode, right: AstNode, s
   return !CRYPTO_OR_REQUEST_RE.test(sourceText.slice(start, Math.min(end, start + 20_000)));
 };
 
+const MINTS_RE = /^(?:randomUUID|randomBytes|nanoid|uuidv4|v4)$/;
+const ARRAY_CALLBACKS = new Set(["filter", "find", "findIndex", "findLast", "some", "every", "map"]);
+
+/** The name at the start of `rows[0].claim_token` or `await load().token`. */
+const rootIdentifier = (node: AstNode): AstNode | null => {
+  let n = unwrapChain(node);
+  while (n && n.type !== "Identifier") n = unwrapChain((n.type === "MemberExpression" ? n.object : n.type === "CallExpression" ? n.callee : null) as AstNode | null);
+  return n;
+};
+
+/**
+ * `const token = randomUUID()`, written into some rows and looked for among the rows
+ * read back. Each run makes its own value and compares it with its own data, so nobody
+ * gets to guess twice. That holds in the function that made the value, and in an array
+ * callback inside it. A request handler inside it is something else: there one value
+ * answers many callers, so it still fires, as does anything read from a request.
+ */
+const comparesOwnMintedValue = (node: AstNode, left: AstNode, right: AstNode, ctx: DiagnosticContext): boolean => {
+  const isMinted = (n: AstNode): boolean => {
+    const init = n.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+    if (!init) return false;
+    const call = getMethodName(init) === "toString" ? unwrapChain(init.callee as AstNode)?.object : init;
+    return MINTS_RE.test(getMethodName(call as AstNode) ?? getCalleeName(call as AstNode) ?? "");
+  };
+  const minted = isMinted(left) ? left : isMinted(right) ? right : null;
+  if (!minted) return false;
+  const other = minted === left ? right : left;
+  const fromRequest = (n: AstNode | null): boolean => {
+    if (!n) return false;
+    const root = rootIdentifier(n);
+    const init = root && ctx.scope.resolveIdentifier(root)?.initNode;
+    return isRequestValue(n) || (!!init && isRequestValue(init)) || isRawRequestData(n, ctx, writesTo);
+  };
+  if (fromRequest(other)) return false;
+
+  const here = findEnclosingFunction(node);
+  const home = findEnclosingFunction(ctx.scope.resolveIdentifier(minted)!.declNode);
+  if (!here || !home) return false;
+  if (here === home) return true;
+  const call = here.parent;
+  if (call?.type !== "CallExpression" || call.arguments[0] !== here || here.async || !ARRAY_CALLBACKS.has(getMethodName(call) ?? "")) return false;
+  const field = rootIdentifier(other);
+  return (
+    findEnclosingFunction(call) === home &&
+    other.type === "MemberExpression" &&
+    !!field &&
+    ctx.scope.resolveIdentifier(field)?.declNode === here.params[0] &&
+    !fromRequest(unwrapChain(call.callee as AstNode)!.object as AstNode)
+  );
+};
+
 const PASSWORD_FIELD_RE = /^(?:password|passwd|pwd)$/i;
 const LOADS_A_RECORD_RE = /^(?:find|get|fetch|load|select|query|first)/i;
 
@@ -304,7 +355,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
 
       // Two values the same submitter just supplied leak nothing to that submitter.
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r, ctx) || comparesOwnState(l, r)) return;
-      if (isDoubleSubmitCsrf(l, r, ctx)) return;
+      if (isDoubleSubmitCsrf(l, r, ctx) || comparesOwnMintedValue(node, l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 
       if (comparesStoredPlainText(l, r, ctx)) {

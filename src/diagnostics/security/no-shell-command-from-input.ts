@@ -1,5 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
+import { calleeImport } from "../../core/import-source.ts";
 import { ALWAYS_SHELL, enablesShell, isChildProcessCall, OPTIONAL_SHELL } from "../../core/shell.ts";
 import {
   getMethodName,
@@ -50,6 +51,9 @@ import {
  *     LITERAL sets `shell` to `true` or to a non-empty string literal. A `shell`
  *     whose value cannot be read — a variable, a ternary — is treated as not
  *     enabled, so uncertainty resolves to silence.
+ *   - The function is known by its import, so `import { exec as run }`, `const sh =
+ *     require("child_process")` and `const run = promisify(exec)` hide nothing. Where the
+ *     import cannot be seen, the usual names are taken at their word, as before.
  *   - The data must be CALLER-CONTROLLED, by the engine's own taint, which
  *     resolves each identifier to the binding it names at that use site. The
  *     command itself counts, and so does any element of the argument array, and
@@ -78,12 +82,14 @@ export const noShellCommandFromInput = defineDiagnostic({
     'Drop the `shell` option and pass an argument array: `spawn("convert", [file])`. The arguments then go to `execve`, where a `;` is just a semicolon — measured on Node 22, `spawnSync("echo", ["$(id)"])` prints the literal string, while adding `{ shell: true }` runs `id`. If you only need a PATH lookup, resolve the binary yourself; if you are on Windows and need `.cmd`, name the interpreter (`spawn("cmd", ["/c", "npm", ...])`). For `exec`, use `execFile` with an array instead — never pass a caller-controlled string as the command.',
   create: (ctx) => ({
     CallExpression: (node) => {
-      const method = getMethodName(node);
+      const from = calleeImport(node, ctx);
+      const spawns = from?.module === "child_process";
+      const method = spawns ? from.name : getMethodName(node);
       if (method === null) return;
       const always = ALWAYS_SHELL.has(method);
       const optional = OPTIONAL_SHELL.has(method);
       if (!always && !optional) return;
-      if (!isChildProcessCall(node)) return;
+      if (!spawns && !isChildProcessCall(node)) return;
 
       const args = (node.arguments as AstNode[] | undefined) ?? [];
       // The options object can sit at several positions across these signatures,
