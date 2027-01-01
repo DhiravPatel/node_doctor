@@ -23,11 +23,18 @@
  * function, because its result may travel in ways this does not follow. A comparison
  * (`x === "a"`, `COLUMNS[x]`, `ids.every(…)`) counts only where it holds: inside its
  * branch, or after an early exit.
+ *
+ * ## Writes
+ *
+ * Every write to a variable has to be the caller's text or a default, because another one
+ * may be its cleaned form. Left out are the writes that cannot be what is read: those that
+ * only run later, and those that one which always runs has written over (`reachingWrites`).
  */
 
 import type { AstNode, DiagnosticContext } from "./types.ts";
 import { getCalleeName, getMethodName, getPropertyValue, isFunctionLike, looksCallerControlled, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
 import type { Binding } from "./scope.ts";
+import { importedName } from "./import-source.ts";
 import { constInitializer } from "./scope.ts";
 import { collectDescendants, findDescendant, walk } from "./walk.ts";
 
@@ -43,6 +50,8 @@ export interface RequestDataContext extends Pick<DiagnosticContext, "program" | 
   resolveImport?: (id: AstNode) => PassedValue | null;
   /** The text goes to a database that reads `\\'` as a quote inside a string, as ClickHouse does. */
   backslashEscapes?: boolean;
+  /** The text is no SQL: doubling the quotes in it settles nothing. */
+  isNotSql?: boolean;
 }
 
 /**
@@ -92,7 +101,7 @@ const SAME_TEXT_METHODS = new Set([
 const DECODERS = new Set(["String", "JSON.parse", "decodeURIComponent", "decodeURI", "unescape", "atob", "Buffer.from"]);
 /** List methods that hand each element to a callback as its first argument. */
 const ELEMENT_CALLBACKS = new Set(["forEach", "map", "flatMap", "filter", "some", "every", "find", "findIndex"]);
-const CHECKS = new Set(["isNaN", "isInteger", "isSafeInteger", "isFinite", "test", "match", "includes", "has", "indexOf", "isUUID", "isUuid", "isInt", "isNumeric"]);
+const CHECKS = new Set(["isNaN", "isInteger", "isSafeInteger", "isFinite", "test", "match", "includes", "has", "indexOf", "isUUID", "isUuid", "isInt", "isNumeric", "isIP", "isIPv4", "isIPv6"]);
 
 /** Variables followed one into the next. Walking down one expression costs nothing: it ends by itself. */
 const MAX_HOPS = 12;
@@ -170,8 +179,8 @@ const touches = (a: Path, b: Path): boolean => {
 /** Are these the same variable or field, with nothing written to it after `since`? */
 export const isSameValue = (a: AstNode, b: AstNode, since: number, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
   const [x, y] = [memberPath(a), memberPath(b)];
-  const root = x.root.type === "Identifier" ? ctx.scope.resolveIdentifier(x.root) : null;
-  if (!root || y.root.type !== "Identifier" || ctx.scope.resolveIdentifier(y.root) !== root) return false;
+  const root = variableOf(x.root, ctx);
+  if (!root || variableOf(y.root, ctx) !== root) return false;
   if (x.path.length !== y.path.length || x.path.some((name, i) => name === null || name !== y.path[i])) return false;
   return x.path.length === 0 || !writesTo(root, ctx).some((w) => w.start > since && touches(writePath(w), x.path));
 };
@@ -187,6 +196,38 @@ export const enclosingFunction = (n: AstNode): AstNode | null => {
   let at = n.parent as AstNode | null | undefined;
   while (at && !isFunctionLike(at)) at = at.parent as AstNode | null | undefined;
   return at ?? null;
+};
+
+/** Names that are assigned in a file without being declared there, by the outermost function around it. */
+const undeclared = new WeakMap<AstNode, Map<AstNode, Map<string, Binding>>>();
+
+const outermostFunction = (n: AstNode): AstNode | null => {
+  let found: AstNode | null = null;
+  for (let fn = enclosingFunction(n); fn; fn = enclosingFunction(fn)) found = fn;
+  return found;
+};
+
+/**
+ * The variable behind a name. `id = req.body.id` without a declaration makes a global, and
+ * the function that fills it reads it back like a variable of its own. What another function
+ * finds in it depends on which ran last, so there it stays unknown.
+ */
+export const variableOf = (id: AstNode, ctx: Pick<RequestDataContext, "program" | "scope">): Binding | null => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  if (binding || id.type !== "Identifier") return binding;
+  let index = undeclared.get(ctx.program);
+  if (!index) {
+    undeclared.set(ctx.program, (index = new Map()));
+    for (const { left } of collectDescendants(ctx.program, (n) => n.type === "AssignmentExpression" && n.left?.type === "Identifier")) {
+      const fn = ctx.scope.resolveIdentifier(left) ? null : outermostFunction(left);
+      if (!fn) continue;
+      let names = index.get(fn);
+      if (!names) index.set(fn, (names = new Map()));
+      if (!names.has(left.name)) names.set(left.name, { name: left.name, kind: "let", declNode: left, initNode: null, scopeKind: "function", rewritten: true });
+    }
+  }
+  const fn = index.size > 0 ? outermostFunction(id) : null;
+  return (fn && index.get(fn)?.get(id.name)) ?? null;
 };
 
 /** NestJS, routing-controllers and look-alikes: `@Param("id") id: string`. */
@@ -616,6 +657,9 @@ const readCall = (n: AstNode, holds: boolean, ctx: RequestDataContext, writesTo:
     case "isUuid":
     case "isInt":
     case "isNumeric":
+    case "isIP":
+    case "isIPv4":
+    case "isIPv6":
       return holds ? value() : NOTHING;
     case "includes":
     case "has":
@@ -745,12 +789,28 @@ const filled = new WeakMap<Binding, Facts>();
 
 const THROWS_RE = /^(?:assert|validate|ensure)/i;
 
+/** `a > 0 ? … : here` inside `if (a > 0 || b > 0)`: the very same test came out the other way, with nothing written since. */
+const hasFailed = (side: AstNode, holds: boolean, by: Guard, path: Guard | null, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  const name = side.type === "BinaryExpression" ? unwrap(side.left)! : side;
+  if ((name.type !== "Identifier" && name.type !== "MemberExpression") || (side !== name && unwrap(side.right)?.type !== "Literal")) return false;
+  const root = ctx.scope.resolveIdentifier(memberPath(name).root);
+  if (!root) return false;
+  for (let g = path; g; g = g.next) {
+    const test = unwrap(g.test)!;
+    if (g === by || g.crossed || g.only || g.bare || g.holds === holds || textOf(test, ctx) !== textOf(side, ctx)) continue;
+    const [from, to] = [Math.min(g.end, by.end), Math.max(g.test.start, by.test.start)];
+    if (!writesTo(root, ctx).some((w) => w.start > from && w.start < to && touches(writePath(w), memberPath(name).path))) return true;
+  }
+  return false;
+};
+
 /**
  * `if (id > 0 || from === "3") { if (from === "3") … else here }`: of two reasons to get in,
  * one has been ruled out by another test on the way, so the other one holds.
  */
 const isRuledOut = (raw: AstNode, holds: boolean, by: Guard, path: Guard | null, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
   const side = unwrap(raw)!;
+  if (hasFailed(side, holds, by, path, ctx, writesTo)) return true;
   if (side.type !== "BinaryExpression" || !/^[!=]==?$/.test(side.operator)) return false;
   const name = unwrap(side.left)!;
   if ((name.type !== "Identifier" && name.type !== "MemberExpression") || unwrap(side.right)?.type !== "Literal") return false;
@@ -963,8 +1023,8 @@ const isSettledAt = (value: AstNode, part: Path, at: AstNode, ctx: RequestDataCo
   if (!guard) return false;
   const text = textOf(value, ctx);
   const own = memberPath(value);
-  const root = ctx.scope.resolveIdentifier(own.root);
-  if (at !== value && (own.root.type !== "Identifier" || ctx.scope.getBinding(own.root.name, at) !== root)) return false;
+  const root = variableOf(own.root, ctx);
+  if (at !== value && (own.root.type !== "Identifier" || (ctx.scope.getBinding(own.root.name, at) ?? root) !== root)) return false;
   for (; guard; guard = guard.next) {
     if (!factsBehind(guard, ctx, writesTo).get(text)?.(part) && !remaining(guard, way, ctx, writesTo).get(text)?.(part)) continue;
     if (!root) return !guard.crossed;
@@ -1074,6 +1134,7 @@ const elementCallback = (binding: Binding): { list: AstNode; path: Path } | null
   let by = at.parent as AstNode | undefined;
   for (; by && !isFunctionLike(by); at = by, by = by.parent as AstNode | undefined) {
     if (by.type === "Property") path.unshift(by.computed ? null : String(by.key?.name ?? by.key?.value));
+    else if (by.type === "ArrayPattern") path.unshift(String((by.elements as (AstNode | null)[]).indexOf(at)));
     else if (by.type !== "ObjectPattern" && by.type !== "AssignmentPattern") return null;
   }
   const call = by?.parent as AstNode | undefined;
@@ -1089,7 +1150,7 @@ const patternPath = (binding: Binding, top: AstNode): Path | null => {
     const by = at.parent as AstNode | undefined;
     if (!by) return null;
     if (by.type === "Property") path.unshift(by.computed ? null : String(by.key?.name ?? by.key?.value));
-    else if (by.type === "ArrayPattern") path.unshift(null);
+    else if (by.type === "ArrayPattern") path.unshift(String((by.elements as (AstNode | null)[]).indexOf(at)));
     else if (by !== top && !/^(?:ObjectPattern|AssignmentPattern|RestElement)$/.test(by.type)) return null;
   }
   return path;
@@ -1214,7 +1275,7 @@ const armsInstead = (w: AstNode, read: AstNode, binding: Binding, s: Search): As
     // `data.id` is not the variable `id`.
     const by = n.parent;
     if (by && !by.computed && ((by.type === "MemberExpression" && by.property === n) || (by.type === "Property" && by.key === n && by.value !== n))) return false;
-    const named = s.ctx.scope.resolveIdentifier(n);
+    const named = variableOf(n, s.ctx);
     return !!named && (named === binding || s.state.open.some((o) => o.binding === named));
   };
   const mentions = (n: AstNode): boolean => isOpen(n) || findDescendant(n, isOpen) !== null;
@@ -1240,6 +1301,8 @@ interface Indirect {
   writes: { value: AstNode; path: Path }[];
   /** `sanitize(data);` changes it in place. */
   cleaned: boolean;
+  /** `Object.assign(data, more);`: what is put into it, and the call that does so. */
+  merged: { by: AstNode; objects: AstNode[] }[];
 }
 const indirectWrites = new WeakMap<AstNode, Map<Binding, Indirect>>();
 const CLEANS_RE = /^(?:sanitiz|sanitis|clean|escape|purify|scrub|xss)/i;
@@ -1252,7 +1315,7 @@ const indirectTo = (binding: Binding, ctx: RequestDataContext, writesTo: WritesT
       const target = list?.type === "Identifier" ? ctx.scope.resolveIdentifier(list) : null;
       if (!target) return null;
       let known = found!.get(target);
-      if (!known) found!.set(target, (known = { writes: [], cleaned: false }));
+      if (!known) found!.set(target, (known = { writes: [], cleaned: false, merged: [] }));
       return known;
     };
     const elementOf = (id: AstNode | null | undefined, list: AstNode | null | undefined): void => {
@@ -1266,21 +1329,98 @@ const indirectTo = (binding: Binding, ctx: RequestDataContext, writesTo: WritesT
       else if (CLEANS_RE.test(getMethodName(n) ?? getCalleeName(n) ?? "") && [n.parent, n.parent?.parent].some((p, i) => p?.type === "ExpressionStatement" && (i === 0 || n.parent!.type === "AwaitExpression"))) {
         const given = entry(n.arguments[0]);
         if (given) given.cleaned = true;
+      } else if (n.parent?.type === "ExpressionStatement") {
+        const [target, ...objects] = mergedObjects(n, ctx) ?? [];
+        if (target && objects.length > 0) entry(unwrap(target))?.merged.push({ by: n, objects });
       }
     }
   }
   return found.get(binding);
 };
 
+const LOOP_RE = /^(?:For\w*|While|DoWhile)Statement$/;
+
+/** Can `w` run before `read` in a later turn of a loop around both, with the variable living on between the turns? */
+const comesRound = (w: AstNode, read: AstNode, binding: Binding): boolean => {
+  for (let at = read.parent as AstNode | null | undefined; at && !isFunctionLike(at); at = at.parent as AstNode | null | undefined) {
+    if (LOOP_RE.test(at.type) && isWithin(w, at)) return binding.kind === "var" || !isWithin(binding.declNode, at.body as AstNode);
+  }
+  return false;
+};
+
+/** `id = …;` or `data.id = …;`, on its own in the list of statements that leads to `read`: it has run by then. */
+const alwaysRanBefore = (w: AstNode, read: AstNode): boolean => {
+  const set = w.parent;
+  if (set?.type !== "AssignmentExpression" || set.operator !== "=" || set.right !== w) return false;
+  const statement = set.parent;
+  const block = statement?.type === "ExpressionStatement" ? statement.parent : null;
+  return !!block && /^(?:BlockStatement|Program)$/.test(block.type) && w.end <= read.start && isWithin(read, block);
+};
+
+/**
+ * The writes that can be what `read` finds. `const q = json(a); run(q); q = json(b);` runs the
+ * first one. A write in another function may come at any time, so it always counts.
+ */
+const reachingWrites = (binding: Binding, read: AstNode, s: Search): Reaching => {
+  let known = reaching.get(read);
+  if (!known) reaching.set(read, (known = findReaching(binding, read, s)));
+  return known;
+};
+interface Reaching {
+  writes: AstNode[];
+  /** What the variable started with has been written over. */
+  isReplaced: boolean;
+}
+const reaching = new WeakMap<AstNode, Reaching>();
+
+const findReaching = (binding: Binding, read: AstNode, s: Search): Reaching => {
+  const all = s.writesTo(binding, s.ctx);
+  const fn = enclosingFunction(read);
+  if (all.length === 0 || enclosingFunction(binding.declNode) !== fn) return { writes: all, isReplaced: false };
+  const isHere = (w: AstNode): boolean => enclosingFunction(w) === fn;
+  const writes = all.filter((w) => w.start < read.end || !isHere(w) || comesRound(w, read, binding));
+  const last = writes.reduce((end, w) => (w.start > end && writePath(w).length === 0 && isHere(w) && alwaysRanBefore(w, read) ? w.start : end), -1);
+  return { writes: last === -1 ? writes : writes.filter((w) => w.start >= last || !isHere(w)), isReplaced: last !== -1 };
+};
+
+/** `data.images = names;` always runs before the read: what `data` held under that name is gone. */
+const writtenOver = (found: Reaching, read: AstNode, path: Path): Reaching => {
+  if (path.length === 0 || path[0] === null) return found;
+  const { writes } = found;
+  const fn = enclosingFunction(read);
+  const isOver = (w: AstNode): boolean => {
+    if (w.end > read.start || w.parent?.type !== "AssignmentExpression" || w.parent.left.type !== "MemberExpression" || !alwaysRanBefore(w, read)) return false;
+    const at = writePath(w);
+    return at.length <= path.length && at.every((name, i) => name !== null && name === path[i]) && enclosingFunction(w) === fn;
+  };
+  // The last one that counts hides all before it, and most variables have none.
+  for (let i = writes.length - 1; i >= 0; i--) {
+    const last = writes[i]!;
+    if (isOver(last)) return { writes: writes.filter((w) => w.start >= last.start || enclosingFunction(w) !== fn), isReplaced: true };
+  }
+  return found;
+};
+
+/** `query = query.replace("{id}", value)`, `where += value`, `list.push(value)`: what was there before is not what decides. */
+const addsText = (w: AstNode, binding: Binding, s: Search): boolean => {
+  if (isAppended(w) || isPushed(w)) return true;
+  const template = replacementsIn(w)?.template;
+  return template?.type === "Identifier" && variableOf(template, s.ctx) === binding;
+};
+
+const isFixedText = (n: AstNode | undefined): boolean => !n || n.type === "Literal";
+
 const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
   const { ctx, state } = s;
-  const binding = ctx.scope.resolveIdentifier(n);
+  const binding = variableOf(n, ctx);
   if (!binding) return isCallerPart(n, path, ctx) ? RAW : n.name === "undefined" ? PLAIN : UNKNOWN;
   const isPart = isCallerPart(n, path, ctx);
   const isParam = binding.kind === "param";
   if (!isPart && !isParam && !["const", "let", "var"].includes(binding.kind)) return UNKNOWN;
 
-  const key = path.join(".");
+  const { writes, isReplaced } = writtenOver(reachingWrites(binding, n, s), n, path);
+  // Two places in one function may find different things in it.
+  const key = `${path.join(".")}${isReplaced ? "!" : ""}@${writes.length}:${writes[0]?.start}:${writes.at(-1)?.start}`;
   const frame = ctx.args ?? null;
   const above = state.open.findIndex((o) => o.binding === binding && o.key === key && o.frame === frame);
   if (above !== -1) {
@@ -1314,21 +1454,23 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
   /** Values that are not the caller's, each given in an arm that may not run. */
   const replaced: AstNode[][] = [];
   /** Where the caller's value came in, and the plain values given for good. */
-  let rawFrom = isPart || isParam ? 0 : Infinity;
+  let rawFrom = (isPart || isParam) && !isReplaced ? 0 : Infinity;
   const settled: { w: AstNode; value: Holds }[] = [];
   /** `let to = today();` before `if (body.to) to = body.to;`: the server's own, so no cleaned form of what comes later. */
   const ours: AstNode[] = [];
   if (isPart) holds = RAW;
-  else if (isParam) holds = judgeParameter(binding, path, deeper);
+  else if (isParam && !isReplaced) holds = judgeParameter(binding, path, deeper);
   // Another write may be the sanitised value, so every one has to be raw or a plain default.
   if (holds !== UNKNOWN) {
-    for (const w of s.writesTo(binding, ctx)) {
+    /** A question about where the text stands in the value is not answered by text added somewhere. */
+    const lastAdded = state.isHere ? -1 : writes.reduce((last, w) => (addsText(w, binding, s) ? w.start : last), -1);
+    for (const w of writes) {
       const at = writePath(w);
       // `const request = ctx.request` declares the request object; only a write into it changes its parts.
       if (!touches(at, path) || (isPart && at.length === 0)) continue;
       let value = at.length <= path.length ? judgeWrite(w, binding, path.slice(at.length), deeper) : judge(w, [], deeper);
-      if (value === PLAIN && holds !== null && replacesWithOwn(w) && !isTakenOnlySometimes(w, deeper)) value = UNKNOWN;
-      if (value === UNKNOWN && (isAppended(w) || isPushed(w))) {
+      if (value === PLAIN && holds !== null && holds !== PLAIN && replacesWithOwn(w) && !isTakenOnlySometimes(w, deeper)) value = UNKNOWN;
+      if (value === UNKNOWN && (isAppended(w) || isPushed(w) || w.start < lastAdded)) {
         doubt = true;
         continue;
       }
@@ -1354,7 +1496,12 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
       if (holds !== RAW || isLost || bothArms) holds = UNKNOWN;
     }
   }
-  const indirect = holds !== null && holds > UNKNOWN ? indirectTo(binding, ctx, s.writesTo) : undefined;
+  const indirect = holds !== null && (holds > UNKNOWN || (holds === PLAIN && path.length > 0)) ? indirectTo(binding, ctx, s.writesTo) : undefined;
+  for (const { by, objects } of indirect?.merged ?? []) {
+    // Put in before it is read, and not written over in between.
+    if (path.length === 0 || by.end > n.start || enclosingFunction(by) !== enclosingFunction(n) || writes.some((w) => w.start > by.end && touches(writePath(w), path))) continue;
+    if (judgeMerged(objects, path, deeper) === RAW) holds = RAW;
+  }
   if (indirect?.cleaned || indirect?.writes.some((w) => touches(w.path, path) && judge(w.value, path.slice(w.path.length), deeper) < SAME)) holds = UNKNOWN;
   holds ??= UNKNOWN;
 
@@ -1453,13 +1600,36 @@ const judgeBehind = (call: AstNode, path: Path, s: Search): Holds => {
 const judgeWritten = (raw: AstNode, s: Search): Holds => {
   const n = unwrap(raw)!;
   const any = (values: Holds[]): Holds => (values.includes(RAW) ? RAW : UNKNOWN);
+  if (s.hops <= 0 || s.state.steps-- <= 0) {
+    s.state.cut = true;
+    return UNKNOWN;
+  }
   if (n.type === "ObjectExpression") return any((n.properties as AstNode[]).map((p) => judgeWritten(p.type === "Property" ? p.value : p.argument, s)));
   if (n.type === "ArrayExpression") return any((n.elements as (AstNode | null)[]).map((e) => (e ? judgeWritten(e.type === "SpreadElement" ? e.argument : e, s) : PLAIN)));
-  const held = n.type === "Identifier" ? constInitializer(s.ctx.scope.resolveIdentifier(n)) : null;
-  if (held?.type !== "ObjectExpression") return judge(n, [], s);
+  if (n.type === "ConditionalExpression") return any([judgeWritten(n.consequent, s), judgeWritten(n.alternate, s)]);
+  const whole = judge(n, [], s);
+  const binding = n.type === "Identifier" && whole !== RAW ? variableOf(n, s.ctx) : null;
+  if (!binding) return whole;
+  const deeper: Search = { ...s, hops: s.hops - 1 };
+  const passed = s.ctx.args?.get(binding);
+  if (passed) return any(passed.map((v) => judgeWritten(v.node, { ...deeper, ctx: v.ctx })));
   // Field by field, so that one written again later is judged by what it holds then.
-  const names = (held.properties as AstNode[]).map((p) => (p.type === "Property" && !p.computed ? String(p.key?.name ?? p.key?.value) : null));
-  return any(names.map((name) => (name === null ? UNKNOWN : judge(n, [name], s))));
+  const { writes } = reachingWrites(binding, n, s);
+  return any(
+    writes.flatMap((w) => {
+      const [name, ...rest] = writePath(w);
+      // `log[key] = order;`: nothing says that another write takes it out again.
+      if (name === null) return judgeWritten(w, deeper);
+      if (name !== undefined) return judge(n, [name, ...rest], s);
+      if (w.type !== "ObjectExpression") return UNKNOWN;
+      return (w.properties as AstNode[]).map((p) => {
+        const field = p.type === "Property" && !p.computed ? String(p.key?.name ?? p.key?.value) : null;
+        if (field === null) return UNKNOWN;
+        const isKept = unwrap(p.value)?.type === "ObjectExpression" && !writes.some((other) => other !== w && touches(writePath(other), [field]));
+        return isKept ? judgeWritten(p.value, deeper) : judge(n, [field], s);
+      });
+    }),
+  );
 };
 
 /** `String.fromCharCode(parseInt(hex.substr(i, 2), 16))`: any character the caller wants. */
@@ -1470,18 +1640,110 @@ const judgeCharacter = (raw: AstNode, s: Search): Holds => {
   return n.type === "CallExpression" && /^(?:Number|parseInt|Number\.parseInt)$/.test(getCalleeName(n) ?? "") && n.arguments[0] ? judge(n.arguments[0], [], s) : UNKNOWN;
 };
 
+/** What `template.replace("{name}", value)` puts in the place of `{name}`, or what its callback gives for it. */
+const judgeFilledIn = (value: AstNode, s: Search): Holds => {
+  if (!isFunctionLike(value)) return judge(value, [], s);
+  return most((resultsOf(value) ?? []).map((r) => judge(r, [], s)));
+};
+
+/**
+ * `template.replace("{id}", id).replace("{day}", day)`: the template and the values put into
+ * it. Null where nothing but fixed text is put in, which is how a value is cleaned.
+ */
+export const replacementsIn = (raw: AstNode): { template: AstNode; values: AstNode[] } | null => {
+  const values: AstNode[] = [];
+  let at = unwrap(raw);
+  for (let on = at && calledOn(at); at && on && isReplace(at); at = unwrap(on), on = at && calledOn(at)) {
+    const value = at.arguments[1] as AstNode | undefined;
+    if (!isFixedText(value)) values.unshift(...(isFunctionLike(value) ? (resultsOf(value!) ?? []) : [value!]));
+  }
+  return at && values.length > 0 ? { template: at, values } : null;
+};
+
+const MERGES_RE = /^(?:assign|assignIn|extend|extendOwn|_extend|merge|defaults|defaultsDeep|)$/;
+const MERGE_MODULES_RE = /^(?:util|lodash(?:-es)?(?:[./](?:assign|assignin|extend|merge|defaults))?|underscore|extend|node\.extend|just-extend|extend-shallow|deep-extend|deepmerge|object-assign|xtend)$/i;
+
+/**
+ * The objects that `Object.assign({}, a, b)`, `_.merge(a, b)` or `extend(a, b)` put together,
+ * a later one winning over the ones before it. Null for any other call.
+ */
+const mergedObjects = (call: AstNode, ctx: RequestDataContext): AstNode[] | null => {
+  const callee = getCalleeName(call) ?? "";
+  const method = callee.split(".").at(-1)!;
+  if (callee !== "Object.assign") {
+    if (!MERGES_RE.test(method) && callee.includes(".")) return null;
+    const from = importedName(unwrapChain(call.callee), ctx.scope);
+    const isGlobal = /^(?:_|\$|jQuery)\.(?:assign|extend|merge|defaults)$/.test(callee) && variableOf(unwrapChain(call.callee)!.object, ctx) === null;
+    if (!isGlobal && !(from && MERGE_MODULES_RE.test(from.module) && MERGES_RE.test(from.name))) return null;
+    if (from?.module === "util" && from.name !== "_extend") return null;
+  }
+  const args = call.arguments as AstNode[];
+  if (args.length === 0 || args.some((a) => a.type === "SpreadElement")) return null;
+  // `extend(true, {}, a)`: merge the objects inside as well.
+  const objects = args[0]!.type === "Literal" ? args.slice(1) : args;
+  return /^defaults/.test(method) ? [...objects].reverse() : objects;
+};
+
+/** Could reading `name` from this object find something? Only an object written out shows that it could not. */
+const mayHold = (raw: AstNode, name: string, s: Search, hops = 4): boolean => {
+  const n = unwrap(raw)!;
+  if (hops === 0) return true;
+  const next = (x: AstNode): boolean => mayHold(x, name, s, hops - 1);
+  switch (n.type) {
+    case "ObjectExpression":
+      return (n.properties as AstNode[]).some((p) => (p.type === "SpreadElement" ? next(p.argument) : p.computed || String(p.key?.name ?? p.key?.value) === name));
+    case "ConditionalExpression":
+      return next(n.consequent) || next(n.alternate);
+    case "LogicalExpression":
+      return n.operator === "&&" ? next(n.right) : next(n.left) || next(n.right);
+    case "Identifier": {
+      const binding = variableOf(n, s.ctx);
+      const { writes } = binding && binding.kind !== "param" ? reachingWrites(binding, n, s) : { writes: [] };
+      // `result = extend(data, result)`: what it held before this write.
+      const own = writes.filter((w) => !isWithin(n, w));
+      return own.length === 0 || own.some((w) => (writePath(w).length === 0 ? next(w) : touches(writePath(w), [name])));
+    }
+    default:
+      return n.type !== "Literal";
+  }
+};
+
+/** A field of several objects put into one: the last that has it gives it. All of it is the caller's only when every part is. */
+const judgeMerged = (objects: AstNode[], path: Path, s: Search): Holds => {
+  const name = path[0];
+  if (name === null) return most(objects.map((o) => judge(o, path, s)));
+  if (name === undefined) {
+    const parts = objects.filter((o) => unwrap(o)?.type !== "ObjectExpression" || unwrap(o)!.properties.length > 0).map((o) => judge(o, path, s));
+    return parts.length > 0 && parts.every((h) => h >= SAME) ? most(parts) : UNKNOWN;
+  }
+  let holds: Holds = PLAIN;
+  for (const o of [...objects].reverse()) {
+    if (!mayHold(o, name, s)) continue;
+    const found = judge(o, path, s);
+    if (found !== SAME) return found;
+    holds = SAME;
+  }
+  return holds;
+};
+
 const judgeCall = (n: AstNode, path: Path, s: Search): Holds => {
   const args = n.arguments as AstNode[];
   const name = getCalleeName(n) ?? "";
   if (DECODERS.has(name)) return args[0] ? judge(args[0], [], s) : UNKNOWN;
   if (name === "JSON.stringify") return args[0] ? judgeWritten(args[0], s) : UNKNOWN;
   if (name === "String.fromCharCode") return most(args.map((a) => judgeCharacter(a, s)));
+  const merged = mergedObjects(n, s.ctx);
+  if (merged) return judgeMerged(merged, path, s);
   const method = getMethodName(n);
   const on = calledOn(n);
   if (!method || !on) return judgeBehind(n, path, s);
+  if (name === "Object.values" && args[0]) return judge(args[0], [null, ...path.slice(1)], s);
+  // `for (const [key, value] of Object.entries(data))`
+  if (name === "Object.entries" && args[0]) return path[1] === "1" ? judge(args[0], [null, ...path.slice(2)], s) : UNKNOWN;
   if (CALLER_METHODS.has(method) && isRequestObject(on, s.ctx)) return RAW;
   if (SAME_TEXT_METHODS.has(method)) return judge(on, [], s);
   if (method === "filter") return letsAnyTextPass(args[0], s.ctx, s.writesTo) ? judge(on, path, s) : UNKNOWN;
+  if (isReplace(n) && !isFixedText(args[1]) && !s.state.isHere && judgeFilledIn(args[1]!, s) === RAW) return RAW;
   if (isReplace(n)) return leavesTextOpen(n) || (s.state.weak && doublesQuotes(n) && args[1]!.value === "''" && !escapesBackslashes(n)) ? judge(on, [], s) : UNKNOWN;
   if (PARSES.has(method) && args[0]) return judgeParsed(n, on, path, s);
   // `ids.map((id) => `'${id}'`)`: what the callback makes of an element.
@@ -1546,13 +1808,15 @@ const leavesOpen = (fn: AstNode | undefined, ctx: RequestDataContext, s: Search)
 /** A property of an object written out, or of every object spread into it. */
 const judgeObject = (n: AstNode, path: Path, s: Search): Holds => {
   const properties = n.properties as AstNode[];
-  if (path.length === 0) return properties.length === 0 ? PLAIN : UNKNOWN;
+  if (path.length === 0) {
+    if (properties.length === 0) return PLAIN;
+    return properties.every((p) => p.type === "SpreadElement") ? judgeMerged(properties.map((p) => p.argument as AstNode), path, s) : UNKNOWN;
+  }
   const [name, ...rest] = path;
-  if (name === null) return most(properties.map((p) => (p.type === "Property" ? judge(p.value, rest, s) : UNKNOWN)));
+  if (name === null) return most(properties.map((p) => (p.type === "Property" ? judge(p.value, rest, s) : judge(p.argument, path, s))));
   for (const p of [...properties].reverse()) {
     if (p.type === "SpreadElement") {
-      const holds = judge(p.argument, path, s);
-      if (holds !== PLAIN) return holds;
+      if (mayHold(p.argument, name!, s)) return judge(p.argument, path, s);
     } else if (p.computed && typeof p.key?.value !== "string") {
       return UNKNOWN;
     } else if (String(p.key?.name ?? p.key?.value) === name) {
@@ -1631,7 +1895,7 @@ const examinesOpen = (test: AstNode, s: Search): boolean => {
   const isName = (n: AstNode): boolean => n.type === "Identifier" || n.type === "MemberExpression";
   const isOpen = (n: AstNode): boolean => {
     const { root, path } = isName(n) ? memberPath(n) : { root: n, path: [] };
-    const binding = ctx.scope.resolveIdentifier(root);
+    const binding = variableOf(root, ctx);
     return !!binding && state.open.some((o) => o.binding === binding && touches(path, o.path));
   };
   const looksAt = (n: AstNode): boolean => !asksPresence(n) && (isOpen(n) || findDescendant(n, isOpen, isName) !== null);

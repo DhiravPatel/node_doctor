@@ -130,11 +130,13 @@ export const noUnimplementedStub = defineDiagnostic({
         (node.id as AstNode | undefined)?.name ??
         ((node.parent as AstNode | undefined)?.type === "VariableDeclarator"
           ? ((node.parent as AstNode).id as AstNode | undefined)?.name
-          : undefined);
+          : node.parent?.type === "MethodDefinition" || node.parent?.type === "Property"
+            ? node.parent.key?.name
+            : undefined);
 
       ctx.report(
         node,
-        `${typeof name === "string" ? `\`${name}\`` : "This function"} has no body — only a comment saying it was never written. It returns \`undefined\` silently: nothing throws, nothing logs, and the caller gets a value that is falsy now and \`NaN\` once it reaches arithmetic. Implement it, or \`throw\` so the gap fails on the first call instead of three layers away.`,
+        `${typeof name === "string" ? `\`${name}\`` : "This function"} has no body — only a comment saying it was never written. It returns \`undefined\` silently: no error and no log, so the caller goes on as if the work were done. Implement it, or \`throw\` so the gap fails on the first call instead of three layers away.`,
       );
     };
 

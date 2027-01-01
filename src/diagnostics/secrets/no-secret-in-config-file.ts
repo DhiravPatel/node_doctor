@@ -1,5 +1,5 @@
 import { defineTextDiagnostic } from "../../core/text-scan.ts";
-import { PROVIDER_KEY_INLINE_RE, PEM_PRIVATE_KEY_RE, META_TOKEN_RE, connectionUrlWithPassword } from "../../core/secret-patterns.ts";
+import { PROVIDER_KEY_INLINE_RE, PEM_PRIVATE_KEY_RE, META_TOKEN_RE, isLoneAwsKeyId, connectionUrlWithPassword } from "../../core/secret-patterns.ts";
 
 /**
  * A recognizable provider key or private key hardcoded in a config, CI, or IaC
@@ -21,7 +21,8 @@ import { PROVIDER_KEY_INLINE_RE, PEM_PRIVATE_KEY_RE, META_TOKEN_RE, connectionUr
  *    Supabase's `anon` role, which ships to browsers, nor the jwt.io sample. Whether it
  *    has expired is not asked, because the answer would change from one day to the next;
  *  - a connection URL needs a password that looks real and a host others can reach.
- * They are not looked for in tests, samples or API descriptions, and a data export with
+ * In a test an AWS key id counts only when a secret key stands in the same file: the id
+ * alone opens nothing. The other three are not looked for in tests, samples or API descriptions, and a data export with
  * hundreds of rows is reported once: the file is what has to go.
  */
 /** A PEM block in a test fixture is a key made for the test. A provider key there may be live. */
@@ -67,7 +68,7 @@ const committedJwt = (line: string): number => {
   for (const m of line.matchAll(JWT_FIELD_RE)) {
     if (!/(?:token|secret)$/i.test(m[1]!) || OPEN_KEY_RE.test(m[1]!)) continue;
     const claims = jwtPayload(m[2]!);
-    if (claims && claims.role !== "anon" && !isShortLived(claims) && String(claims.sub) !== "1234567890") return line.indexOf("eyJ", m.index);
+    if (claims && Object.keys(claims).length > 0 && claims.role !== "anon" && !isShortLived(claims) && String(claims.sub) !== "1234567890") return line.indexOf("eyJ", m.index);
   }
   return -1;
 };
@@ -140,7 +141,8 @@ export const noSecretInConfigFile = defineTextDiagnostic({
       // A presigned URL carries the access key ID in `X-Amz-Credential=`. The ID
       // identifies the key and is public by design; the secret never appears there.
       const m = [...line.matchAll(PROVIDER_KEY_ALL)].find(
-        (hit) => !(isFirebaseClient && hit[0].includes("AIza")) && !/Credential(?:=|%3D)$/i.test(line.slice(Math.max(0, hit.index - 20), hit.index)),
+        (hit) =>
+          !(isTest && isLoneAwsKeyId(hit[0], content)) && !(isFirebaseClient && hit[0].includes("AIza")) && !/Credential(?:=|%3D)$/i.test(line.slice(Math.max(0, hit.index - 20), hit.index)),
       );
       if (m) {
         ctx.report({

@@ -9,10 +9,14 @@
  * a `timeout` event, and the request stays open until somebody destroys it.
  */
 
+import { existsSync, readdirSync } from "node:fs";
+import type { Dirent } from "node:fs";
+import { dirname, join } from "node:path";
 import type { ModuleFacts, ProjectGraph } from "./graph.ts";
 import type { Binding, ScopeResolver } from "./scope.ts";
 import type { AstNode } from "./types.ts";
 import { findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, staticMemberPath, unwrapChain } from "./ast.ts";
+import { readSettingsFile } from "./safe-fs.ts";
 import { requiredPath } from "./value-resolver.ts";
 import { collectDescendants } from "./walk.ts";
 
@@ -256,6 +260,159 @@ export const axiosLimitsOf = (graph: Pick<ProjectGraph, "modules">): ProjectLimi
   }
   projectLimits.set(graph, limits);
   return limits;
+};
+
+/*
+ * The other packages of a workspace that run in the same process as this one.
+ *
+ * A scan of one package holds only its own files, and a default set in a package it
+ * depends on is in force all the same. Read from disk rather than from the graph, so a
+ * scan of a few changed files gets the same answer as a scan of everything.
+ */
+
+interface Manifest {
+  dir: string;
+  name: string;
+  /** What is installed with it. `devDependencies` never run in production. */
+  dependencies: ReadonlySet<string>;
+  isWorkspaceRoot: boolean;
+}
+
+const SKIPPED_DIR_RE = /^(?:\..*|node_modules|dist|build|out|coverage|tests?|__tests__|__mocks__|e2e|fixtures?)$/;
+const SOURCE_RE = /\.[cm]?[jt]s$/;
+const TEST_FILE_RE = /\.(?:test|spec|d)\.[cm]?[jt]s$/;
+/** `packages/@scope/name` is three folders down, and nobody nests them much deeper. */
+const PACKAGE_DEPTH = 4;
+const MAX_FILES = 5_000;
+
+const readManifest = (dir: string): Manifest | null => {
+  const text = readSettingsFile(join(dir, "package.json"));
+  if (text === null) return null;
+  try {
+    const json = JSON.parse(text) as Record<string, unknown>;
+    return {
+      dir,
+      name: String(json.name ?? ""),
+      dependencies: new Set(Object.keys((json.dependencies as object | undefined) ?? {})),
+      isWorkspaceRoot: json.workspaces !== undefined || existsSync(join(dir, "pnpm-workspace.yaml")),
+    };
+  } catch {
+    return null;
+  }
+};
+
+const entriesOf = (dir: string): Dirent[] => {
+  try {
+    return readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return [];
+  }
+};
+
+/** The folder of the nearest `package.json` above a file. */
+const packageDirOf = (filePath: string): string | null => {
+  for (let dir = dirname(filePath); ; dir = dirname(dir)) {
+    if (existsSync(join(dir, "package.json"))) return dir;
+    if (dirname(dir) === dir) return null;
+  }
+};
+
+/** The package a file is in, and the workspace around it. */
+const placeOf = (filePath: string): { own: Manifest; root: string } | null => {
+  let own: Manifest | null = null;
+  for (let dir = dirname(filePath); ; dir = dirname(dir)) {
+    const manifest = readManifest(dir);
+    own ??= manifest;
+    if (own && manifest?.isWorkspaceRoot) return { own, root: dir };
+    if (existsSync(join(dir, ".git")) || dirname(dir) === dir) return null;
+  }
+};
+
+const packagesIn = (root: string): Map<string, Manifest> => {
+  const found = new Map<string, Manifest>();
+  const visit = (dir: string, depth: number): void => {
+    for (const entry of entriesOf(dir)) {
+      if (!entry.isDirectory() || SKIPPED_DIR_RE.test(entry.name)) continue;
+      const child = join(dir, entry.name);
+      const manifest = readManifest(child);
+      if (manifest?.name) found.set(manifest.name, manifest);
+      else if (depth < PACKAGE_DEPTH) visit(child, depth + 1);
+    }
+  };
+  visit(root, 1);
+  return found;
+};
+
+const someSource = (root: string, test: (text: string) => boolean): boolean => {
+  const dirs = [root];
+  let read = 0;
+  for (let dir = dirs.pop(); dir !== undefined; dir = dirs.pop()) {
+    for (const entry of entriesOf(dir)) {
+      if (entry.isDirectory()) {
+        if (!SKIPPED_DIR_RE.test(entry.name)) dirs.push(join(dir, entry.name));
+      } else if (entry.isFile() && SOURCE_RE.test(entry.name) && !TEST_FILE_RE.test(entry.name)) {
+        if (++read > MAX_FILES) return false;
+        if (test(readSettingsFile(join(dir, entry.name)) ?? "")) return true;
+      }
+    }
+  }
+  return false;
+};
+
+/**
+ * Does a workspace package that runs together with this file's package have a source file
+ * that passes the test? That is one it depends on, directly or through another one. A
+ * plugin lists its host under `devDependencies`, so what its host loads counts as well,
+ * provided every package that depends on the plugin loads it. Only packages that depend on
+ * `library` themselves are read: no other can configure it.
+ */
+const someSiblingSource = (filePath: string, library: string, test: (text: string) => boolean): boolean => {
+  const place = placeOf(filePath);
+  if (!place || place.own.dir === place.root || place.own.dependencies.size === 0) return false;
+  const { own } = place;
+  const packages = packagesIn(place.root);
+  const answers = new Map<Manifest, boolean>();
+  const passes = (manifest: Manifest): boolean => {
+    let answer = answers.get(manifest);
+    if (answer === undefined) answers.set(manifest, (answer = manifest.dependencies.has(library) && someSource(manifest.dir, test)));
+    return answer;
+  };
+  const isLoadedWith = (start: Manifest): boolean => {
+    const reached = new Set<Manifest>([start]);
+    for (const manifest of reached) {
+      if (manifest.dir !== own.dir && passes(manifest)) return true;
+      for (const name of manifest.dependencies) {
+        const sibling = packages.get(name);
+        if (sibling) reached.add(sibling);
+      }
+    }
+    return false;
+  };
+  /** A host may be a plugin itself. Packages that depend on each other in a ring prove nothing. */
+  const isCovered = (manifest: Manifest, seen: ReadonlySet<string>): boolean => {
+    if (seen.has(manifest.name)) return false;
+    if (isLoadedWith(manifest)) return true;
+    const hosts = [...packages.values()].filter((other) => other.dependencies.has(manifest.name));
+    return hosts.length > 0 && hosts.every((host) => isCovered(host, new Set([...seen, manifest.name])));
+  };
+  return isCovered(own, new Set());
+};
+
+/** At the start of a line, so it runs when the file is loaded and not in some function. */
+const SETS_DEFAULT_TIMEOUT_RE = /^axios\.defaults\.timeout\s*=\s*[1-9]/m;
+const siblingDefaults = new WeakMap<Pick<ProjectGraph, "modules">, Map<string, boolean>>();
+
+/** Does another package of the workspace, loaded with this one, set `axios.defaults.timeout`? */
+export const isLimitedBySibling = (filePath: string, graph: Pick<ProjectGraph, "modules">): boolean => {
+  let known = siblingDefaults.get(graph);
+  if (!known) siblingDefaults.set(graph, (known = new Map()));
+  const dir = packageDirOf(filePath) ?? "";
+  let answer = known.get(dir);
+  if (answer === undefined) {
+    answer = someSiblingSource(filePath, "axios", (text) => SETS_DEFAULT_TIMEOUT_RE.test(text));
+    known.set(dir, answer);
+  }
+  return answer;
 };
 
 /** `const api = axios.create(…)`, `this.api = …`, `api = …` in a class: what later code calls the client. */

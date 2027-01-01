@@ -2,7 +2,7 @@
 
 import type { ScopeResolver } from "./scope.ts";
 import type { AstNode } from "./types.ts";
-import { getMethodName, getReceiverName, isFunctionLike } from "./ast.ts";
+import { getCalleeName, getMethodName, getReceiverName, isFunctionLike, unwrapChain } from "./ast.ts";
 import { DB_RECEIVER_HINTS } from "./signals.ts";
 
 /** Segment-aware: a short hint (`db`, `em`) must be a whole segment, a longer one may be part of it. */
@@ -26,6 +26,13 @@ const typeName = (type: AstNode | null | undefined): string => {
   return type?.type === "TSTypeReference" ? typeName(type.typeName) : "";
 };
 
+/** The name of what a call is made on. `this.getManager().transaction(…)` is called on what `getManager` gives: a `manager`. */
+const receiverOrGetter = (call: AstNode): string | null => {
+  const on = unwrapChain((unwrapChain(call.callee as AstNode)?.object as AstNode | undefined) ?? null);
+  if (on?.type !== "CallExpression") return getReceiverName(call);
+  return /^get([A-Z]\w*)$/.exec(getMethodName(on) ?? getCalleeName(on) ?? "")?.[1] ?? null;
+};
+
 /**
  * `db.$transaction(async (tx) => …)`, `sql.begin(async (tx) => …)`, `(tx: Prisma.TransactionClient) => …`:
  * is this name the connection of a transaction? It may be called anything.
@@ -39,7 +46,7 @@ export const isTransactionHandle = (id: AstNode | null | undefined, scope: Scope
   const opener = fn?.parent as AstNode | null | undefined;
   if (!isFunctionLike(fn) || fn!.params[0] !== param || opener?.type !== "CallExpression" || !(opener.arguments as AstNode[]).includes(fn!)) return false;
   const method = getMethodName(opener) ?? "";
-  const receiver = getReceiverName(opener);
+  const receiver = receiverOrGetter(opener);
   if (method === "$transaction") return true;
   return OPENS_TRANSACTION.test(method) && receiver !== null && (isDbReceiver(receiver) || /(?:^|\.)(?:\w*sql|\w*manager)$/i.test(receiver));
 };

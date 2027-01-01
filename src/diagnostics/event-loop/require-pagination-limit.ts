@@ -2,7 +2,8 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { constInitializer, destructuredMember } from "../../core/scope.ts";
-import { isBoundedWhere, isOwnersWindow, keyName, resolveFilter, unwrapValue } from "../../core/query-filter.ts";
+import { collectsKeys, isBoundedWhere, isOwnersUnexpired, isOwnersWindow, keyName, namesUniqueRows, resolveFilter, unwrapValue } from "../../core/query-filter.ts";
+import { prismaSchemaFor } from "../../core/prisma-schema.ts";
 import { DB_RECEIVER_HINTS } from "../../core/signals.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -18,6 +19,7 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ const rows = items.findMany();   // non-db receiver → not our concern
  * ✅ const rows = await optionRepository.findMany({ orgId });  // the project's own method
  * ✅ const keys = await prisma.apiKey.findMany({ where: { teamId } });  // one owner's rows
+ * ✅ await prisma.hold.findMany({ where: { userId: { in: ids }, expiresAt: { gt: new Date() } } });
  */
 
 /** Segment-aware db-receiver test — short hints require a whole-segment match. */
@@ -82,6 +84,32 @@ const isOnePerListed = (options: AstNode, where: AstNode | undefined, ctx: Diagn
   return listed?.type === "ObjectExpression" && getObjectProperty(listed, "in") !== null;
 };
 
+/** The public holidays of one country: a standard's list, as the countries themselves are. */
+const isOneCountrysHolidays = (receiver: string, where: AstNode | undefined, ctx: DiagnosticContext): boolean => {
+  const filter = /holiday\w*$/i.test(receiver) ? resolveFilter(where, ctx) : null;
+  const country = filter?.type === "ObjectExpression" ? (filter.properties as AstNode[]).find((p) => /^country(?:_?(?:code|id))?$/i.test(keyName(p) ?? "")) : undefined;
+  return !!country && unwrapValue(country.value as AstNode).type !== "ObjectExpression";
+};
+
+/** `rows.length > 1`, `rows.length !== 1`, `rows.length >= 2`. */
+const isMoreThanOne = (test: AstNode, name: string): boolean => {
+  const length = test.type === "BinaryExpression" ? unwrapChain(test.left as AstNode) : null;
+  const isLength = length?.type === "MemberExpression" && length.property.name === "length" && length.object.name === name;
+  return isLength && ((/^(?:>|!==?)$/.test(test.operator) && test.right.value === 1) || (test.operator === ">=" && test.right.value === 2));
+};
+
+/** `const orgs = await …findMany(…); if (orgs.length > 1) throw …`: the code goes on with one row, and says so. */
+const expectsOneRow = (call: AstNode): boolean => {
+  const made = call.parent?.type === "AwaitExpression" ? call.parent.parent : null;
+  const block = made?.type === "VariableDeclarator" && made.id.type === "Identifier" ? made.parent?.parent : null;
+  if (block?.type !== "BlockStatement") return false;
+  return (block.body as AstNode[]).some((s) => {
+    if (s.type !== "IfStatement" || s.start < call.end || !isMoreThanOne(s.test as AstNode, made!.id.name)) return false;
+    const last = s.consequent.type === "BlockStatement" ? (s.consequent.body as AstNode[]).at(-1) : (s.consequent as AstNode);
+    return last?.type === "ReturnStatement" || last?.type === "ThrowStatement";
+  });
+};
+
 /** What each `return` of a function gives back, or null when one gives nothing. */
 const returnedBy = (fn: AstNode): AstNode[] | null => {
   if (fn.body?.type !== "BlockStatement") return fn.body ? [fn.body as AstNode] : null;
@@ -98,9 +126,13 @@ export const requirePaginationLimit = defineDiagnostic({
   requires: ["prisma"],
   recommendation:
     "Always pass a `take` (or SQL `LIMIT`) and paginate with a cursor/offset. An unbounded `findMany` grows with the table and eventually drains the pool, the heap, and the event loop.",
+  // A filter that names every column of a unique key, which only the schema says.
   // `const where = await this.filterFor(userId)`: bounded when everything that helper returns is.
   refute: (node, { module, graph }) => {
     const raw = getObjectProperty((node.arguments as AstNode[])[0]!, "where")?.value as AstNode | undefined;
+    const table = (getReceiverName(node) ?? "").split(".").pop();
+    const model = raw && prismaSchemaFor(module.filePath, graph)?.models.find((m) => m.clientProperty === table);
+    if (model && namesUniqueRows(raw, model.uniqueKeys, module)) return true;
     const id = raw && unwrapValue(raw);
     const binding = id?.type === "Identifier" ? module.scope.resolveIdentifier(id) : null;
     const taken = destructuredMember(binding);
@@ -132,8 +164,8 @@ export const requirePaginationLimit = defineDiagnostic({
       if (findDescendant(arg0, isBoundProp) !== null) return;
       if (isOwnMethod(arg0) || isOwnStaticMethod(node, ctx)) return;
       const where = getObjectProperty(arg0, "where")?.value as AstNode | undefined;
-      if (DEVELOPERS_TABLE_RE.test(receiver) || isOnePerListed(arg0, where, ctx)) return;
-      if (isBoundedWhere(where, node, receiver, ctx) || isOwnersWindow(where, ctx)) return;
+      if (DEVELOPERS_TABLE_RE.test(receiver) || isOnePerListed(arg0, where, ctx) || isOneCountrysHolidays(receiver, where, ctx) || expectsOneRow(node)) return;
+      if (isBoundedWhere(where, node, receiver, ctx) || isOwnersWindow(where, ctx) || isOwnersUnexpired(where, ctx) || collectsKeys(node, arg0, where, ctx)) return;
 
       ctx.report(
         node,

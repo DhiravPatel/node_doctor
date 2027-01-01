@@ -1,6 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { findAncestor, getMethodName, isFunctionLike, staticMemberPath } from "../../core/ast.ts";
+import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import { findAncestor, findEnclosingFunction, getCalleeName, getMethodName, getObjectProperty, isFunctionLike, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { isTransactionHandle } from "../../core/db-receiver.ts";
+import { isModelClass, mayBeWrapper, queryProofOf, receiverOf, rootOf } from "../../core/query-calls.ts";
+import { constInitializer, type Binding } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import { isTestFile } from "../../core/test-file.ts";
 
@@ -80,6 +83,20 @@ import { isTestFile } from "../../core/test-file.ts";
  *     on such a project, so the whole rule disables itself via
  *     `disabledWhen: ["ambient-transaction"]`. None appeared in the corpus, but
  *     the unsoundness is real and silence is the only correct response to it.
+ *
+ * THE SECOND SHAPE: rows deleted and then written again.
+ *
+ *   ❌ await db.delete(roleRights).where(eq(roleRights.roleId, roleId));
+ *      await db.insert(roleRights).values(ids.map((rightId) => ({ roleId, rightId })));
+ *
+ * When the insert fails the old rows are gone for good: a role without rights, a pipeline
+ * without rules. The two are one step when they name the same table and every condition of the
+ * delete comes back, key and value, in the new rows: what is removed is what is being written.
+ * A delete by anything else (`expiresAt: { lt: now }`, `id: { $in: gone }`) is a clean-up.
+ * It reads Prisma, Drizzle, Mongoose models and, once `refute` has seen that the class
+ * queries a database, the project's own `helper.deleteMany(filter)`. Silent when the rows go
+ * through a connection the function was handed, when a transaction was begun before, and
+ * when a `catch` around the two writes to that table, which is how a manual undo looks.
  */
 
 /**
@@ -117,6 +134,68 @@ const SEED_OR_FIXTURE =
 /** Path segments naming a Prisma client, e.g. `prisma`, `prismaClient`, `prismaWrite`. */
 const isPrismaSegment = (segment: string): boolean => /^prisma/i.test(segment);
 
+/** `expression`, `expression.exec()`, `.returning()`, `.where()`: every call of a chain, the last one first. */
+const chainOf = (raw: AstNode | null | undefined): AstNode[] => {
+  const calls: AstNode[] = [];
+  for (let n = unwrapChain(raw); n?.type === "CallExpression"; n = receiverOf(n)) calls.push(n);
+  return calls;
+};
+
+/** A condition of a delete: this column has this value. */
+type Equals = [key: string, value: AstNode];
+
+/** `{ roleId, kind: "x" }` as conditions. Null when one of them is more than an equality. */
+const equalitiesIn = (filter: AstNode | null | undefined): Equals[] | null => {
+  if (filter?.type !== "ObjectExpression") return null;
+  const found: Equals[] = [];
+  for (const p of filter.properties as AstNode[]) {
+    const value = unwrapChain(p.value as AstNode | undefined);
+    if (p.type !== "Property" || p.computed || !value || value.type === "ObjectExpression") return null;
+    found.push([String(p.key.name ?? p.key.value), value]);
+  }
+  return found;
+};
+
+/** Drizzle's `eq(t.roleId, roleId)`, and several of them in `and(…)`. */
+const drizzleEqualities = (condition: AstNode | null | undefined): Equals[] | null => {
+  if (condition?.type !== "CallExpression") return null;
+  const args = condition.arguments as AstNode[];
+  const name = getCalleeName(condition);
+  if (name === "eq" && args.length === 2 && args[0]!.type === "MemberExpression") return [[getMethodName(args[0]!) ?? "", args[1]!]];
+  if (name !== "and") return null;
+  const parts = args.map(drizzleEqualities);
+  return parts.every((part) => part !== null) ? parts.flat() : null;
+};
+
+type Store = "prisma" | "drizzle" | "mongo";
+
+/** One step of a replacement: what it writes to, and the filter or the rows. */
+interface Step {
+  call: AstNode;
+  store: Store;
+  /** The same text for the same table in one file. */
+  table: string;
+  filter?: Equals[];
+  rows?: AstNode;
+}
+
+const PRISMA_INSERTS = new Set(["create", "createMany", "createManyAndReturn"]);
+const MONGO_INSERTS = new Set(["create", "insertMany", "insertOne"]);
+const MONGO_DELETES = new Set(["deleteMany", "deleteOne"]);
+const DELETES = new Set(["delete", ...MONGO_DELETES]);
+
+const HOW_TO_JOIN: Record<Store, string> = {
+  prisma: "Run both in `prisma.$transaction(async (tx) => { … })`, on `tx`.",
+  drizzle: "Run both in `db.transaction(async (tx) => { … })`, on `tx`.",
+  mongo: "Run both in `session.withTransaction(…)` and give each `{ session }`, or, where no unique index forbids it, insert the new rows first and delete the old ones by their ids afterwards.",
+};
+
+/** `withTransaction(…)`, `runInTransaction(…)`, `sql.begin(…)`, `withTx(…)`. */
+const RUNS_IN_TRANSACTION = /transaction|^begin$|tx$/i;
+/** `connection.beginTransaction()`, `const trx = await knex.transaction()`, `client.query("BEGIN")`. */
+const BEGINS_TRANSACTION = /^(?:start|begin)(?:Transaction|Session)$|^transaction$|^begin$/;
+const BEGIN_STATEMENT = /^\s*(?:BEGIN|START TRANSACTION)\b/i;
+
 export const noUntransactedDependentWrites = defineDiagnostic({
   id: "no-untransacted-dependent-writes",
   title: "Dependent writes with no transaction, so a failure leaves half of it committed",
@@ -124,10 +203,16 @@ export const noUntransactedDependentWrites = defineDiagnostic({
   category: "Reliability",
   confidence: "high",
   tags: ["database", "transaction", "data-integrity", "prisma"],
-  requires: ["prisma"],
+  requiresAny: ["prisma", "drizzle", "mongoose"],
   disabledWhen: ["ambient-transaction"],
   recommendation:
-    "Wrap both writes in `prisma.$transaction(async (tx) => { … })` and issue them on `tx`. Outside a transaction each statement commits on its own, so if the second write fails the first is already durable and nothing undoes it — leaving a record the rest of the system believes cannot exist (a parent with no child, a balance moved with no ledger row). Nothing errors at the time; it surfaces later, far from the cause.",
+    "Wrap both writes in `prisma.$transaction(async (tx) => { … })` and issue them on `tx`. Outside a transaction each statement commits on its own, so if the second write fails the first is already durable and nothing undoes it — leaving a record the rest of the system believes cannot exist (a parent with no child, a balance moved with no ledger row). Nothing errors at the time; it surfaces later, far from the cause. The same goes for rows that are deleted and then inserted again: if the insert fails, the old rows are gone.",
+  // A helper's `deleteMany` counts only when its class writes to a database.
+  refute: (node, { module, graph, settles }) => {
+    const on = receiverOf(node);
+    if (!DELETES.has(getMethodName(node) ?? "") || on?.type !== "Identifier" || isModelClass(on, module) || drizzleImport(module.program)) return false;
+    return queryProofOf(graph, settles).wrapperOf(node, module)?.writes !== true;
+  },
   create: (ctx) => {
     let inert: boolean | null = null;
 
@@ -232,6 +317,9 @@ export const noUntransactedDependentWrites = defineDiagnostic({
         inert = isTestFile(ctx.program, ctx.normalizedFilePath) || SEED_OR_FIXTURE.test(ctx.normalizedFilePath);
         if (inert) return;
 
+        reportReplacements(ctx, provesPrisma, (call) => insideTransactionCallback(call) || passesTransactionOption(call));
+        if (!ctx.hasCapability("prisma")) return;
+
         for (const fn of [root, ...collectDescendants(root, isFunctionLike)]) {
           const body = (fn.type === "Program" ? fn : (fn.body as AstNode | undefined)) as AstNode | undefined;
           if (!body) continue;
@@ -324,3 +412,131 @@ export const noUntransactedDependentWrites = defineDiagnostic({
     };
   },
 });
+
+const drizzleImport = (program: AstNode): boolean =>
+  (program.body as AstNode[]).some((n) => n.type === "ImportDeclaration" && /^drizzle-orm(?:\/|$)/.test(String(n.source?.value)));
+
+/** Reports each delete whose rows the same function then writes again. */
+function reportReplacements(ctx: DiagnosticContext, provesPrisma: (segments: string[], at: AstNode) => boolean, inTransaction: (call: AstNode) => boolean): void {
+  if (!/\.delete(?:Many|One)?\b/.test(ctx.sourceText)) return;
+  const usesDrizzle = drizzleImport(ctx.program);
+  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s+/g, "");
+
+  const bindingOf = (n: AstNode | null): Binding | null => (n?.type === "Identifier" ? ctx.scope.resolveIdentifier(n) : null);
+
+  /** The name alone would mix up two `helper`s in two functions. */
+  const nameOf = (object: AstNode): string => `${bindingOf(rootOf(object))?.declNode.start ?? ""}:${textOf(object)}`;
+
+  /** A connection that was passed in may belong to a transaction of the caller. */
+  const isHandedIn = (object: AstNode | null): boolean => {
+    const root = rootOf(object);
+    if (root?.type !== "Identifier") return false;
+    const path = staticMemberPath(object)?.split(".") ?? [];
+    if (path.some((s) => TRANSACTION_HANDLES.has(s)) || isTransactionHandle(root, ctx.scope)) return true;
+    return ctx.scope.resolveIdentifier(root)?.kind === "param" && !/^(?:ctx|context|app|c|req|request|fastify|server|deps|options|opts)$/.test(root.name);
+  };
+
+  /** Reads `await prisma.role.deleteMany(…)`, `await db.insert(t).values(…)`, `await new Rule({ … }).save()`. */
+  const stepOf = (awaited: AstNode, removes: boolean): Step | null => {
+    const chain = chainOf(awaited);
+    const first = chain[chain.length - 1];
+    const method = first && getMethodName(first);
+    if (!first || !method || chain.some((c) => getMethodName(c) === "session" || getMethodName(c) === "onConflictDoUpdate" || getMethodName(c) === "onConflictDoNothing")) return null;
+    const on = receiverOf(first);
+    const args = first.arguments as AstNode[];
+    if (!on || inTransaction(first)) return null;
+    if (on.type === "NewExpression") {
+      // `new Rule({ … }).save()`
+      return !removes && method === "save" && isModelClass(on.callee as AstNode, ctx) ? { call: first, store: "mongo", table: nameOf(on.callee as AstNode), rows: (on.arguments as AstNode[])[0] } : null;
+    }
+    if (isHandedIn(on)) return null;
+    if (usesDrizzle && method === (removes ? "delete" : "insert") && args.length === 1 && chain.length > 1) {
+      const next = (name: string): AstNode | undefined => (chain.find((c) => getMethodName(c) === name)?.arguments as AstNode[] | undefined)?.[0];
+      const step = { call: first, store: "drizzle" as const, table: nameOf(args[0]!) };
+      return removes ? { ...step, filter: drizzleEqualities(next("where")) ?? [] } : { ...step, rows: next("values") };
+    }
+    const segments = staticMemberPath(on)?.split(".") ?? [];
+    if (segments.length > 1 && provesPrisma(segments, first)) {
+      if (!(removes ? DELETES : PRISMA_INSERTS).has(method)) return null;
+      const given = (key: string): AstNode | undefined => (args[0]?.type === "ObjectExpression" ? (getObjectProperty(args[0], key)?.value as AstNode | undefined) : undefined);
+      const step = { call: first, store: "prisma" as const, table: nameOf(on) };
+      return removes ? { ...step, filter: equalitiesIn(given("where")) ?? [] } : { ...step, rows: given("data") };
+    }
+    if (on.type !== "Identifier" || !(isModelClass(on, ctx) || mayBeWrapper(first, ctx))) return null;
+    if (!(removes ? MONGO_DELETES : MONGO_INSERTS).has(method)) return null;
+    const step = { call: first, store: "mongo" as const, table: nameOf(on) };
+    return removes ? { ...step, filter: equalitiesIn(args[0]) ?? [] } : { ...step, rows: args[0] };
+  };
+
+  const isSameValue = (a: AstNode, b: AstNode | null | undefined): boolean => {
+    if (!b || textOf(a) !== textOf(b)) return false;
+    const [x, y] = [rootOf(a), rootOf(b)];
+    return x?.type !== "Identifier" || bindingOf(x) === bindingOf(y);
+  };
+
+  /** The object literals these rows are made of, through `const rows = …` and `rows.push({ … })`. */
+  const literalsOf = (rows: AstNode, fn: AstNode, hops: number): AstNode[] => {
+    const own = collectDescendants(rows, (n) => n.type === "ObjectExpression", () => false, true);
+    if (rows.type !== "Identifier" || hops === 0) return own;
+    const binding = ctx.scope.resolveIdentifier(rows);
+    const pushed = collectDescendants(fn.body as AstNode, (n) => n.type === "CallExpression" && getMethodName(n) === "push" && receiverOf(n)?.type === "Identifier" && ctx.scope.resolveIdentifier(receiverOf(n)!) === binding);
+    return [constInitializer(binding), ...pushed.flatMap((p) => p.arguments as AstNode[])].flatMap((value) => (value ? literalsOf(value, fn, hops - 1) : []));
+  };
+
+  const bringsBack = (filter: Equals[], rows: AstNode, fn: AstNode): boolean =>
+    literalsOf(rows, fn, 2).some((row) => filter.every(([key, value]) => isSameValue(value, unwrapChain(getObjectProperty(row, key)?.value as AstNode | undefined))));
+
+  /** What runs after this statement, in its block and in the blocks of the `if`s around it. */
+  const after = (statement: AstNode): AstNode[] => {
+    const later: AstNode[] = [];
+    for (let at = statement; at.parent; at = at.parent as AstNode) {
+      const around = at.parent as AstNode;
+      if (around.type === "IfStatement") continue;
+      if (around.type !== "BlockStatement") break;
+      for (const next of (around.body as AstNode[]).slice((around.body as AstNode[]).indexOf(at) + 1)) {
+        later.push(next);
+        if (/^(?:Return|Throw|Break|Continue)Statement$/.test(next.type)) return later;
+      }
+    }
+    return later;
+  };
+
+  const hasBegun = (fn: AstNode, before: AstNode): boolean =>
+    findDescendant(fn.body as AstNode, (n) => {
+      if (n.type !== "CallExpression" || n.start >= before.start) return false;
+      const text = (n.arguments as AstNode[])[0];
+      return BEGINS_TRANSACTION.test(getMethodName(n) ?? "") || BEGIN_STATEMENT.test(String(text?.type === "Literal" ? text.value : ""));
+    }) !== null;
+
+  const runsInTransaction = (n: AstNode): boolean =>
+    findAncestor(n, (a) => a.type === "CallExpression" && !DELETES.has(getMethodName(a) ?? "") && RUNS_IN_TRANSACTION.test(getMethodName(a) ?? getCalleeName(a) ?? "")) !== null;
+
+  /** `catch { await rules.insertMany(old) }`: put back by hand. */
+  const isUndone = (n: AstNode, table: AstNode): boolean => {
+    const attempt = findAncestor(n, (a) => a.type === "TryStatement" && a.handler && n.start < a.block.end);
+    const name = textOf(table);
+    return !!attempt && findDescendant(attempt.handler as AstNode, (x) => x.type === "CallExpression" && textOf(x).includes(name)) !== null;
+  };
+
+  const awaits = collectDescendants(ctx.program, (n) => n.type === "AwaitExpression");
+  for (const awaited of awaits) {
+    const fn = findEnclosingFunction(awaited);
+    const removal = fn && stepOf(awaited.argument as AstNode, true);
+    // At least one condition has to come from this call: `{ kind: "default" }` alone is a fixed list.
+    if (!fn || !removal?.filter?.some(([, value]) => value.type !== "Literal")) continue;
+    const statement = findAncestor(awaited, (n) => /Statement$|^VariableDeclaration$/.test(n.type));
+    const written = statement && after(statement).flatMap((next) => collectDescendants(next, (n) => n.type === "CallExpression", () => false));
+    const insert = written
+      ?.map((call) => (findAncestor(call, (n) => n.type === "AwaitExpression" && n.start > awaited.end) ? stepOf(call, false) : null))
+      .find((step) => step?.rows && step.store === removal.store && step.table === removal.table && bringsBack(removal.filter!, step.rows, fn));
+    if (!insert || runsInTransaction(awaited) || hasBegun(fn, awaited)) continue;
+    const table = removal.store === "drizzle" ? (removal.call.arguments as AstNode[])[0]! : receiverOf(removal.call)!;
+    if (isUndone(awaited, table)) continue;
+    const line = ctx.sourceText.slice(0, insert.call.start).split("\n").length;
+    const keys = removal.filter.map(([key]) => `\`${key}\``).join(" and ");
+    ctx.report(
+      removal.call,
+      `This deletes the rows with this ${keys}, and line ${line} writes their replacements as a separate step, with no transaction around the two. If anything fails in between (a constraint, a lost connection, a restart), the old rows are gone and nothing brings them back; until then, whoever reads finds none. ${HOW_TO_JOIN[removal.store]}`,
+    );
+  }
+}

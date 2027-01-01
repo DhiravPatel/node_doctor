@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import { isOnRequestPath } from "../../core/request-path.ts";
+import { isDesktopApp, isOnRequestPath } from "../../core/request-path.ts";
 import { SYNC_IO_METHODS } from "../../core/signals.ts";
-import { weighSyncCalls } from "../../core/sync-io.ts";
+import { adviceFor, weighSyncCalls } from "../../core/sync-io.ts";
 
 /**
  * A blocking synchronous call (`*Sync`) inside a **helper reachable from a
@@ -19,7 +19,7 @@ import { weighSyncCalls } from "../../core/sync-io.ts";
  * ✅ boot.js:   bootOnly();  // only called at module scope → its readFileSync is fine
  *
  * `existsSync` and its like are weighed as in that rule: only when asked in a loop. A helper that keeps what it read blocks one request, not each,
- * and is silent.
+ * and is silent. So is a helper that reads or writes one file in an Electron app.
  */
 export const noSyncIoReachableFromHandler = defineDiagnostic({
   id: "no-sync-io-reachable-from-handler",
@@ -34,12 +34,16 @@ export const noSyncIoReachableFromHandler = defineDiagnostic({
     Program: () => {
       if (!ctx.graph) return;
       const sites = ctx.graph.reachableSyncIoSites().filter((s) => s.filePath === ctx.filePath);
-      for (const { node, method } of weighSyncCalls(sites, ctx.scope)) {
+      if (sites.length === 0) return;
+      for (const call of weighSyncCalls(sites, ctx.scope, isDesktopApp(ctx.filePath, ctx.graph))) {
+        const { node, method } = call;
         // Inside a handler it is `no-sync-io-in-request-path`'s finding; one line gets one.
         if (SYNC_IO_METHODS.has(method) && isOnRequestPath(node, ctx.requestHandlers)) continue;
+        const advice = adviceFor(call, ctx.scope);
         ctx.report(
           node,
           `\`${method}\` runs synchronously in a helper reachable from a request handler — it blocks the event loop for every concurrent request, just as sync I/O written inside the handler would.`,
+          advice ? { recommendation: advice } : undefined,
         );
       }
     },

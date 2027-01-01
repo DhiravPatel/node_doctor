@@ -9,6 +9,12 @@ import { collectDescendants } from "./walk.ts";
 /** They ask the file system one question, which a local disk answers in microseconds. */
 const ONE_QUESTION = new Set(["existsSync", "accessSync", "statSync", "lstatSync", "fstatSync", "mkdirSync", "unlinkSync", "rmdirSync", "renameSync", "chmodSync", "readlinkSync", "realpathSync"]);
 
+/**
+ * One more line in a log. Measured with 120 B and with 100 KB: 37 and 91 µs, where awaiting
+ * `appendFile` keeps the event loop busy for 101 and 104.
+ */
+const APPENDS = new Set(["appendFileSync"]);
+
 const LOOPS = new Set(["ForStatement", "ForOfStatement", "ForInStatement", "WhileStatement", "DoWhileStatement"]);
 const PER_ELEMENT = new Set(["map", "forEach", "filter", "some", "every", "find", "findIndex", "flatMap", "reduce"]);
 const GROWS = new Set(["push", "unshift", "splice"]);
@@ -129,23 +135,107 @@ const runsOnce = (node: AstNode, scope: ScopeResolver): boolean => {
   return uses.length > 0 && uses.every((use) => use.parent?.type === "CallExpression" && use.parent.callee === use && isKept(use, findEnclosingFunction(use) ?? fn, scope));
 };
 
+/** `"version: 0.0.0"`, or `README_TEXT` from a file of constants: as long as somebody wrote it. */
+const isWrittenText = (raw: AstNode | null | undefined, scope: ScopeResolver): boolean => {
+  if (raw?.type === "Literal") return typeof raw.value === "string";
+  if (raw?.type === "TemplateLiteral") return (raw.expressions as AstNode[]).length === 0;
+  if (raw?.type !== "Identifier") return false;
+  const binding = scope.resolveIdentifier(raw);
+  return binding?.kind === "import" ? /^[A-Z][A-Z0-9_]+$/.test(raw.name) : isWrittenText(constInitializer(binding), scope);
+};
+
+/** `if (!fs.existsSync(LOG)) fs.writeFileSync(LOG, head)`, for a file the module names: only the first time. */
+const isFirstWrite = (call: AstNode, scope: ScopeResolver): boolean => {
+  const path = (call.arguments as AstNode[])[0];
+  const binding = path?.type === "Identifier" ? scope.resolveIdentifier(path) : null;
+  if (binding?.scopeKind !== "module") return false;
+  const asksForIt = (n: AstNode | null | undefined): boolean => {
+    const asked = unwrapChain(n);
+    return asked?.type === "CallExpression" && getMethodName(asked) === "existsSync" && asked.arguments[0]?.type === "Identifier" && scope.resolveIdentifier(asked.arguments[0] as AstNode) === binding;
+  };
+  for (let n = call; n.parent && !isFunctionLike(n.parent); n = n.parent) {
+    const at = n.parent;
+    if (at.type !== "IfStatement") continue;
+    if (at.alternate === n && asksForIt(at.test as AstNode)) return true;
+    if (at.consequent === n && at.test?.type === "UnaryExpression" && at.test.operator === "!" && asksForIt(at.test.argument as AstNode)) return true;
+  }
+  return false;
+};
+
 export interface SyncCall {
   node: AstNode;
   method: string;
 }
 
+/** Is this over before an awaited form would have been started? Then only a loop makes it worth changing. */
+const isQuick = ({ node, method }: SyncCall, scope: ScopeResolver): boolean =>
+  ONE_QUESTION.has(method) || APPENDS.has(method) || (method === "writeFileSync" && (isWrittenText((node.arguments as AstNode[])[1], scope) || isFirstWrite(node, scope)));
+
+/** `process.cwd()`, `import.meta.dirname`, `"utf8"`, `env.get("KEY")`, and a `path.join` of those: the same on every call. */
+const isSameEachTime = (raw: AstNode | null | undefined, scope: ScopeResolver, hops = 3): boolean => {
+  const n = unwrapChain(raw);
+  const same = (x: AstNode | null | undefined): boolean => isSameEachTime(x, scope, hops);
+  switch (n?.type) {
+    case "Literal":
+      return true;
+    case "TemplateLiteral":
+      return (n.expressions as AstNode[]).every(same);
+    case "TSAsExpression":
+    case "TSNonNullExpression":
+      return same(n.expression as AstNode);
+    case "ObjectExpression":
+      return (n.properties as AstNode[]).every((p) => p.type === "Property" && same(p.value as AstNode));
+    case "Identifier": {
+      if (n.name === "__dirname" || n.name === "__filename") return true;
+      const init = constInitializer(scope.resolveIdentifier(n));
+      return init !== null && hops > 0 && isSameEachTime(init, scope, hops - 1);
+    }
+    case "MemberExpression":
+      return !n.computed && /^(?:process\.env\.\w+|import\.meta\.(?:dirname|filename|url))$/.test(textOfMember(n));
+    case "CallExpression":
+      return /^(?:process\.cwd|(?:path\.)?(?:join|resolve)|env\.get|Env\.get)$/.test(textOfMember(unwrapChain(n.callee as AstNode)!)) && (n.arguments as AstNode[]).every(same);
+    default:
+      return false;
+  }
+};
+
+const textOfMember = (n: AstNode): string => {
+  if (n.type === "Identifier") return n.name;
+  if (n.type === "MetaProperty") return "import.meta";
+  return n.type === "MemberExpression" && !n.computed ? `${textOfMember(unwrapChain(n.object as AstNode)!)}.${n.property.name}` : "?";
+};
+
+const SAME_ANSWER = /^(?:readFileSync|scryptSync|pbkdf2Sync|hkdfSync)$/;
+
+/**
+ * The advice for a template read, or a key derived from one secret, on every request: the
+ * answer never changes, so the async form would only do the same work again. Null for the rest.
+ */
+export const adviceFor = ({ node, method }: SyncCall, scope: ScopeResolver): string | null =>
+  SAME_ANSWER.test(method) && (node.arguments as AstNode[]).length > 0 && (node.arguments as AstNode[]).every((a) => isSameEachTime(a, scope))
+    ? `Every argument is the same on every call, so the answer is too. Call \`${method}\` once, when the module loads or on first use, and keep what it returns.`
+    : null;
+
 /**
  * Which of a file's synchronous calls to report. Reads, writes and child processes all
- * are. A call that asks one question is only when it is repeated in a loop, and not where
- * a heavier call in the same loop is reported. Asked once it is the cheaper way: measured,
- * `statSync` takes 3 to 5 µs, and awaiting `stat` costs the event loop over 50. Of 88
- * findings read by hand, no single one was worth changing. What is read once and kept is
- * not reported at all.
+ * are. A call that asks one question, appends to a log or writes a text the code holds is
+ * only when it is repeated in a loop, and not where a heavier call in the same loop is
+ * reported. Asked once it is the cheaper way: measured, `statSync` takes 3 to 5 µs, and
+ * awaiting `stat` costs the event loop over 50. Of 88 findings read by hand, no single one
+ * was worth changing. What is read once and kept is not reported at all.
+ *
+ * In a desktop app (`isDesktopApp`) the one person who waits is the one who asked, and the
+ * file is theirs. There only heavy work repeated for a list that can grow is reported.
  */
-export const weighSyncCalls = (all: readonly SyncCall[], scope: ScopeResolver): SyncCall[] => {
+export const weighSyncCalls = (all: readonly SyncCall[], scope: ScopeResolver, onDesktop = false): SyncCall[] => {
   const calls = all.filter((c) => !runsOnce(c.node, scope));
-  const heavyLoops = calls.filter((c) => !ONE_QUESTION.has(c.method)).map((c) => findAncestor(c.node, isLoop)).filter((l): l is AstNode => l !== null);
+  const heavyLoops = calls.filter((c) => !isQuick(c, scope)).map((c) => findAncestor(c.node, isLoop)).filter((l): l is AstNode => l !== null);
   const within = (n: AstNode, loop: AstNode): boolean => n.start >= loop.start && n.end <= loop.end;
-  const repeats = (c: SyncCall): boolean => findAncestor(c.node, (n) => isLoop(n) && !isWrittenOut(walkedList(n), scope)) !== null;
-  return calls.filter((c) => !ONE_QUESTION.has(c.method) || (repeats(c) && !heavyLoops.some((loop) => within(c.node, loop))));
+  const repeats = (c: SyncCall): boolean =>
+    findAncestor(c.node, (n) => {
+      const list = isLoop(n) ? walkedList(n) : null;
+      // `readdirSync(dir).filter(…)` reads the folder once, before the loop.
+      return isLoop(n) && !(list && within(c.node, list)) && !isWrittenOut(list, scope);
+    }) !== null;
+  return calls.filter((c) => (isQuick(c, scope) ? !onDesktop && repeats(c) && !heavyLoops.some((loop) => within(c.node, loop)) : !onDesktop || repeats(c)));
 };

@@ -11,6 +11,7 @@
 
 import type { AstNode, TaintLookup } from "../../core/types.ts";
 import { collectDescendants } from "../../core/walk.ts";
+import { importsMatching } from "../api/context.ts";
 import {
   getCalleeName,
   getMethodName,
@@ -27,6 +28,33 @@ import {
  */
 export const AI_SDK_IMPORT_RE =
   /(?:^openai(?:$|\/)|^@anthropic-ai\/|^@google\/gen|^@google\/generative|^cohere-ai|^@mistralai\/|^groq-sdk|^replicate$|^ollama(?:$|\/)|^ai$|^ai\/|^@ai-sdk\/|^langchain(?:$|\/)|^@langchain\/|^llamaindex|^@modelcontextprotocol\/)/;
+
+/** The same names in the text of a file, which is a quicker question than its list of imports. */
+const NAMES_AI_SDK_RE = /["'](?:openai|@anthropic-ai\/|@google\/gen|cohere-ai|@mistralai\/|groq-sdk|replicate|ollama|ai["'/]|@ai-sdk\/|langchain|@langchain\/|llamaindex|@modelcontextprotocol\/)/;
+const aiFiles = new WeakMap<AstNode, boolean>();
+
+/** Does this file import an AI SDK? Asked of every file, as a project can call a model without one. */
+export const importsAiSdk = (program: AstNode, sourceText: string): boolean => {
+  let known = aiFiles.get(program);
+  if (known === undefined) aiFiles.set(program, (known = NAMES_AI_SDK_RE.test(sourceText) && importsMatching(program, AI_SDK_IMPORT_RE)));
+  return known;
+};
+
+/** Where a chat completion and a Gemini answer keep the text. `#` is an index. */
+const MODEL_TEXT_PATH_RE = /(?:^|\.)(?:choices\.#\.(?:message|delta)\.content|candidates\.#\.content\.parts\.#\.text)$/;
+
+/**
+ * `result.data.choices[0].message.content`: text a model wrote, by the shape of the answer
+ * alone. Nothing else has this shape, so it holds behind a project's own client as well,
+ * where no SDK is imported and no call can be recognised.
+ */
+export const isModelTextShape = (node: AstNode | null | undefined): boolean => {
+  const names: string[] = [];
+  for (let at = unwrapChain(node ?? null); at?.type === "MemberExpression"; at = unwrapChain(at.object as AstNode)) {
+    names.unshift(at.computed ? (typeof at.property?.value === "string" ? at.property.value : "#") : String(at.property?.name));
+  }
+  return MODEL_TEXT_PATH_RE.test(names.join("."));
+};
 
 /** Vercel AI SDK entry points — called bare, always take a single options object. */
 const VERCEL_PROMPT_FNS = new Set([

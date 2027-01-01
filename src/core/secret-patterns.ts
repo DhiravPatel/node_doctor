@@ -150,6 +150,61 @@ export const isReferenceName = (name: string): boolean => {
   return last === "key" && STORED_UNDER_KEY.has(words[words.length - 2]!);
 };
 
+/** `// fake keys for testing`, `// not a real secret`: the author says what the value is. */
+const SAYS_FAKE_RE =
+  /\b(?:fake|dummy|made[- ]up|bogus)\s+(?:[\w-]+\s+){0,2}(?:keys?|secrets?|tokens?|passwords?|credentials?|values?)\b|\b(?:is|are)\s+(?:a\s+)?(?:fake|dummy|made[- ]up|bogus)\b|\bnot\s+(?:a\s+|an\s+)?real\s+(?:[\w-]+\s+)?(?:keys?|secrets?|tokens?|passwords?|credentials?)\b|\bnot\s+(?:really\s+|actually\s+|treated\s+as\s+|considered\s+)?a\s+secret\b/i;
+/** `// replace the dummy key`, `// was a fake key`: the comment is about another value. */
+const ABOUT_ANOTHER_VALUE_RE = /\b(?:replac\w*|instead|swap\w*|was|were|until|before|todo|fixme|never|don'?t|do not|no longer|rather than)\b/i;
+const COMMENT_LINE_RE = /^\s*(?:\/\/|\/\*|\*)/;
+const ONE_ENTRY_LINES = 12;
+
+/**
+ * Does a comment beside the value, or heading the block it is in, say it is no real secret?
+ * The block ends at a blank line or a line that opens or closes a brace, and only a comment
+ * about `keys` in the plural speaks for more than the entry right below it.
+ */
+export const isDeclaredFake = (sourceText: string, offset: number): boolean => {
+  const says = (comment: string): boolean => SAYS_FAKE_RE.test(comment) && !ABOUT_ANOTHER_VALUE_RE.test(comment);
+  const lineStart = sourceText.lastIndexOf("\n", offset - 1) + 1;
+  const lineEnd = sourceText.indexOf("\n", offset);
+  const trailing = /["'`][,;)}\]\s]*(\/\/.*|\/\*.*)$/.exec(sourceText.slice(offset, lineEnd < 0 ? undefined : lineEnd));
+  if (trailing && says(trailing[1]!)) return true;
+
+  const above = sourceText.slice(Math.max(0, lineStart - 2_000), lineStart).split("\n").slice(0, -1);
+  let entries = 0;
+  while (above.length > 0 && entries <= ONE_ENTRY_LINES) {
+    const line = above.pop()!;
+    if (COMMENT_LINE_RE.test(line)) {
+      const comment = [line];
+      while (above.length > 0 && COMMENT_LINE_RE.test(above.at(-1)!)) comment.unshift(above.pop()!);
+      const text = comment.map((part) => part.replace(/^\s*(?:\/\/|\/\*+|\*)\s?/, "")).join(" ");
+      return says(text) && (entries === 0 || /\b(?:keys|secrets|tokens|passwords|credentials|values)\b/i.test(text));
+    }
+    if (/^\s*$|[{}]\s*[,;]?\s*$/.test(line)) return false;
+    // `NAME:` with its value on the next line is still the same entry.
+    if (!/[:=]\s*$/.test(line)) entries++;
+  }
+  return false;
+};
+
+/** A token whose payload is `{}`: it names nobody, so nobody can use it. */
+export const isEmptyJwt = (v: string): boolean => {
+  const payload = /^eyJ[\w-]*\.([\w-]+)\.[\w-]*$/.exec(v)?.[1];
+  return payload !== undefined && /^\{\s*\}$/.test(Buffer.from(payload, "base64url").toString("utf8"));
+};
+
+/** `AKIA…`, `ASIA…`: the public half of an AWS key. */
+const AWS_KEY_ID_RE = /^A(?:KI|SI)A[0-9A-Z]{16}$/;
+const AWS_SECRET_RE = /(?<![A-Za-z0-9+/=])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=])/g;
+
+/**
+ * An AWS key id with no secret key anywhere in the file. The id alone opens nothing, and
+ * tests are full of made-up ones, so it says something only next to its other half.
+ */
+export const isLoneAwsKeyId = (value: string, sourceText: string): boolean =>
+  AWS_KEY_ID_RE.test(value) &&
+  !(sourceText.match(AWS_SECRET_RE) ?? []).some((v) => /[a-z]/.test(v) && /[A-Z]/.test(v) && /[0-9]/.test(v));
+
 /** Markers a hand-written test fixture carries and a generated credential does not. */
 const FIXTURE_MARKER_RE =
   /test|fake|dummy|mock|stub|example|sample|secret|token|passw|key|redact|invalid|wrong|abcd|bcde|wxyz|0123|1234|2345|9876|(.)\1{3}/i;

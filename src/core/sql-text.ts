@@ -8,8 +8,8 @@
 
 import type { AstNode } from "./types.ts";
 import type { Binding } from "./scope.ts";
-import { getCalleeName, getMethodName, getPropertyValue, getReceiverName, isFunctionLike, hasInterpolation, looksCallerControlled, unwrapChain } from "./ast.ts";
-import { doublesQuotes, enclosingFunction, escapesBackslashes, functionInFile, isSameValue, isSettledHere, isValidator, isWholeRequest, passedValues, requestText, sourceOf, unwrap, type PassedValue, type RequestDataContext, type WeakEscape } from "./request-data.ts";
+import { getCalleeName, getMethodName, getPropertyValue, getReceiverName, isFunctionLike, hasInterpolation, looksCallerControlled, REQUEST_ROOTS, unwrapChain } from "./ast.ts";
+import { doublesQuotes, enclosingFunction, escapesBackslashes, functionInFile, isSameValue, isSettledHere, isValidator, isWholeRequest, passedValues, replacementsIn, requestText, sourceOf, unwrap, variableOf, type PassedValue, type RequestDataContext, type WeakEscape } from "./request-data.ts";
 import { calleeSource } from "./import-source.ts";
 import { constInitializer } from "./scope.ts";
 import { childNodes, collectDescendants, walk } from "./walk.ts";
@@ -124,7 +124,7 @@ export const writesTo = (binding: Binding, ctx: Pick<RequestDataContext, "progra
   if (!index) {
     index = new Map();
     const add = (id: AstNode, value: AstNode | null | undefined): void => {
-      const target = ctx.scope.resolveIdentifier(id);
+      const target = variableOf(id, ctx);
       if (target && value) index!.set(target, [...(index!.get(target) ?? []), value]);
     };
     walk(ctx.program, {
@@ -135,6 +135,8 @@ export const writesTo = (binding: Binding, ctx: Pick<RequestDataContext, "progra
           for (const id of collectDescendants(pattern, (x) => x.type === "Identifier", undefined, true)) add(id, marker);
         };
         if (n.type === "VariableDeclarator") {
+          // `for (const { id } of rows)`: the loop is the write, recorded below.
+          if (/^For(?:Of|In)/.test(String(n.parent?.parent?.type)) && n.parent!.parent!.left === n.parent) return;
           if (n.id?.type === "Identifier") add(n.id, n.init);
           else if (n.id?.type === "ObjectPattern") {
             // `{ where }` records the property itself, which names the part taken.
@@ -175,8 +177,10 @@ const functionBehind = (call: AstNode, ctx: RequestDataContext): { fn: AstNode; 
  * buildWhere(filters)` takes only `where`.
  */
 const returnedValues = (raw: AstNode | null | undefined, key: string | null, ctx: RequestDataContext): { values: AstNode[]; ctx: RequestDataContext; topLevel: boolean } | null => {
-  const awaited = raw?.type === "AwaitExpression";
-  const call = awaited ? (raw!.argument as AstNode) : raw;
+  // `const check = await validate(req); const { id } = check;`
+  const made = raw?.type === "Identifier" && key !== null ? constInitializer(ctx.scope.resolveIdentifier(raw)) : raw;
+  const awaited = made?.type === "AwaitExpression";
+  const call = awaited ? (made!.argument as AstNode) : made;
   if (call?.type !== "CallExpression") return null;
   const found = functionBehind(call, ctx);
   if (!found || !found.fn.body || (found.fn.async && !awaited) || found.fn.generator) return null;
@@ -185,11 +189,13 @@ const returnedValues = (raw: AstNode | null | undefined, key: string | null, ctx
     fn.body.type === "BlockStatement"
       ? collectDescendants(fn.body, (n) => n.type === "ReturnStatement", isFunctionLike).map((r) => r.argument)
       : [fn.body];
-  const values = returned.map((r) => {
+  const values = returned.flatMap((r) => {
     const value = r?.type === "ParenthesizedExpression" ? (r.expression as AstNode) : r;
     // A spread could override the property, so it hides what is returned.
-    if (key === null || value?.type !== "ObjectExpression") return key === null ? value : null;
-    return value.properties.some((p: AstNode) => p.type !== "Property") ? null : getPropertyValue(value, key);
+    if (key === null || value?.type !== "ObjectExpression") return [key === null ? value : null];
+    if (value.properties.some((p: AstNode) => p.type !== "Property" || p.computed)) return [null];
+    // `return { ok: false, error }` gives `undefined` for the others.
+    return getPropertyValue(value, key) ?? [];
   });
   return values.length > 0 && values.every((v): v is AstNode => !!v) ? { values, ctx: found.ctx, topLevel: found.topLevel } : null;
 };
@@ -245,7 +251,7 @@ const callsTo = (binding: Binding, ctx: RequestDataContext): AstNode[] | null =>
  * What a private function's parameter is given, by every one of its callers. Null when
  * the function is exported or passed around, or when a caller's arguments are unclear.
  */
-const givenByCallers = (param: Binding, ctx: RequestDataContext): PassedValue[] | null => {
+export const givenByCallers = (param: Binding, ctx: RequestDataContext): PassedValue[] | null => {
   const holder = param.declNode.parent as AstNode;
   const isDefault = holder.type === "AssignmentPattern" && holder.left === param.declNode;
   const slot = isDefault ? holder : param.declNode;
@@ -276,6 +282,30 @@ const isConstantMember = (n: AstNode): boolean =>
   n.object?.type === "Identifier" &&
   /^[A-Z]/.test(n.object.name) &&
   /^[A-Z][A-Z0-9_]*$/.test(String(n.property?.name ?? ""));
+
+/** Letters, digits and the separators of a date. No space: `1 OR 1` is made of words. */
+const SAFE_PATTERN_RE = /^(?:\\[dwb]|\[(?:\\[dw]|\w-\w|\w)+\]|\{\d+(?:,\d*)?\}|\(\?:|[\w^$()|?*+]|[:,-](?![*+?{]))*$/;
+
+/** `m[1]` after `const m = /^(\d{4})-(\d{2})$/.exec(day)`: nothing but what the pattern lets through, and it names harmless characters only. */
+const isPlainMatch = (n: AstNode, ctx: RequestDataContext): boolean => {
+  const held = unwrap(n.object)?.type === "Identifier" ? unwrap(constInitializer(ctx.scope.resolveIdentifier(unwrap(n.object)!))) : null;
+  if (!n.computed || typeof n.property?.value !== "number" || held?.type !== "CallExpression") return false;
+  const method = getMethodName(held);
+  const pattern = method === "exec" ? calleeObject(held) : method === "match" ? held.arguments[0] : null;
+  return typeof pattern?.regex?.pattern === "string" && SAFE_PATTERN_RE.test(pattern.regex.pattern);
+};
+
+/** `MONTHS[i]`, where `MONTHS` is a list or a map written out here. */
+const elementsOf = (n: AstNode, ctx: RequestDataContext): AstNode[] | null => {
+  const binding = n.computed && n.object?.type === "Identifier" ? ctx.scope.resolveIdentifier(n.object) : null;
+  const held = unwrap(constInitializer(binding));
+  if (!held || writesTo(binding!, ctx).length !== 1 || callsGiven(binding!, ctx).length > 0) return null;
+  if (held.type === "ArrayExpression") return held.elements.every(Boolean) ? held.elements : null;
+  return held.type === "ObjectExpression" && held.properties.every((p: AstNode) => p.type === "Property") ? held.properties.map((p: AstNode) => p.value) : null;
+};
+
+/** Of harmless text these make harmless text. */
+const RESHAPES = new Set(["slice", "substring", "substr", "trim", "toString", "toUpperCase", "toLowerCase", "padStart", "padEnd"]);
 
 /**
  * Is this interpolated piece incapable of carrying data into the SQL grammar?
@@ -331,7 +361,8 @@ const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: num
     case "BinaryExpression":
       return n.operator === "+" ? all([n.left, n.right]) : isNumeric(n);
     case "MemberExpression":
-      return isNumeric(n) || isConstantMember(n) || isSettledHere(n, ctx, writesTo);
+      if (isNumeric(n) || isConstantMember(n) || isPlainMatch(n, ctx) || isSettledHere(n, ctx, writesTo)) return true;
+      return hops > 0 && !!elementsOf(n, ctx)?.every((e) => inert(e, ctx, hops - 1, search));
     case "Identifier": {
       if (isSettledHere(n, ctx, writesTo)) return true;
       const binding = hops > 0 ? ctx.scope.resolveIdentifier(n) : null;
@@ -364,10 +395,12 @@ const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: num
     case "CallExpression": {
       // For ClickHouse, doubling the quotes only helps once the backslashes are dealt with.
       if (ctx.backslashEscapes && doublesQuotes(n) && !escapesBackslashes(n)) return inert(calleeObject(n), ctx, hops, search);
-      if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
+      if (isPlaceholderList(n) || (!ctx.isNotSql && isEscapeCall(n)) || isNumeric(n)) return true;
+      if (n.callee?.type === "Identifier" && n.callee.name === "String" && n.arguments.length === 1) return inert(n.arguments[0], ctx, hops, search);
+      if (RESHAPES.has(getMethodName(n) ?? "") && calleeObject(n)) return inert(calleeObject(n), ctx, hops, search) && all(n.arguments);
       if (getMethodName(n) === "join" && calleeObject(n)) return inert(calleeObject(n), ctx, hops, search) && all(n.arguments);
       // `names.map(driver.escape)`
-      if (getMethodName(n) === "map" && ESCAPE_CALL_RE.test(nameOfReference(n.arguments[0]))) return true;
+      if (!ctx.isNotSql && getMethodName(n) === "map" && ESCAPE_CALL_RE.test(nameOfReference(n.arguments[0]))) return true;
       // `cols.map((c) => `${quoteIdent(c.name)} ${quote(c.type)}`)`: the callback decides.
       if (getMethodName(n) === "map" && isFunctionLike(n.arguments[0]) && !n.arguments[0].async) {
         const body = n.arguments[0].body as AstNode;
@@ -438,6 +471,8 @@ const RUNS_SQL_RE = /^(?:all|get|run|each|prepare|exec|execute|unsafe|raw|\w*(?:
 const ONLY_TEXT_RE = /^(?:log|print|debug|trace|format|build|parse|explain|highlight|escape|normali[sz]e|validate|prepareRange)/i;
 /** ClickHouse changes rows with `ALTER TABLE t UPDATE …` and `ALTER TABLE t DELETE WHERE …`. */
 const STATEMENT_RE = /^\s*(?:select\s[\s\S]*\bfrom\b|insert\s+(?:or\s+\w+\s+)?into\s|replace\s+into\s|update\s+\S+[\s\S]*\bset\b|delete\s+from\s|with\s+(?:\w+\s+as\s*\(|[\s\S]*\bselect\s[\s\S]*\bfrom\b)|alter\s+table\s[\s\S]*\b(?:update|delete)\s)/i;
+/** The clauses that stand after a whole `SELECT`. */
+const GOES_ON_AS_SQL_RE = /^\s*(?:limit\b|offset\b|(?:order|group)\s+by\s|union\s+(?:all\s+)?select\b)/i;
 const SQL_OPTION_KEYS = ["query", "sql", "text", "rawQuery"];
 /** Query-builder methods whose text goes into the statement as it is. The plain ones (`where`, `orderBy`) quote a name. */
 const RAW_FRAGMENTS = new Set(["whereRaw", "orWhereRaw", "andWhereRaw", "havingRaw", "orHavingRaw", "orderByRaw", "groupByRaw", "joinRaw", "fromRaw", "selectRaw"]);
@@ -473,7 +508,7 @@ const isCutFrom = (value: AstNode, name: string): boolean => {
  */
 export const textPieces = (raw: AstNode, use: AstNode, ctx: RequestDataContext): AstNode[] => {
   if (raw.type !== "Identifier") return [raw];
-  const binding = ctx.scope.resolveIdentifier(raw);
+  const binding = variableOf(raw, ctx);
   if (!binding || !["const", "let", "var"].includes(binding.kind)) return [];
   let pieces: AstNode[] = [];
   for (const value of writesTo(binding, ctx).filter((w) => w.start < use.start).sort((a, b) => a.start - b.start)) {
@@ -481,7 +516,9 @@ export const textPieces = (raw: AstNode, use: AstNode, ctx: RequestDataContext):
     const write = value.parent as AstNode | undefined;
     const replaces = write?.type === "VariableDeclarator" || (write?.type === "AssignmentExpression" && write.operator === "=");
     // `sql = sql + "…"` extends it.
-    const extendsItself = value.type === "BinaryExpression" && interpolatedParts(value).some((p) => (p.type === "Identifier" && p.name === raw.name) || isCutFrom(p, raw.name));
+    const extendsItself =
+      (value.type === "BinaryExpression" && interpolatedParts(value).some((p) => (p.type === "Identifier" && p.name === raw.name) || isCutFrom(p, raw.name))) ||
+      replacementsIn(value)?.template.name === raw.name;
     if (replaces && !extendsItself && isInside(use, blockOf(value))) pieces = [];
     pieces.push(value);
   }
@@ -503,6 +540,8 @@ export const objectArgument = (arg: AstNode | null | undefined, ctx: Pick<Reques
 interface Text {
   node: AstNode;
   ctx: RequestDataContext;
+  /** It was put into a template, so it is a part of the text though nothing stands around it here. */
+  isPutIn?: boolean;
 }
 
 /** The function behind a call, with its parameters bound to what the call passes. In another file once the project is known. */
@@ -648,6 +687,34 @@ const partJoinedInto = (call: AstNode, name: string, ctx: RequestDataContext, se
 const RUNS_WHOLE_RE = /^(?:query|execute|exec|prepare|run|all|get|each|unsafe|queryRaw|rawQuery)$/;
 const SQL_CLIENT_RE = /^(?:pg|postgres|mysql2?(?:\/promise)?|mariadb|mssql|oracledb|sqlite3?|better-sqlite3|@clickhouse\/client)$/;
 
+/** `pool.query(…)`, where `pool` is a database client made in this file. */
+const runsOnOwnClient = (call: AstNode, ctx: Pick<RequestDataContext, "scope">): boolean => {
+  const client = calleeObject(call);
+  const made = client?.type === "Identifier" ? unwrap(constInitializer(ctx.scope.resolveIdentifier(client))) : null;
+  return (made?.type === "NewExpression" || made?.type === "CallExpression") && SQL_CLIENT_RE.test(calleeSource(made, ctx) ?? "");
+};
+
+/** What a call named like one that runs SQL is given for it: `query(text)`, `run({ sql: text })`. */
+export const statementGivenTo = (call: AstNode, ctx: Pick<RequestDataContext, "program" | "scope">): { text: AstNode; key: string | null } | null => {
+  const name = getMethodName(call) ?? "";
+  const first = unwrap((call.arguments as AstNode[])[0]);
+  if (!first || !RUNS_SQL_RE.test(name) || ONLY_TEXT_RE.test(name)) return null;
+  const object = objectArgument(first, ctx);
+  const key = object ? (SQL_OPTION_KEYS.find((k) => getPropertyValue(object, k)) ?? null) : null;
+  return object ? key === null ? null : { text: getPropertyValue(object, key)!, key } : { text: first, key };
+};
+
+/**
+ * Does this call run its text on an SQL database, as far as one file can show? `query` alone
+ * is also what a search index is asked, so the receiver, the option or the name has to say it.
+ */
+export const isSqlDatabaseCall = (call: AstNode, key: string | null, ctx: RequestDataContext): boolean => {
+  if (key === "sql" || key === "rawQuery" || RAW_SINKS.has(getMethodName(call) ?? "") || runsOnClickHouse(call, ctx)) return true;
+  return runsOnOwnClient(call, ctx) || (RUNS_WHOLE_RE.test(getMethodName(call) ?? "") && SQL_RECEIVER_RE.test(getReceiverName(call) ?? ""));
+};
+/** `db`, `pool` and the names of SQL drivers. `client` and `store` may be anything. */
+const SQL_RECEIVER_RE = /(?:^|\.|_)(?:db|pool|sql|pg|knex|sequelize|\w*(?:postgres|mysql|sqlite|database|dataSource)\w*|queryRunner)$/i;
+
 /**
  * `pool.query(req.body.sql)`. There is no SQL to recognise, so the receiver has to be a
  * database client made in this file: `search.query(req.body.query)` looks the same.
@@ -657,9 +724,7 @@ const wholeStatement = (call: AstNode, ctx: RequestDataContext, seen: ReadonlySe
   // A parameter may hold SQL its caller joined, which is reported where it was joined.
   if (!RUNS_WHOLE_RE.test(getMethodName(call) ?? "")) return null;
   if (!text || ctx.rawParams || seen.has(text) || (text.type !== "MemberExpression" && text.type !== "Identifier")) return null;
-  const client = calleeObject(call);
-  const made = client?.type === "Identifier" ? unwrap(constInitializer(ctx.scope.resolveIdentifier(client))) : null;
-  if ((made?.type !== "NewExpression" && made?.type !== "CallExpression") || !SQL_CLIENT_RE.test(calleeSource(made, ctx) ?? "")) return null;
+  if (!runsOnOwnClient(call, ctx)) return null;
   return requestText(text, ctx, writesTo) ? { node: text, ctx } : null;
 };
 
@@ -675,8 +740,14 @@ const isRawFragment = (call: AstNode, name: string): boolean => {
 };
 
 /** Inside a function that returns SQL, what counts is what was written before the text there, not before the query. */
-const piecesOf = ({ node, ctx }: Text, use: AstNode): Text[] =>
-  textPieces(node, ctx.args ? node : use, ctx).flatMap((piece) => alternatives({ node: piece, ctx }, null));
+const piecesOf = ({ node, ctx, isPutIn }: Text, use: AstNode): Text[] =>
+  textPieces(node, ctx.args ? node : use, ctx).flatMap((piece) => {
+    const filled = replacementsIn(piece);
+    if (!filled) return alternatives({ node: piece, ctx, isPutIn }, null);
+    // `sql = sql.replace("{id}", id)`: what `sql` held is among the pieces already.
+    const isItself = node.type === "Identifier" && node !== piece && filled.template.name === node.name;
+    return [...(isItself ? [] : piecesOf({ node: filled.template, ctx }, use)), ...filled.values.map((value) => ({ node: value, ctx, isPutIn: true }))];
+  });
 
 /** Does the text start as SQL that reads or changes rows? A variable at its very start is read as well. */
 const isStatement = (pieces: Text[], use: AstNode): boolean => {
@@ -686,6 +757,9 @@ const isStatement = (pieces: Text[], use: AstNode): boolean => {
   const first = interpolatedParts(start.node)[0];
   if (!first || first.type !== "Identifier" || first === start.node || start.node.type === "BinaryExpression" && firstOperand(start.node) !== first) return false;
   if (start.node.type === "TemplateLiteral" && String(start.node.quasis[0].value?.cooked ?? "").trim() !== "") return false;
+  // `${base} LIMIT 50 OFFSET 0`: what stands there came from elsewhere, and only SQL goes on like this.
+  const after = start.node.type === "TemplateLiteral" ? start.node.quasis[1].value?.cooked : first.parent?.left === first ? first.parent.right.value : null;
+  if (typeof after === "string" && GOES_ON_AS_SQL_RE.test(after)) return true;
   const opening = piecesOf({ node: first, ctx: start.ctx }, use);
   return STATEMENT_RE.test([...opening, ...pieces].map((p) => staticText(p.node)).join(" "));
 };
@@ -706,9 +780,9 @@ const isListJoin = (n: AstNode): boolean => n.type === "CallExpression" && getMe
  * queries `where` goes into, and that line is where to fix it.
  */
 const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fragments: number, isList = false, asked: Asked = new Map(), isSafe = false): InjectedPart | null => {
-  for (const { node, ctx } of pieces) {
+  for (const { node, ctx, isPutIn } of pieces) {
     // Every element of a list ends up in the text, joined to something or not.
-    if (!isJoined(node) && !isList) continue;
+    if (!isJoined(node) && !isList && !isPutIn) continue;
     for (const part of interpolatedParts(node)) {
       // Two texts built from each other in thirty branches lead to the same parts again and again.
       let clean = asked.get(ctx);
@@ -841,29 +915,40 @@ const echoesCaller = (id: AstNode, ctx: RequestDataContext): boolean => {
   });
 };
 
-const callersBindings = new WeakMap<Binding, boolean>();
+/** What the server put on a request or a context itself: `ctx.user`, `req.session.cart`, `ctx.prisma`. */
+const SERVER_PUT_RE = /^(?:user|session|auth|app|db|prisma|logger|log|env)$/;
+
+const isServerPart = (root: AstNode): boolean => {
+  const by = root.parent as AstNode | undefined;
+  return REQUEST_ROOTS.has(root.name) && by?.type === "MemberExpression" && by.object === root && !by.computed && SERVER_PUT_RE.test(String(by.property?.name));
+};
+
+const callersBindings = { text: new WeakMap<Binding, boolean>(), key: new WeakMap<Binding, boolean>() };
 
 /**
  * Does the caller's data reach this expression other than through the answer of a
  * lookup? Narrower than `looksCallerControlled`, which also marks a record fetched by a
  * request id. Every other call keeps the doubt: `await schema.parseAsync(req.body)` and
  * `await readBody(req)` hand the caller's text on.
+ *
+ * Used as a `key`, harmless characters prove nothing: a list that allows `constructor`
+ * settles what stands in a query and still lets the caller pick that property.
  */
-export const comesFromCaller = (n: AstNode | null | undefined, ctx: RequestDataContext, open: Set<Binding> = new Set()): boolean => {
+export const comesFromCaller = (n: AstNode | null | undefined, ctx: RequestDataContext, use: "text" | "key" = "text", open: Set<Binding> = new Set()): boolean => {
   if (!n || !looksCallerControlled(n, ctx.taintedBindings)) return false;
   const reaches = (id: AstNode): boolean => {
     const binding = ctx.scope.resolveIdentifier(id);
     if (!binding || !["const", "let", "var"].includes(binding.kind)) return true;
     if (open.has(binding)) return false;
-    let known = callersBindings.get(binding);
+    let known = callersBindings[use].get(binding);
     if (known === undefined) {
       const isFirst = open.size === 0;
       open.add(binding);
       // As in the taint pass, only a write to the whole variable marks it.
       const writes = writesTo(binding, ctx).filter((w) => w.parent?.type !== "CallExpression" && !(w.parent?.type === "AssignmentExpression" && w.parent.left.type === "MemberExpression"));
-      known = writes.length === 0 || writes.some((w) => comesFromCaller(sourceOf(w), ctx, open));
+      known = writes.length === 0 || writes.some((w) => comesFromCaller(sourceOf(w), ctx, use, open));
       // Judged on the way to another variable, a "no" may lean on that one.
-      if (isFirst || known) callersBindings.set(binding, known);
+      if (isFirst || known) callersBindings[use].set(binding, known);
     }
     return known;
   };
@@ -871,7 +956,8 @@ export const comesFromCaller = (n: AstNode | null | undefined, ctx: RequestDataC
   while (stack.length > 0) {
     const at = stack.pop()!;
     if ((at !== n && isFunctionLike(at)) || (at.type === "CallExpression" && isLookup(at, ctx))) continue;
-    if (at.type === "Identifier" && ctx.taintedBindings.hasRef(at) && (echoesCaller(at, ctx) || reaches(at))) return true;
+    // `readConfig(id)` with a number made of the request cannot give its text back.
+    if (at.type === "Identifier" && !isServerPart(at) && ctx.taintedBindings.hasRef(at) && (echoesCaller(at, ctx) || reaches(at)) && (use === "key" || !isInert(at, { ...ctx, isNotSql: true }, PROJECT_HOPS))) return true;
     stack.push(...childNodes(at));
   }
   return false;

@@ -591,17 +591,20 @@ const HASHED_BUNDLE_NAME = /[-.](?=[\w-]*(?:\d|[a-z][A-Z]))[\w-]{8,20}\.m?js$/;
 /** Helpers and marks a bundler writes at the top of its output, minified or not. */
 const BUNDLER_HELPERS = /\bvar __(?:create|defProp|getOwnPropDesc|commonJS\w*|esm\w*|toESM)(?:\$\d+)?\s*=|^\/\/#region |\/\* @__PURE__ \*\//m;
 
-const hasMachineLengthLine = (sourceText: string, filePath: string): boolean => {
-  if (sourceText.length < MINIFIED_MIN_BYTES && !HASHED_BUNDLE_NAME.test(filePath)) return false;
+/** How much of the text is on lines of at least this length? */
+const shareOnLongLines = (sourceText: string, length: number): number => {
   let onLongLines = 0;
   for (let start = 0; start < sourceText.length; ) {
     const newline = sourceText.indexOf("\n", start);
     const end = newline === -1 ? sourceText.length : newline;
-    if (end - start >= MINIFIED_LINE_LENGTH) onLongLines += end - start;
+    if (end - start >= length) onLongLines += end - start;
     start = end + 1;
   }
-  return onLongLines >= MACHINE_TEXT_SHARE * sourceText.length;
+  return onLongLines / Math.max(1, sourceText.length);
 };
+
+const hasMachineLengthLine = (sourceText: string, filePath: string): boolean =>
+  (sourceText.length >= MINIFIED_MIN_BYTES || HASHED_BUNDLE_NAME.test(filePath)) && shareOnLongLines(sourceText, MINIFIED_LINE_LENGTH) >= MACHINE_TEXT_SHARE;
 
 /**
  * Compiler or bundler output that is NOT minified.
@@ -625,12 +628,35 @@ const SOURCE_MAP_PROBE_BYTES = 512;
 const hasSourceMapTrailer = (sourceText: string): boolean =>
   SOURCE_MAP_TRAILER.test(sourceText.slice(-SOURCE_MAP_PROBE_BYTES));
 
+/**
+ * A small minified file, by what a minifier does and no person: lines of hundreds of
+ * characters with hardly a space in them. Some wrap their output at 500 characters, so the
+ * lines need not be as long as above, and a plugin is often a few KB.
+ *
+ * Text in quotes is left out of the count: a page of SVG paths or translations has lines as
+ * long, and it is somebody's own file. Measured on 46,832 files of the corpus: code between
+ * the quotes is 0 to 4% spaces in minified files, and 10% or more in the densest written by hand.
+ */
+const SQUEEZED_LINE_LENGTH = 300;
+const SQUEEZED_SPACE_SHARE = 0.06;
+const SQUEEZED_MIN_CODE = 800;
+const QUOTED = /"(?:[^"\\\n]|\\.)*"|'(?:[^'\\\n]|\\.)*'/g;
+
+const isSqueezed = (sourceText: string, filePath: string): boolean => {
+  if (!/\.[cm]?js$/i.test(filePath) || shareOnLongLines(sourceText, SQUEEZED_LINE_LENGTH) < MACHINE_TEXT_SHARE) return false;
+  const code = sourceText.replace(QUOTED, '""');
+  // Several functions: one endless expression is not a library, and the reader should hear of it.
+  if (code.length < SQUEEZED_MIN_CODE || (code.match(/\bfunction\b|=>/g)?.length ?? 0) < 3) return false;
+  return (code.match(/\s/g)?.length ?? 0) <= SQUEEZED_SPACE_SHARE * code.length;
+};
+
 export const looksVendoredLibrary = (sourceText: string, filePath = ""): boolean => {
   const head = sourceText.slice(0, VENDORED_PROBE_BYTES);
   return (
     hasVendorBanner(sourceText, filePath, head) ||
     UMD_PREAMBLES.some((signal) => signal.test(head)) ||
     hasMachineLengthLine(sourceText, filePath) ||
+    isSqueezed(sourceText, filePath) ||
     (HASHED_BUNDLE_NAME.test(filePath) && BUNDLER_HELPERS.test(head)) ||
     hasSourceMapTrailer(sourceText)
   );

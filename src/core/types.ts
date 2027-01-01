@@ -90,7 +90,7 @@ export interface Finding {
   confidence: Confidence;
   /** A corrective hint when a nearby disable comment almost matched (near-miss). */
   suppressionHint?: string;
-  /** The function this is in, when nothing in the project calls it. The finding is then a warning at most. */
+  /** The function that nothing in the project calls: the one this is in, or the first of the chain that leads to it. The finding is then a warning at most. */
   uncalled?: string;
   /**
    * Position-independent identity (diagnostic + message + triggering code),

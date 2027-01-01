@@ -23,12 +23,18 @@ import { findDescendant } from "../../core/walk.ts";
  *     each other after conversion: `x == 0 && x == ""` is true for `false`.
  *   - `typeof x == "Number"`: `typeof` has eight answers, all lower-case text. `"unknown"`
  *     is left alone: old Internet Explorer really gave it. `typeof x !== undefined`,
- *     without the quotes, is one finding per file (one file had it 68 times).
+ *     without the quotes, is one finding per file (one file had it 68 times). Not where
+ *     the test beside it does the work: `typeof x == "object" || typeof x == "array"`,
+ *     `typeof o.x !== undefined && o.x == 1`.
  *   - `a.id === a.id`. Not `a !== a`, the usual test for NaN, and not in a test file,
  *     where comparing a getter with itself is the point.
  *   - `if (!list.indexOf(x)) list.push(x)`: `indexOf` gives -1 for a missing item, which
  *     is truthy. Only with that `push`, because `!url.indexOf("#")` is an old and correct
  *     way to write "starts with" (three times in jQuery alone).
+ *   - `if (id == 3) … else if (id == 3)`: the second branch can never run. Only where
+ *     nothing in the tests between them has an effect.
+ *   - `state.db == undefined;` as a whole statement: the answer is thrown away, and an
+ *     assignment was meant.
  *
  * Measured: 31 findings in 73 projects, none of them right as written.
  *
@@ -410,6 +416,61 @@ export const noConstantCondition = defineDiagnostic({
     /** `typeof x === undefined`, without the quotes. */
     const unquotedTypeofs: AstNode[] = [];
 
+    /** Does another operand of the same `||` or `&&` give the answer this one cannot? */
+    const isCoveredBeside = (node: AstNode, subject: AstNode, typeName: unknown): boolean => {
+      let top = node.parent;
+      if (top?.type !== "LogicalExpression" || !isPlainRead(subject)) return false;
+      const operator = top.operator;
+      while (top!.parent?.type === "LogicalExpression" && top!.parent.operator === operator) top = top!.parent;
+      const key = textOf(subject);
+      const beside = chainOperands(top!).filter((n) => n !== node);
+      // An array is an "object", so asking for both lets arrays in as intended.
+      if (typeof typeName === "string") {
+        return typeName === "array" && operator === "||" && node.operator.startsWith("=") && beside.some((n) => n.type === "BinaryExpression" && n.operator.startsWith("=") && n.left.type === "UnaryExpression" && n.left.operator === "typeof" && textOf(n.left.argument) === key && fixedValue(n.right)?.value === "object");
+      }
+      // A name that may not exist at all would throw in the next test.
+      if (operator !== "&&" || !node.operator.startsWith("!") || (subject.type === "Identifier" && !ctx.scope.resolveIdentifier(subject))) return false;
+      return beside.some((n) => {
+        if (n.start < node.end) return false;
+        const compared = fixedComparison(n, "==");
+        return compared ? compared.key === key && compared.value != null : isPlainRead(n) && textOf(n) === key;
+      });
+    };
+
+    /** `state.db == undefined;`: compared, and the answer dropped. */
+    const checkStatement = (node: AstNode): void => {
+      const test = node.expression as AstNode;
+      if (test?.type !== "BinaryExpression" || !EQUALITY.has(test.operator)) return;
+      const isTarget = TYPO_CAPABLE_TARGETS.has(test.left.type) && !test.operator.startsWith("!");
+      ctx.report(
+        test,
+        `\`${snip(test)}\` compares and throws the answer away, so this line does nothing.${isTarget ? ` \`${snip(test.left)}\` keeps its old value: \`=\` was probably meant.` : ""}`,
+        { recommendation: isTarget ? "Write `=` if the value should be set, or remove the line." : "Use the result of the comparison, or remove the line." },
+      );
+    };
+
+    /** `if (a) … else if (b) … else if (a) …`: the last one is never reached. */
+    const checkRepeatedBranch = (node: AstNode): void => {
+      // The chain is read once, from its first `if`.
+      if (node.parent?.type === "IfStatement" && node.parent.alternate === node) return;
+      const seen = new Map<string, AstNode>();
+      for (let at: AstNode | null | undefined = node; at?.type === "IfStatement"; at = at.alternate) {
+        const test = at.test as AstNode;
+        // A call may answer differently the second time, and may change what is read next.
+        if (mayChangeValues(test)) return;
+        const key = textOf(test);
+        const before = seen.get(key);
+        if (before && staticTruthiness(test) === null) {
+          const line = source.slice(0, before.start).split("\n").length;
+          ctx.report(
+            test,
+            `This branch never runs: \`${snip(test)}\` is the same test as on line ${line}, and that branch takes every such case.`,
+            { recommendation: "Correct the value one of the two tests compares with, or merge the two branches." },
+          );
+        } else seen.set(key, test);
+      }
+    };
+
     /** `typeof x == "Number"` and `a.id === a.id`. */
     const checkComparison = (node: AstNode): void => {
       if (!EQUALITY.has(node.operator)) return;
@@ -418,6 +479,7 @@ export const noConstantCondition = defineDiagnostic({
       if (typeOf) {
         const other = fixedValue(typeOf === left ? right : left);
         if (!other || (typeof other.value === "string" && TYPEOF_RESULTS.has(other.value))) return;
+        if (isCoveredBeside(node, typeOf.argument as AstNode, other.value)) return;
         if (typeof other.value !== "string") {
           unquotedTypeofs.push(node);
           return;
@@ -486,11 +548,14 @@ export const noConstantCondition = defineDiagnostic({
       LogicalExpression: checkChain,
       BinaryExpression: checkComparison,
       UnaryExpression: checkMembership,
-      IfStatement: (node) =>
+      ExpressionStatement: checkStatement,
+      IfStatement: (node) => {
+        checkRepeatedBranch(node);
         checkBranch(node.test, 1, "if", [
           "the guard is dead and the branch always runs.",
           "the branch never runs.",
-        ]),
+        ]);
+      },
       // A ternary test can only *be* an assignment when it is already
       // parenthesized (`(x = f()) ? a : b`), i.e. always deliberate — so the
       // assignment check is off here (`null`) and only constants are reported.

@@ -13,7 +13,7 @@ import {
   staticMemberPath,
 } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { collectDescendants } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import type { DiagnosticContext } from "../../core/types.ts";
 
 /**
@@ -63,6 +63,17 @@ const hashedInputs = (hash: AstNode, scope: AstNode): AstNode[] => {
     (n) => n.type === "CallExpression" && getMethodName(n) === "update" && getReceiverName(n) === name,
   ).flatMap((n) => n.arguments as AstNode[]);
 };
+
+/**
+ * `md5(email + process.env.ENCRYPTION_KEY)`: the input holds a secret nobody can guess, so
+ * a fast hash is no help to an attacker, whatever the result is called.
+ */
+const isKeyedByServerSecret = (input: AstNode): boolean =>
+  findDescendant(input, (n) => n.type === "MemberExpression" && /^process\.env\.\w*(?:SECRET|KEY)/.test(staticMemberPath(n) ?? "")) !== null;
+
+/** The same, in a function whose name mentions passwords: every other part must say what it is, as `user.email` does. */
+const isNamedAndKeyed = (input: AstNode): boolean =>
+  isKeyedByServerSecret(input) && findDescendant(input, (n) => n.type === "Identifier" && n.parent?.type !== "MemberExpression") === null;
 
 const isSerialization = (n: AstNode): boolean => n.type === "CallExpression" && getMethodName(n) === "stringify";
 
@@ -200,7 +211,7 @@ export const noWeakHashForPassword = defineDiagnostic({
         const scope = findEnclosingFunction(node) ?? ctx.program;
         const hashesPassword = (): boolean => hashedInputs(node, scope).some((input) => carriesPassword(input, ctx, 1));
 
-        if (weak && (PASSWORD_RE.test(enclosingFunctionName(scope) ?? "") || PASSWORD_RE.test(assignedName(node) ?? "") || hashesPassword())) {
+        if (weak && ((PASSWORD_RE.test(enclosingFunctionName(scope) ?? "") && !hashedInputs(node, scope).some(isNamedAndKeyed)) || (PASSWORD_RE.test(assignedName(node) ?? "") && !hashedInputs(node, scope).some(isKeyedByServerSecret)) || hashesPassword())) {
           ctx.report(node, `\`createHash("${algo}")\` in a password context is GPU-crackable — use a slow KDF (argon2/scrypt/bcrypt) instead.`);
           return;
         }

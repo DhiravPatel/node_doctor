@@ -297,11 +297,15 @@ const isBoundedFilter = (filter: AstNode | null | undefined, model: string, ctx:
   return (!!or && isBoundedOr(or, bounded, ctx)) || (!!and && isBoundedAnd(and, bounded, ctx));
 };
 
-const isBoundedOr = (or: AstNode, bounded: (f: AstNode | null) => boolean, ctx: Scoped): boolean => {
+/** What may be in an `OR`, written in it or pushed onto it. With nothing in it, an `OR` finds nothing. */
+const branchesOf = (or: AstNode, ctx: Scoped): (AstNode | null)[] => {
   const built = builtList(or, ctx);
-  // An `OR` with nothing in it finds nothing, so only what may be in it counts.
   const pushed = built ? collectDescendants(built.home, (n) => n.type === "CallExpression" && pushedOnto(n, built.name) !== null).flatMap((n) => n.arguments as AstNode[]) : [];
-  const either = [...filtersIn(built?.initial ?? or, ctx), ...pushed.map(unwrapValue)];
+  return [...filtersIn(built?.initial ?? or, ctx), ...pushed.map(unwrapValue)];
+};
+
+const isBoundedOr = (or: AstNode, bounded: (f: AstNode | null) => boolean, ctx: Scoped): boolean => {
+  const either = branchesOf(or, ctx);
   return either.some(bounded) && either.every((f) => bounded(f) || (f !== null && comesWithProduct(f)));
 };
 
@@ -453,4 +457,105 @@ export const isOwnersWindow = (raw: AstNode | null | undefined, ctx: Scoped): bo
   // Two ranges that overlap: this one starts before the other ends, and ends after it starts.
   const isClosed = until.some((u) => from.includes(u) || (STARTS_RE.test(u) && from.some((f) => ENDS_RE.test(f)))) || (until.some((u) => ENDS_RE.test(u)) && from.some((f) => STARTS_RE.test(f)));
   return isClosed && isSomebodys(props);
+};
+
+const EXPIRES_RE = /^(?:expires?(?:_?(?:at|on|date|time))?|expir(?:y|ation)(?:_?(?:at|on|date|time))?|(?:release|reserved_?until|valid_?until|locked_?until|hold_?until)(?:_?(?:at|date))?)$/i;
+const isMomentNow = (raw: AstNode | null | undefined, ctx: Scoped): boolean => {
+  const v = resolveFilter(raw, ctx);
+  const name = v?.type === "Identifier" ? v.name : v?.type === "MemberExpression" && !v.computed ? v.property.name : "";
+  if (/^(?:now|(?:now|current)_?(?:date|time|utc)\w*)$/i.test(String(name))) return true;
+  // `new Date()`, `dayjs().toDate()`, `new Date().toISOString()`: no argument says another time.
+  const made = v && (v.type === "NewExpression" || v.type === "CallExpression") ? [v, ...collectDescendants(v, (n) => n.type === "NewExpression" || n.type === "CallExpression")] : [];
+  return made.length > 0 && made.every((n) => (n.arguments as AstNode[]).length === 0 || n.arguments[0].type === "NewExpression") && made.some((n) => n.callee.type === "Identifier" && /^(?:Date|dayjs|moment)$/.test(n.callee.name));
+};
+
+/**
+ * `{ userId: { in: hosts }, releaseAt: { gt: now } }`: what the listed owners hold that has not
+ * run out. Each row leaves the answer by itself, so it does not grow with the table.
+ */
+export const isOwnersUnexpired = (raw: AstNode | null | undefined, ctx: Scoped): boolean => {
+  const props = mustHold(resolveFilter(raw, ctx), ctx);
+  const isOpen = (p: AstNode): boolean => {
+    const value = EXPIRES_RE.test(keyName(p) ?? "") ? unwrapValue(p.value as AstNode) : null;
+    return value?.type === "ObjectExpression" && ["gt", "gte"].some((op) => isMomentNow(getObjectProperty(value, op)?.value as AstNode | undefined, ctx));
+  };
+  return props.some(isOpen) && isSomebodys(props);
+};
+
+/** `{ parent: { id: { in: ids } } }`, `{ parentId: { in: ids } }`: the children of rows that were listed. */
+const isOfListedParents = (raw: AstNode | null | undefined, ctx: Scoped): boolean =>
+  mustHold(resolveFilter(raw, ctx), ctx).some((p) => {
+    const value = p.type === "Property" ? unwrapValue(p.value as AstNode) : null;
+    const key = keyName(p) ?? "";
+    if (value?.type !== "ObjectExpression") return false;
+    if (/^parent_?id$/i.test(key)) return hasOperator(value, ["in"]);
+    const id = key === "parent" ? (getObjectProperty(value, "id")?.value as AstNode | undefined) : undefined;
+    return !!id && hasOperator(unwrapValue(id), ["in"]);
+  });
+
+/** What an answer is turned into on the way, still one value for each row. */
+const KEEPS_IDS = new Set(["map", "filter", "then", "flat", "flatMap", "sort"]);
+
+/** Is this value, through names and `.map((row) => row.id)`, read only as the list of another query's `in`? */
+const onlyFiltersOthers = (value: AstNode, ctx: Scoped & Pick<DiagnosticContext, "program">, hops = 4): boolean => {
+  const p = value.parent as AstNode | null | undefined;
+  if (!p || hops === 0) return false;
+  if (/^(?:Await|Chain|TSAs|Logical)Expression$/.test(p.type)) return onlyFiltersOthers(p, ctx, hops);
+  if (p.type === "MemberExpression" && p.object === value) {
+    // `if (ids.length === 0) return [];`
+    if (p.property?.name === "length") return true;
+    const call = p.parent as AstNode;
+    return call.type === "CallExpression" && call.callee === p && KEEPS_IDS.has(getMethodName(call) ?? "") && onlyFiltersOthers(call, ctx, hops);
+  }
+  if (p.type === "Property") return p.value === value && /^(?:in|notIn)$/.test(keyName(p) ?? "");
+  const name = p.type === "VariableDeclarator" && p.init === value ? (p.id as AstNode) : null;
+  const binding = name?.type === "Identifier" ? ctx.scope.resolveIdentifier(name) : null;
+  if (!binding) return false;
+  const uses = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n !== name && n.name === binding.name && ctx.scope.resolveIdentifier(n) === binding);
+  return uses.length > 0 && uses.every((n) => onlyFiltersOthers(n, ctx, hops - 1));
+};
+
+/**
+ * A query for nothing but `id` whose answer only narrows the next one. A `take` would leave
+ * rows out of that one without a word, and the next query is judged by itself. Shown by what
+ * is done with it here, or by asking for the children of listed rows, a few for each.
+ */
+export const collectsKeys = (query: AstNode, options: AstNode, where: AstNode | null | undefined, ctx: Scoped & Pick<DiagnosticContext, "program">): boolean => {
+  const select = getObjectProperty(options, "select")?.value as AstNode | undefined;
+  const columns = select?.type === "ObjectExpression" ? (select.properties as AstNode[]) : [];
+  if (columns.length !== 1 || !PRIMARY_KEYS.has(keyName(columns[0]!) ?? "") || columns[0]!.value.value !== true) return false;
+  if (isOfListedParents(where, ctx)) return true;
+  return isSomebodys(mustHold(resolveFilter(where, ctx), ctx)) && onlyFiltersOthers(query, ctx);
+};
+
+/** The columns a condition holds to a value, or to a list of values. `null` is no value: a unique key lets many rows have it. */
+const columnHeld = (p: AstNode): string | null => {
+  const name = keyName(p);
+  const value = p.type === "Property" ? unwrapValue(p.value as AstNode) : null;
+  if (name === null || !value) return null;
+  const held = (v: AstNode): boolean => {
+    if (v.type !== "ObjectExpression") return isScalarValue(v);
+    const equals = getObjectProperty(v, "equals")?.value as AstNode | undefined;
+    return equals ? isScalarValue(equals) : hasOperator(v, ["in"]);
+  };
+  if (held(value)) return name;
+  // `parent: { id: { in: ids } }` is `parentId`.
+  const id = value.type === "ObjectExpression" ? (getObjectProperty(value, "id")?.value as AstNode | undefined) : undefined;
+  return id && held(unwrapValue(id)) ? `${name}Id` : null;
+};
+
+/**
+ * Does the filter give a value to every column of one unique key? Then the database holds
+ * one row at most for each. In an `OR`, each branch has to, with the conditions around it.
+ */
+export const namesUniqueRows = (raw: AstNode | null | undefined, uniqueKeys: readonly string[][], ctx: Scoped): boolean => {
+  const named = (filter: AstNode | null, around: readonly string[], hops: number): boolean => {
+    if (filter?.type !== "ObjectExpression") return false;
+    const props = mustHold(filter, ctx);
+    const columns = [...around, ...props.map(columnHeld).filter((c): c is string => c !== null)];
+    if (uniqueKeys.some((key) => key.every((column) => columns.includes(column)))) return true;
+    const or = props.find((p) => keyName(p) === "OR")?.value as AstNode | undefined;
+    return !!or && hops > 0 && branchesOf(or, ctx).length > 0 && branchesOf(or, ctx).every((f) => named(f, columns, hops - 1));
+  };
+  return named(resolveFilter(raw, ctx), [], 2);
 };

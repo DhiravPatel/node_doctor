@@ -3,6 +3,7 @@ import type { Binding } from "../../core/scope.ts";
 import type { AstNode } from "../../core/types.ts";
 import type { ModuleFacts } from "../../core/graph.ts";
 import type { RequestDataContext } from "../../core/request-data.ts";
+import { isRawRequestData } from "../../core/request-data.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { getMethodName, hasInterpolation, isStringConcatWithVariable, looksCallerControlled } from "../../core/ast.ts";
 import {
@@ -19,6 +20,7 @@ import {
   staticText,
   textPieces,
   travelsWithItsParams,
+  writesTo,
 } from "../../core/sql-text.ts";
 
 /**
@@ -228,7 +230,7 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         const isWhole = part === (node.arguments as AstNode[])[0];
         ctx.report(
           (node.arguments as AstNode[])[0]!,
-          `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes straight from the request and ${isWhole ? `\`${name}\` runs it as SQL` : `is joined into the SQL that \`${name}\` runs`} — this is SQL injection.`,
+          `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` ${isRawRequestData(part, found.ctx, writesTo) ? "comes straight from" : "contains text from"} the request and ${isWhole ? `\`${name}\` runs it as SQL` : `is joined into the SQL that \`${name}\` runs`} — this is SQL injection.`,
         );
       },
     };

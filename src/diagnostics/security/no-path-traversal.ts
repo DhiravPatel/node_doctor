@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getMethodName, staticMemberPath, findEnclosingFunction } from "../../core/ast.ts";
-import { comesFromCaller } from "../../core/sql-text.ts";
+import { comesFromCaller, isInert, PROJECT_HOPS } from "../../core/sql-text.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { isPathBuilder, PATH_GUARDS, pathArgument, pathPart } from "../../core/path-sinks.ts";
@@ -21,6 +21,10 @@ import { isPathBuilder, PATH_GUARDS, pathArgument, pathPart } from "../../core/p
  * ✅ const full = path.join("./uploads", path.basename(req.params.name));
  * ✅ const report = await Reports.findById(req.params.id);
  *    const full = path.join("./reports", report.fileName);     // stored, not sent
+ * ✅ dialog.showSaveDialog({ defaultPath: path.join(docs, req.name) });   // the user chooses
+ *
+ * Silent as well when all that was inserted is a number or text of the program's own, also
+ * where a function of the same file made it so: `const { id } = await validate(req)`.
  */
 
 const hasContainmentGuard = (scope: AstNode): boolean =>
@@ -51,6 +55,9 @@ const insertedPieces = (n: AstNode): AstNode[] | null => {
   return null;
 };
 
+/** `showSaveDialog({ defaultPath: path.join(…) })`: a proposal. The path that counts is the one that comes back. */
+const isProposal = (n: AstNode): boolean => n.parent?.type === "Property" && n.parent.value === n && n.parent.key?.name === "defaultPath";
+
 const REQUEST_FIELD = /^(?:req|request|ctx\.req|ctx\.request)\.(?:params|query|body|headers|cookies)\.\w+/;
 
 /**
@@ -67,6 +74,15 @@ const isRequestText = (raw: AstNode, ctx: DiagnosticContext, hops = 3): boolean 
   if (!init) return false;
   if (constInitializer(binding)) return isRequestText(init, ctx, hops - 1);
   return /^(?:req|request|ctx\.req|ctx\.request)\.(?:params|query|body)$/.test(staticMemberPath(init) ?? "");
+};
+
+/** Is a piece of this text the caller's, and not a number or a date by the time it gets here? */
+const carriesInput = (n: AstNode, ctx: DiagnosticContext, hops = 3): boolean => {
+  if (!comesFromCaller(n, ctx)) return false;
+  const held = n.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n)) : n;
+  const pieces = held && hops > 0 ? insertedPieces(held) : null;
+  if (pieces) return pieces.some((p) => carriesInput(p, ctx, hops - 1));
+  return !isInert(n, { ...ctx, isNotSql: true }, PROJECT_HOPS);
 };
 
 export const noPathTraversal = defineDiagnostic({
@@ -94,9 +110,9 @@ export const noPathTraversal = defineDiagnostic({
       if (!isPathBuilder(node, ctx) || getMethodName(node) === "normalize") return;
 
       const callerControlled = (node.arguments as AstNode[]).some(
-        (a) => !isServerChosen(a) && comesFromCaller(a, ctx),
+        (a) => !isServerChosen(a) && carriesInput(a, ctx),
       );
-      if (!callerControlled) return;
+      if (!callerControlled || isProposal(node)) return;
 
       const scope = findEnclosingFunction(node) ?? ctx.program;
       if (hasContainmentGuard(scope)) return;

@@ -1,9 +1,10 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, looksCallerControlled, unwrapChain } from "../../core/ast.ts";
+import { findEnclosingFunction, getCalleeName, getMethodName, getReceiverName, isFunctionLike, looksCallerControlled, unwrapChain } from "../../core/ast.ts";
 import { declarationOf, isClosedType } from "../../core/closed-type.ts";
 import { isTransactionHandle } from "../../core/db-receiver.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
+import { importedName } from "../../core/import-source.ts";
 import { rootOf } from "../../core/query-calls.ts";
 import { sourceOfLongList } from "../../core/list-size.ts";
 import { isLocalCall, isNoteOfFailure } from "../../core/local-work.ts";
@@ -53,7 +54,8 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ if (ids.length > 50) return res.status(400).end(); await Promise.all(ids.map(remove));
  *
  * Queries on the connection of one transaction run one after another, so a stored list of
- * them opens nothing at once and is not reported.
+ * them opens nothing at once and is not reported. Nor do those on one connection that was
+ * taken from a pool, nor the messages given to one RabbitMQ channel.
  */
 
 /*
@@ -537,14 +539,45 @@ const fanOutOfMap = (map: AstNode, ctx: FileView): FanOut | null => {
   return callee?.type === "MemberExpression" && fn ? { collection: callee.object as AstNode, each: { body: (fn.body ?? fn) as AstNode, async: fn.async === true, fn } } : null;
 };
 
-/** Is all the mapper starts a query on one transaction's connection, which runs them in turn? */
-const runsInTransaction = (mapper: PerElement, isLocal: IsLocal, ctx: FileView): boolean => {
-  const onHandle = (n: AstNode): boolean => n.type === "CallExpression" && isTransactionHandle(rootOf(n.callee as AstNode), ctx.scope);
+/**
+ * `const conn = await pool.getConnection(); conn.query(…)`, or a channel of RabbitMQ: one
+ * connection, which takes what it is given in turn. TypeORM's `connection` is a pool.
+ */
+const isOnOneConnection = (call: AstNode, ctx: FileView): boolean => {
+  const method = getMethodName(call) ?? "";
+  if (method === "sendToQueue" || (method === "publish" && /(?:^|\.)channel$/i.test(getReceiverName(call) ?? ""))) return true;
+  const on = unwrapChain(unwrapChain(call.callee as AstNode)?.object as AstNode);
+  const made = on?.type === "Identifier" && /^(?:query|execute)$/.test(method) ? constInitializer(ctx.scope.resolveIdentifier(on)) : null;
+  const opened = made?.type === "AwaitExpression" ? unwrapChain(made.argument as AstNode) : null;
+  if (opened?.type !== "CallExpression") return false;
+  const callee = unwrapChain(opened.callee as AstNode)!;
+  if (callee.type === "Identifier") return callee.name === "createConnection" && importedName(callee, ctx.scope)?.module !== "typeorm";
+  return /^(?:createConnection|getConnection)$/.test(getMethodName(opened) ?? "") || (getMethodName(opened) === "connect" && /pool$/i.test(getCalleeName(opened)?.replace(/\.connect$/, "") ?? ""));
+};
+
+/** Is all the mapper starts a query on the connection of one transaction, or on one connection, which runs them in turn? */
+const runsInTurn = (mapper: PerElement, isLocal: IsLocal, ctx: FileView): boolean => {
+  const isHandle = (n: AstNode | null | undefined): boolean => isTransactionHandle(unwrapChain(n), ctx.scope);
+  // `users.createWithProject(user, tx)`: a helper that is handed the connection uses it.
+  const isQueued = (n: AstNode): boolean => n.type === "CallExpression" && (isHandle(rootOf(n.callee as AstNode)) || (n.arguments as AstNode[]).some(isHandle) || isOnOneConnection(n, ctx));
   const started = startedWork(mapper.body, isLocal);
-  const queries = started.filter(onHandle);
-  // `slug(name)` written into a row is a value: a promise there would not be stored.
-  const isValueInQuery = (n: AstNode): boolean => n.parent?.type !== "AwaitExpression" && queries.some((q) => n.start > q.start && n.end <= q.end);
-  return queries.length > 0 && started.every((n) => onHandle(n) || isValueInQuery(n));
+  const queries = started.filter(isQueued);
+  const isInQuery = (n: AstNode): boolean => queries.some((q) => n.start > q.start && n.end <= q.end);
+  // `slug(name)` written into a row is a value: a promise there would not be stored. So is
+  // what has a member read (`param("sql").trim()`), and a name that only goes into a query.
+  const isValue = (n: AstNode): boolean => {
+    const at = n.parent;
+    if (at?.type === "AwaitExpression") return false;
+    if (isInQuery(n)) return true;
+    if (at?.type === "CallExpression" && at.callee !== n) return isLocalCall(at); // `sql.replace(key, valueOf(key))`
+    if (at?.type === "MemberExpression") return at.object === n && !at.computed && !/^(?:then|catch|finally)$/.test(at.property.name);
+    if (at?.type === "ForOfStatement") return at.right === n && !at.await;
+    const held = at?.type === "VariableDeclarator" && at.id.type === "Identifier" ? ctx.scope.resolveIdentifier(at.id as AstNode) : null;
+    if (!held) return false;
+    const uses = collectDescendants(mapper.body, (u) => u.type === "Identifier" && u !== at!.id && u.name === held.name && ctx.scope.resolveIdentifier(u) === held);
+    return uses.length > 0 && uses.every(isInQuery);
+  };
+  return queries.length > 0 && started.every((n) => isQueued(n) || isValue(n));
 };
 
 /** The `T` of `T[]`, `readonly T[]`, `Array<T>`. */
@@ -556,16 +589,26 @@ const elementType = (raw: AstNode | null | undefined): AstNode | null => {
   return ((type.typeArguments ?? type.typeParameters)?.params?.[0] as AstNode | undefined) ?? null;
 };
 
+/** `Risk.Category`, where `namespace Risk` says `export type Category = "nodes" | "files"`. */
+const isClosedElement = (type: AstNode | null, module: ModuleFacts, graph: ProjectGraph): boolean => {
+  const name = type?.type === "TSTypeReference" ? (type.typeName as AstNode) : null;
+  if (name?.type !== "TSQualifiedName" || name.left.type !== "Identifier") return isClosedType(type, module, graph);
+  const space = declarationOf(name.left.name, module, graph);
+  const members = space?.node.type === "TSModuleDeclaration" ? ((space.node.body?.body as AstNode[] | undefined) ?? []) : [];
+  const member = members.map((m) => (m.type === "ExportNamedDeclaration" ? (m.declaration as AstNode | null) : m)).find((m) => m?.id?.name === name.right.name);
+  return member?.type === "TSEnumDeclaration" || (member?.type === "TSTypeAliasDeclaration" && isClosedType(member.typeAnnotation as AstNode, space!.file, graph));
+};
+
 /** Is every element one of a fixed set of names, by the type of the list or of the function that returned it? */
 const listsClosedNames = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): boolean => {
   const list = unwrapChain(raw);
   if (list?.type === "CallExpression") {
     const found = graph.resolveCall(list, module.filePath);
-    return found !== null && isClosedType(elementType(found.fn.returnType as AstNode | undefined), found.module, graph);
+    return found !== null && isClosedElement(elementType(found.fn.returnType as AstNode | undefined), found.module, graph);
   }
   const binding = list?.type === "Identifier" ? module.scope.resolveIdentifier(list) : null;
   if (!binding) return false;
-  if (isClosedType(elementType(binding.declNode.typeAnnotation as AstNode | undefined), module, graph)) return true;
+  if (isClosedElement(elementType(binding.declNode.typeAnnotation as AstNode | undefined), module, graph)) return true;
   const init = unwrapChain(constInitializer(binding));
   return init?.type === "CallExpression" && listsClosedNames(init, module, graph);
 };
@@ -613,7 +656,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const isUnbounded = ({ collection, each }: FanOut): boolean => {
         // A literal array, a capped slice or one batch of a chunked list is known-small.
         if (isBoundedCollection(collection, ctx, 2) || isCheckedShort(collection, ctx) || isSetUpByHand(collection, ctx)) return false;
-        return producesWork(each, isLocal, ctx) && !usesConcurrencyLimiter(each) && !isGatheredByPrisma(each, isLocal) && !runsInTransaction(each, isLocal, ctx);
+        return producesWork(each, isLocal, ctx) && !usesConcurrencyLimiter(each) && !isGatheredByPrisma(each, isLocal) && !runsInTurn(each, isLocal, ctx);
       };
       if (!fanOutsOf(node, ctx).some(isUnbounded)) return;
 

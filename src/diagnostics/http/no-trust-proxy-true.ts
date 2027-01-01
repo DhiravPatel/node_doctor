@@ -11,6 +11,7 @@ import { getMethodName, getStaticStringValue, isLiteralTrue } from "../../core/a
  * trusted subnet, or a predicate — never an unconditional `true`.
  *
  * ❌ app.set("trust proxy", true);
+ * ❌ app.enable("trust proxy");                       // Express defines it as `set(name, true)`
  * ✅ app.set("trust proxy", 1);                       // one proxy (e.g. the LB)
  * ✅ app.set("trust proxy", "loopback, 10.0.0.0/8");  // trusted subnets
  * ✅ app.set("trust proxy", (ip) => ip === "10.0.0.1");
@@ -27,10 +28,11 @@ export const noTrustProxyTrue = defineDiagnostic({
     "Set `trust proxy` to the exact number of proxies in front of the app (e.g. `1`), a trusted subnet string, or a predicate function — not `true`. Trusting every hop lets any client spoof `X-Forwarded-For` and thus `req.ip`.",
   create: (ctx) => ({
     CallExpression: (node) => {
-      if (getMethodName(node) !== "set") return;
+      const method = getMethodName(node);
+      if (method !== "set" && method !== "enable") return;
       const args = (node.arguments as AstNode[]) ?? [];
       if (getStaticStringValue(args[0]) !== "trust proxy") return;
-      if (!isLiteralTrue(args[1])) return; // a number / subnet / function is fine
+      if (method === "enable" ? args.length !== 1 : !isLiteralTrue(args[1])) return; // a number / subnet / function is fine
 
       ctx.report(
         node,

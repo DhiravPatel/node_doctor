@@ -1,15 +1,21 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, Visitors } from "../../core/types.ts";
+import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
+import { requestText } from "../../core/request-data.ts";
+import { writesTo } from "../../core/sql-text.ts";
+import { findDescendant } from "../../core/walk.ts";
 import {
+  getCalleeName,
+  getMethodName,
   getObjectProperty,
   getPropertyValue,
   getStaticStringValue,
   looksCallerControlled,
 } from "../../core/ast.ts";
+import { isPropertyKey } from "./signals.ts";
 import { constInitializer } from "../../core/scope.ts";
-import { importsMatching } from "../api/context.ts";
 import {
-  AI_SDK_IMPORT_RE,
+  importsAiSdk,
   isOptionsPromptCall,
   isPositionalPromptCall,
   mixesTaintIntoText,
@@ -33,19 +39,50 @@ import {
  * message built from labelled sections beside a static system prompt is an ordinary
  * design, and reading it through a `const` would report more of those.
  *
- * Gated twice: the `ai` capability (inert on a project that never calls a model)
- * and an AI-SDK import in the file (a name collision on `.create` stays silent).
+ * These calls count in a file that imports an AI SDK (a name collision on `.create` stays
+ * silent). Many projects call the model through a service of their own instead:
+ * `openAI.ask(question, instructions)`. There an argument is reported when it holds the
+ * caller's own text by a path with no gap in it, and the body of the service shows that
+ * this parameter becomes the system message (`refute`). Text it sends as the user's
+ * message is where such text belongs.
  *
  * ❌ openai.chat.completions.create({ system: `You are ${req.body.persona}`, messages });
  * ❌ generateText({ prompt: `Summarize: ${req.body.text}` });
  * ❌ anthropic.messages.create({ messages: [{ role: "system", content: `Rules: ${req.body.r}` }] });
  * ❌ const prompt = `Summarize: ${req.body.text}`; model.generateContent(prompt);
+ * ❌ ai.ask(question, `Answer as support. Question: ${req.body.q}`);  // second one: `role: "system"`
  * ✅ openai.chat.completions.create({ messages: [{ role: "user", content: req.body.q }] });
  * ✅ generateText({ system: SYSTEM_PROMPT, messages: [{ role: "user", content: userQuestion }] });
  */
 
 /** Message roles that carry the model's trusted instructions. */
 const INSTRUCTION_ROLES = new Set(["system", "developer"]);
+
+/** A service of the project's own, named for the model it calls. Only its body proves it. */
+const AI_NAME_RE = /open_?ai|gpt|llm|gemini|claude|anthropic|bedrock|mistral|groq|completions|(?:^|[._])ai(?=[A-Z._]|$)|AI(?=[A-Z_.]|$)|(?:^|[._a-z])Ai(?=[A-Z_.]|$)/;
+const INSTRUCTION_KEY_RE = /^(?:system|systemInstruction|system_instruction|systemPrompt)$/;
+
+/** Does the parameter at `at` become the instructions of a model: `{ role: "system", content: param }`, `system: param`? */
+const becomesInstructions = (fn: AstNode, at: number, module: ModuleFacts, graph: ProjectGraph, hops = 3): boolean => {
+  const param = (fn.params as AstNode[])[at];
+  const id = param?.type === "AssignmentPattern" ? (param.left as AstNode) : param;
+  const binding = id?.type === "Identifier" ? module.scope.resolveIdentifier(id) : null;
+  if (!binding || !fn.body) return false;
+  const isIt = (n: AstNode): boolean => n.type === "Identifier" && !isPropertyKey(n) && module.scope.resolveIdentifier(n) === binding;
+  const holds = (n: AstNode | null | undefined): boolean => !!n && (isIt(n) || findDescendant(n, isIt) !== null);
+  return findDescendant(fn.body as AstNode, (n) => {
+    if (n.type === "ObjectExpression") {
+      return INSTRUCTION_ROLES.has(getStaticStringValue(getPropertyValue(n, "role")) ?? "") && holds(getPropertyValue(n, "content"));
+    }
+    if (n.type === "Property") return !n.computed && INSTRUCTION_KEY_RE.test(String(n.key?.name ?? n.key?.value)) && holds(n.value as AstNode);
+    if (n.type === "AssignmentExpression") return n.left.type === "MemberExpression" && INSTRUCTION_KEY_RE.test(getMethodName(n.left) ?? "") && holds(n.right as AstNode);
+    if (n.type !== "CallExpression" || hops === 0) return false;
+    // `bedrock.sendRequest(prompt, instructions)`: another service does it.
+    const next = (n.arguments as AstNode[]).findIndex((a) => isIt(a));
+    const target = next === -1 ? null : graph.resolveCall(n, module.filePath);
+    return !!target && target.fn !== fn && becomesInstructions(target.fn, next, target.module, graph, hops - 1);
+  }) !== null;
+};
 
 interface Sink {
   node: AstNode;
@@ -57,14 +94,22 @@ export const noPromptInjection = defineDiagnostic({
   title: "Untrusted input flows into an LLM prompt without isolation",
   severity: "error",
   category: "Security",
-  requires: ["ai"],
   confidence: "high",
   tags: ["ai", "injection"],
   recommendation:
     "Keep untrusted input out of the instructions. Put user text only in a distinct `user`-role message (`messages: [{ role: 'user', content: input }]`), never interpolated into the `system` prompt or a `prompt` string, and keep your instructions in a static `system` prompt the caller cannot reach.",
-  create: (ctx) => {
-    // File-level provenance gate: no AI SDK imported → this file is not our concern.
-    const isAiFile = importsMatching(ctx.program, AI_SDK_IMPORT_RE);
+  // An argument of the project's own service: what it does with that parameter decides.
+  refute: (arg, { module, graph }) => {
+    const call = arg.parent as AstNode;
+    const at = call?.type === "CallExpression" ? (call.arguments as AstNode[]).indexOf(arg) : -1;
+    if (at === -1 || isOptionsPromptCall(call) || isPositionalPromptCall(call)) return false;
+    const service = graph.resolveCall(call, module.filePath);
+    return !service || !becomesInstructions(service.fn, at, service.module, graph);
+  },
+  create: (ctx): Visitors => {
+    // File-level provenance gate: without an AI SDK imported, only calls to a service of the project's own are read.
+    const isAiFile = importsAiSdk(ctx.program, ctx.sourceText);
+    if (!isAiFile && !AI_NAME_RE.test(ctx.sourceText)) return {};
 
     /** A tainted value handed directly as (or interpolated into) a system/prompt option. */
     const scalarSink = (value: AstNode | null, kind: string): Sink | null => {
@@ -126,6 +171,19 @@ export const noPromptInjection = defineDiagnostic({
 
     return {
       CallExpression: (node) => {
+        const isPromptCall = isOptionsPromptCall(node) || isPositionalPromptCall(node);
+        if (!isPromptCall && AI_NAME_RE.test(getCalleeName(node) ?? "")) {
+          for (const arg of node.arguments as AstNode[]) {
+            if (arg.type === "SpreadElement") break;
+            if (!requestText(arg, ctx, writesTo)) continue;
+            const text = ctx.sourceText.slice(arg.start, arg.end).replace(/\s+/g, " ");
+            ctx.report(
+              arg,
+              `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` holds text from the request, and \`${getMethodName(node) ?? getCalleeName(node)}\` sends it to the model as the system prompt — the caller can write instructions there that the model trusts, which is prompt injection. Keep the system prompt fixed and send the caller's text only as the user's message.`,
+            );
+          }
+          return;
+        }
         if (!isAiFile) return;
 
         if (isOptionsPromptCall(node)) {

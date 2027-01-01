@@ -11,6 +11,50 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: failed writes, silent handlers and leaked tokens, and rules nobody had read
+
+200 findings drawn at random from the same 73 projects, from the build with the changes
+below: 182 of them (91%) were right and worth acting on, 15 were true but useless and 3 were
+wrong. The sample before gave 89%. SQL injection was right in 70 of 71. Weakest are
+`no-query-in-loop` (14 of 21) and `require-pagination-limit` (2 of 5). Four small causes were
+fixed after that count. In all, 3,332 findings became 3,203: 187 went and 58 came. Reading 20
+backend files in full found 46 defects that a rule covers, of which 38 had been reported; the
+8 that were missed are what most of the new checks below come from. Covered by
+`tests/diagnostics/phase30-*.test.ts` and `tests/engine/phase30-uncalled.test.ts`.
+
+- **A `catch` that answers nothing** is reported by `no-error-response-with-success-status`
+  when it ends a handler: AdonisJS and Fastify then send an empty 200, and in Express the
+  client waits for an answer that never comes.
+- **Rows deleted and then written again without a transaction** are reported by
+  `no-untransacted-dependent-writes`, for Prisma, Drizzle and Mongoose: when the insert fails,
+  the old rows are gone.
+- **A whole axios response or error in a log** carries the request with its `Authorization`
+  header. `no-sensitive-data-in-logs` reports it where that header is in sight.
+- **SQL injection is followed further**: through `Object.assign`, `extend` and spread, objects
+  filled key by key and then stringified, templates filled by `.replace("{id}", id)`, a stored
+  query with a clause added, and variables that were never declared.
+- **SQL written by a language model** and run as it is, and request text put into a system
+  prompt, are found without an AI SDK in the project.
+- `no-missing-await-on-query` sees a project's own database helper, and a promise that is
+  stored and never read.
+- **Synchronous I/O** is down from 59 findings to 10. In an Electron app, which serves one
+  person, only repeated work is reported. One line added to a log, a fixed text and a file
+  written only the first time are not. A file read with the same arguments on every request is
+  told to be read once, not to be awaited.
+- **Migrations** are read in order: dropping what an earlier one has dropped, or adding a
+  column to a table made just before, is not reported.
+- `no-hardcoded-secret-literal` leaves alone what its own comment calls fake, a token that
+  holds nothing, values made for a test, and in tests an AWS key id without its secret.
+- `require-fetch-timeout` sees an axios default set in another package of the workspace, and
+  ignores a request that nobody waits for.
+- `no-query-in-loop` leaves alone loops that pause on purpose, rows read with a limit of 20 or
+  less, and short lists one person puts together. `require-pagination-limit` reads the unique
+  keys in the Prisma schema. `no-unclamped-month-shift` no longer reports the start of a
+  search window, and `no-timing-unsafe-secret-compare` no longer reports one-time codes.
+- **Code that nothing calls** is recognised when its only caller is not called either, when
+  its method has an everyday name, and when only an unrelated package uses the same word.
+- Minified files without a licence banner are skipped also when they are small.
+
 ### Accuracy: injections carried by helpers and schemas, and fewer things nobody would change
 
 200 findings drawn at random from the same 73 projects, after the main changes below: 178

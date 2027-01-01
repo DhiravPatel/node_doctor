@@ -19,7 +19,7 @@ import { isReferenceName } from "../../core/secret-patterns.ts";
 const SECRET_NAME_RE =
   /(SECRET|TOKEN|PASSWORD|PASSWD|API[_-]?KEY|PRIVATE[_-]?KEY|SIGNING[_-]?KEY|ENCRYPTION[_-]?KEY|CLIENT[_-]?SECRET|ACCESS[_-]?KEY|CREDENTIAL|AUTH[_-]?TOKEN)/i;
 const PLACEHOLDER_RE =
-  /^(changeme|change[-_]me|x{2,}|todo|placeholder|example|dummy|test|dev|none|null|undefined|your[-_ ].*|<.*>|\.\.\.|secret|password)$/i;
+  /^(changeme|change[-_]me|x{2,}|todo|placeholder|example|dummy|test|dev|none|null|undefined|your[-_ ].*|<.*>|\.\.\.|secret|password|postgres)$/i;
 
 const envVarName = (node: AstNode | null | undefined): string | null => {
   if (!node) return null;

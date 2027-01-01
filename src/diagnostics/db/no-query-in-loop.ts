@@ -12,7 +12,8 @@ import {
   unwrapChain,
 } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
-import { constInitializer } from "../../core/scope.ts";
+import { isComposedByHand } from "../../core/list-size.ts";
+import { constInitializer, fixedNumber } from "../../core/scope.ts";
 import { isDbReceiver, isTransactionHandle } from "../../core/db-receiver.ts";
 import {
   FILTER_METHODS,
@@ -70,15 +71,16 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *     there is no single query to batch into. A whole subquery, `FROM (${sql})`, is no
  *     different.
  *
- *  6. A LIST FIXED BY THE CODE — `for (const field of ["a", "b", "c"])`,
+ *  6. A LIST FIXED BY THE CODE — `for (const field of ["a", "b", "c"])`, rows read `.limit(20)`,
  *     `Object.keys(ALL_ROLES)`, `for (let i = 0; i < 3; i++)`. The number of
  *     queries is set when the code is written and does not grow with the data,
- *     which is what makes an N+1 dangerous.
+ *     which is what makes an N+1 dangerous. The loop around it is judged instead:
+ *     `for (const o of orders) for (const kind of ["a", "b"])` grows with the orders.
  *
  *  7. A LIST OF STATEMENTS — `for (const stmt of statements) await db.query(stmt)`,
  *     `const { query, values } = queries[i]`: the loop supplies the SQL itself.
  *     Each pass runs a different statement (a migration file, a dump being
- *     restored), so there is no one query to batch them into.
+ *     restored, a saved segment), so there is no one query to batch them into.
  *
  *  8. AN ENTITY BUILT IN MEMORY — TypeORM's and MikroORM's `repository.create(data)`
  *     returns an object and sends nothing; the `save(entity)` after it is the query,
@@ -117,6 +119,13 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *     reported already. And a loop that takes back what earlier passes wrote and gives up,
  *     `for (const c of claimed) await undo(c); return failed;`: it runs once, for a few rows.
  *
+ * 16. A PACED LOOP — `await sleep(200)` in every pass: it spares an outside service, takes
+ *     its time on purpose, and mostly reads each row again just before it acts on it.
+ *
+ * 17. A FEW THINGS PUT TOGETHER BY HAND — the cards of an ad, the discounts on one order, as
+ *     they came with the request (`isComposedByHand`). Rows a query found are not that, and
+ *     inserting them one by one is still reported: a bulk insert takes the list as it is.
+ *
  * A `for…of`/`for…in` loop iterates a collection by construction, so shapes
  * 2, 3 and 4 do not apply to it.
  *
@@ -154,7 +163,7 @@ const LOOP_TYPES = new Set([
   "DoWhileStatement",
 ]);
 
-/** The nearest enclosing loop, but stop at a function boundary. */
+/** The nearest loop that runs this, but stop at a function boundary. */
 const enclosingLoopInSameFunction = (node: AstNode): AstNode | null => {
   let cur: AstNode | null | undefined = node.parent;
   while (cur) {
@@ -195,8 +204,8 @@ const runsAtMostOnce = (node: AstNode, loop: AstNode): boolean => {
   let cur: AstNode = node;
   for (const [i, block] of chain.entries()) {
     if (block.type === "BlockStatement" || block.type === "StaticBlock") {
-      // A `break` here leaves the loop only if no switch sits between this block and the loop.
-      const crossesSwitch = chain.slice(i + 1).some((n) => n.type === "SwitchStatement");
+      // A `break` here leaves the loop only if no switch, or loop of its own, sits between.
+      const crossesSwitch = chain.slice(i + 1).some((n) => n.type === "SwitchStatement" || LOOP_TYPES.has(n.type));
       const body = block.body as AstNode[];
       const at = body.indexOf(cur);
       for (const later of at >= 0 ? body.slice(at + 1) : []) {
@@ -379,6 +388,8 @@ const comesFromLoopElement = (raw: AstNode | null | undefined, loop: AstNode, ct
   if (n.type === "CallExpression") {
     return TEXT_METHODS.has(getMethodName(n) ?? "") && comesFromLoopElement(n.callee?.object, loop, ctx, hops);
   }
+  // `${segment.query} LIMIT ${segment.count}`: the element's statement, with something added.
+  if (n.type === "TemplateLiteral") return String((n.quasis as AstNode[])[0]?.value?.cooked ?? "").trim() === "" && comesFromLoopElement((n.expressions as AstNode[])[0], loop, ctx, hops);
   if (n.type !== "Identifier") return false;
   const binding = ctx.scope.resolveIdentifier(n);
   if (!binding || !within(binding.declNode, loop)) return false;
@@ -386,9 +397,12 @@ const comesFromLoopElement = (raw: AstNode | null | undefined, loop: AstNode, ct
   return binding.kind === "const" && comesFromLoopElement(binding.initNode, loop, ctx, hops - 1);
 };
 
-const runsListedStatement = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean =>
-  STATEMENT_METHODS.has(getMethodName(node) ?? "") &&
-  comesFromLoopElement((node.arguments as AstNode[])?.[0], loop, ctx, 4);
+const runsListedStatement = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const given = (node.arguments as AstNode[] | undefined)?.[0];
+  // `clickhouse.query({ query: segment.query })`
+  const text = given?.type === "ObjectExpression" ? (["query", "sql", "text"].map((key) => getObjectProperty(given, key)?.value as AstNode | undefined).find(Boolean) ?? null) : given;
+  return STATEMENT_METHODS.has(getMethodName(node) ?? "") && comesFromLoopElement(text, loop, ctx, 4);
+};
 
 /** Counting loops up to this literal bound are a fixed handful of queries. */
 const FIXED_COUNT_LIMIT = 20;
@@ -411,7 +425,7 @@ const pushesOnce = (call: AstNode, list: AstNode): boolean => {
 };
 
 /** A literal array or object, or a `const` bound to one that nothing grows out of sight. */
-const isFixedLiteral = (raw: AstNode | null | undefined, ctx: DiagnosticContext, objects: boolean): boolean => {
+const isFixedLiteral = (raw: AstNode | null | undefined, ctx: LoopContext, objects: boolean): boolean => {
   const n = unwrapType(raw);
   if (n?.type === "ArrayExpression") return !(n.elements as (AstNode | null)[]).some((e) => !e || e.type === "SpreadElement");
   if (n?.type === "ObjectExpression") return objects && !(n.properties as AstNode[]).some((p) => p.type !== "Property");
@@ -442,12 +456,59 @@ const walksShortAnswer = (loop: AstNode, module: ModuleFacts, graph: ProjectGrap
   return returned.length > 0 && returned.every((r) => r?.type === "ArrayExpression" && !(r.elements as (AstNode | null)[]).some((e) => e?.type === "SpreadElement"));
 };
 
+/** What a loop contains does not change, and a long body asks about it for each of its calls. */
+const onceIn = <T>(compute: (loop: AstNode) => T): ((loop: AstNode) => T) => {
+  const known = new WeakMap<AstNode, { value: T }>();
+  return (loop) => {
+    let found = known.get(loop);
+    if (!found) known.set(loop, (found = { value: compute(loop) }));
+    return found.value;
+  };
+};
+
+type LoopContext = Pick<DiagnosticContext, "scope" | "program">;
+
+const fixedLoops = new WeakMap<AstNode, boolean>();
+
 /** Shape 6: does this loop walk a list whose length the code fixes? */
-const iteratesFixedList = (loop: AstNode, ctx: DiagnosticContext): boolean => {
+const iteratesFixedList = (loop: AstNode, ctx: LoopContext): boolean => {
+  let fixed = fixedLoops.get(loop);
+  if (fixed === undefined) fixedLoops.set(loop, (fixed = walksFixedList(loop, ctx)));
+  return fixed;
+};
+
+/** The number written here, held by a constant, or by a `static readonly` member of a class in this file. */
+const writtenNumber = (raw: AstNode | null | undefined, ctx: LoopContext): number | null => {
+  const n = unwrapChain(raw);
+  if (n?.type !== "MemberExpression" || n.computed || n.object?.type !== "Identifier") return fixedNumber(n, ctx.scope);
+  const owner = ctx.scope.resolveIdentifier(n.object as AstNode)?.declNode;
+  const classNode = owner?.type === "Identifier" ? owner.parent : owner;
+  const member = (classNode?.body?.body as AstNode[] | undefined)?.find((m) => m.type === "PropertyDefinition" && m.static && m.readonly && !m.computed && m.key?.name === n.property.name);
+  return member ? fixedNumber(member.value as AstNode, ctx.scope) : null;
+};
+
+/** `const due = await Lead.find(q).limit(20).lean()`, `findMany({ take: 10 })`: rows, but never more than a few. */
+const readsAFew = (raw: AstNode | null | undefined, ctx: LoopContext): boolean => {
+  const named = raw?.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(raw)) : raw;
+  let call = named?.type === "AwaitExpression" ? unwrapChain(named.argument as AstNode) : null;
+  const isFew = (size: AstNode | null | undefined): boolean => {
+    const count = writtenNumber(size, ctx);
+    return count !== null && count > 0 && count <= FIXED_COUNT_LIMIT;
+  };
+  for (; call?.type === "CallExpression"; call = unwrapChain(unwrapChain(call.callee as AstNode)?.object as AstNode | undefined)) {
+    const given = (call.arguments as AstNode[])[0];
+    if (/^(?:limit|take)$/.test(getMethodName(call) ?? "")) return isFew(given);
+    const options = given?.type === "ObjectExpression" ? (getObjectProperty(given, "take") ?? getObjectProperty(given, "limit")) : null;
+    if (options && /^find(?:Many|All)?$/.test(getMethodName(call) ?? "")) return isFew(options.value as AstNode);
+  }
+  return false;
+};
+
+const walksFixedList = (loop: AstNode, ctx: LoopContext): boolean => {
   if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") {
     const right = unwrapType(loop.right as AstNode);
     if (loop.type === "ForInStatement") return isFixedLiteral(right, ctx, true);
-    if (isFixedLiteral(right, ctx, false)) return true;
+    if (isFixedLiteral(right, ctx, false) || readsAFew(right, ctx)) return true;
     // `for (const [i, field] of FIELDS.entries())`
     if (right?.type === "CallExpression" && getMethodName(right) === "entries" && isFixedLiteral(right.callee?.object, ctx, false)) return true;
     // `Object.keys(ROLES)` / `.values` / `.entries` of a literal object.
@@ -466,6 +527,53 @@ const iteratesFixedList = (loop: AstNode, ctx: DiagnosticContext): boolean => {
   return bound?.type === "Literal" && typeof bound.value === "number" && bound.value <= FIXED_COUNT_LIMIT;
 };
 
+/**
+ * The loop to judge a query by. In `for (const o of orders) for (const kind of ["a", "b"])`
+ * the inner one only doubles each pass: it is the orders that grow.
+ */
+const growingLoop = (node: AstNode, ctx: LoopContext): AstNode | null => {
+  let loop = enclosingLoopInSameFunction(node);
+  while (loop && iteratesFixedList(loop, ctx)) loop = enclosingLoopInSameFunction(loop);
+  return loop;
+};
+
+/**
+ * Does the growing loop send this same query itself as well, beside the fixed loop? That one
+ * is reported, and this is another try of it: `for (const m of [{ id }, { code }]) …; update({ _id })`.
+ */
+const isSentBeside = (node: AstNode, loop: AstNode): boolean => {
+  const inner = enclosingLoopInSameFunction(node);
+  const name = getCalleeName(node);
+  return inner !== loop && name !== null && collectDescendants(loop.body as AstNode, (n) => n.type === "CallExpression" && getCalleeName(n) === name && enclosingLoopInSameFunction(n) === loop).length > 0;
+};
+
+const SLEEPS = /(?:^|[a-z])(?:sleep|delay|pause)$/i;
+/** In milliseconds: about what a batched query would save in one pass. */
+const SHORT_PAUSE = 50;
+
+/** `await sleep(200)`, `await new Promise((done) => setTimeout(done, 200))`. */
+const isPause = (n: AstNode): boolean => {
+  const waited = n.type === "AwaitExpression" ? unwrapChain(n.argument as AstNode) : null;
+  const timer =
+    waited?.type === "NewExpression" && getCalleeName(waited) === "Promise"
+      ? findDescendant(waited, (c) => c.type === "CallExpression" && getCalleeName(c) === "setTimeout")
+      : waited?.type === "CallExpression" && SLEEPS.test((getCalleeName(waited) ?? "").split(".").pop()!)
+        ? waited
+        : null;
+  const time = timer && (timer.arguments as AstNode[])[timer === waited ? 0 : 1];
+  return !!time && !(time.type === "Literal" && Number(time.value) < SHORT_PAUSE);
+};
+
+/** Shape 16: does every pass that goes through wait on purpose? A pause in a branch or after a failure is not that. */
+const isPaced = onceIn((loop) =>
+  collectDescendants(loop.body as AstNode, isPause, (n) => isFunctionLike(n) || LOOP_TYPES.has(n.type)).some((pause) => {
+    for (let n = pause.parent as AstNode; n !== loop; n = n.parent as AstNode) {
+      if (!/^(?:Expression|Block|Try)Statement$/.test(n.type)) return false;
+    }
+    return true;
+  }),
+);
+
 /** Is this per-iteration query actually an N+1 — one query per element of a collection? */
 const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
   // A query in a loop's TEST or UPDATE re-runs unconditionally every iteration
@@ -481,7 +589,7 @@ const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext)
     }
   }
   if (runsAtMostOnce(node, loop) || namesTableFromLoop(node, loop, ctx)) return false;
-  if (iteratesFixedList(loop, ctx) || runsListedStatement(node, loop, ctx)) return false;
+  if (runsListedStatement(node, loop, ctx) || isPaced(loop)) return false;
   if (queriesWholeElement(node, loop, ctx) || followsChain(node, loop, ctx) || loadsOnce(node, loop, ctx)) return false;
   if (recordsClaim(node, loop, ctx) || picksDatabase(node, loop, ctx)) return false;
   if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") return true;
@@ -509,16 +617,6 @@ const isWrite = (n: AstNode): boolean => n.type === "AssignmentExpression" || n.
 
 /** The variable an assignment changes: `x = …`, `x.y = …`, `x++`. */
 const writtenName = (write: AstNode): string | null => rootObjectName((write.left ?? write.argument) as AstNode);
-
-/** What a loop contains does not change, and a long body asks about it for each of its calls. */
-const onceIn = <T>(compute: (loop: AstNode) => T): ((loop: AstNode) => T) => {
-  const known = new WeakMap<AstNode, { value: T }>();
-  return (loop) => {
-    let found = known.get(loop);
-    if (!found) known.set(loop, (found = { value: compute(loop) }));
-    return found.value;
-  };
-};
 
 const writesIn = onceIn((loop) => new Set(collectDescendants(loop, isWrite).map(writtenName)));
 const assignmentsIn = onceIn((loop) => collectDescendants(loop, (n) => n.type === "AssignmentExpression" && n.left?.type === "Identifier", isFunctionLike));
@@ -826,6 +924,7 @@ const isModelInsert = (node: AstNode, file: LoopFile): boolean => {
 
 const DUPLICATE_KEY = /^(?:11000|23505|1062|P2002|ER_DUP_ENTRY|.*(?:duplicate|unique).*)$/i;
 
+const INSERTS_ROW = /^(?:create|insert|insertOne)$/;
 const ADDS_ROW = /^(?:create|insert|insertOne|save|upsert|add)$/;
 
 /**
@@ -968,8 +1067,8 @@ export const noQueryInLoop = defineDiagnostic({
     return {
       CallExpression: (node) => {
         const kind = isQuery(node, ctx) ? "query" : isTransactionQuery(node, ctx) ? "transaction" : isModelInsert(node, ctx) ? "insert" : mayBeWrapper(node, ctx) ? "wrapper" : null;
-        const loop = kind && enclosingLoopInSameFunction(node);
-        if (!loop || expectsDuplicate(node, loop) || answersFailure(node, loop, ctx)) return;
+        const loop = kind && growingLoop(node, ctx);
+        if (!loop || isSentBeside(node, loop) || expectsDuplicate(node, loop) || answersFailure(node, loop, ctx)) return;
         if (kind === "query") {
           if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) ctx.report(node, perQuery);
         } else if (kind === "transaction") {
@@ -982,14 +1081,14 @@ export const noQueryInLoop = defineDiagnostic({
       },
       TaggedTemplateExpression: (node) => {
         if (!isAwaitedSqlTag(node)) return;
-        const loop = enclosingLoopInSameFunction(node);
+        const loop = growingLoop(node, ctx);
         if (loop && isListQuery(node, loop)) ctx.report(node, perQuery);
       },
     };
   },
   // Drops a wrapper call whose class was not found or does not query, and shape 13.
   refute: (node, { module, graph, settles }) => {
-    const loop = enclosingLoopInSameFunction(node);
+    const loop = growingLoop(node, module);
     if (!loop) return false;
     if (walksShortAnswer(loop, module, graph)) return true;
     const proof = queryProofOf(graph, settles);
@@ -997,6 +1096,7 @@ export const noQueryInLoop = defineDiagnostic({
     const inserts = !named && isModelInsert(node, module);
     const wrapper = named || inserts ? null : proof.wrapperOf(node, module);
     if (!named && !inserts && !wrapper) return true;
+    if (!inserts && !INSERTS_ROW.test(getMethodName(node) ?? "") && loop.type === "ForOfStatement" && isComposedByHand(loop.right as AstNode, module, graph)) return true;
     const writes = inserts || (wrapper ? wrapper.writes : isWriteQuery(node, module));
     return writes && recordsOutsideWork(node, loop, module, proof, !named);
   },

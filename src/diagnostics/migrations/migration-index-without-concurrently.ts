@@ -9,6 +9,7 @@ import {
   positionOf,
   splitStatements,
 } from "./context.ts";
+import { schemaBefore } from "./history.ts";
 
 /**
  * A Postgres `CREATE INDEX` on an existing table, without `CONCURRENTLY`.
@@ -47,6 +48,9 @@ import {
  *     the keyword itself used elsewhere. No evidence, no finding, which matches
  *     this module's stated bias toward silence.
  *
+ * Silent as well on `IF NOT EXISTS` for an index an earlier migration made (`history.ts`),
+ * and where a comment says why the build is not concurrent.
+ *
  * One finding per table in a file: the edit is the same for each index on it.
  *
  * And the usual one: a `down`/rollback region is excluded, because dropping and
@@ -55,7 +59,10 @@ import {
 
 /** `CREATE [UNIQUE] INDEX [CONCURRENTLY] [IF NOT EXISTS] [name] ON table` */
 const CREATE_INDEX_RE =
-  /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:(?!ON\b)\S+\s+)?ON\s+(?:ONLY\s+)?([^\s(]+)/i;
+  /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+(CONCURRENTLY\s+)?(?:(IF\s+NOT\s+EXISTS)\s+)?(?:(?!ON\b)(\S+)\s+)?ON\s+(?:ONLY\s+)?([^\s(]+)/i;
+
+/** A comment that says the index is deliberately not built concurrently. */
+const DECIDED_AGAINST_RE = /--.*(?:\bnon-|\b(?:not|without|cannot|can't|instead\s+of)\s+(?:(?:use|using|run|be|built|build)\s+)*[`"']?)CONCURRENTLY\b/i;
 
 export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
   id: "migration-index-without-concurrently",
@@ -76,6 +83,10 @@ export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
     // dialect the recommendation might be impossible to follow, so say nothing.
     if (!POSTGRES_EVIDENCE_RE.test(ctx.content)) return;
 
+    // `-- Plain, not CONCURRENTLY: the migrator opens a transaction` is a decision, written
+    // down. Naming the keyword beside a statement that uses it says nothing of the others.
+    if (DECIDED_AGAINST_RE.test(ctx.content) && !file.units.some((u) => /\bCONCURRENTLY\b/i.test(u.text))) return;
+
     /** Tables this migration creates — their indexes lock nothing. */
     const createdTables = createdTablesIn(file);
 
@@ -93,9 +104,11 @@ export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
         // Already concurrent — nothing to say.
         if (match[1]) continue;
 
-        const table = normalizeIdentifier(match[2] ?? "");
+        const table = normalizeIdentifier(match[4] ?? "");
         // A table born in this migration has no rows and no readers.
         if (table === "" || createdTables.has(table) || reported.has(table)) continue;
+        // The index is there since an earlier migration: this builds nothing.
+        if (match[2] && match[3] && schemaBefore(ctx.filePath, ctx.content)?.hasIndex(normalizeIdentifier(match[3]), table)) continue;
         reported.add(table);
 
         const at = positionOf(file.lineStarts, abs(match.index));

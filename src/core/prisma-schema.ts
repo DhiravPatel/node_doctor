@@ -13,6 +13,9 @@
  * Deterministic: models, fields, and enums are returned in source order.
  */
 
+import { dirname, isAbsolute, join } from "node:path";
+import { readSettingsFile } from "./safe-fs.ts";
+
 export interface PrismaField {
   name: string;
   type: string;
@@ -43,6 +46,8 @@ export interface PrismaModel {
    * silently license the scan this is meant to find.
    */
   indexedFields: string[];
+  /** What names one row: `[["id"], ["userId", "parentId"]]`, from `@id`, `@unique`, `@@id` and `@@unique`. */
+  uniqueKeys: string[][];
 }
 
 export interface PrismaEnum {
@@ -147,6 +152,19 @@ const indexedFieldNames = (body: string, fields: ReadonlyArray<{ name: string }>
   }
 
   return [...indexed].sort();
+};
+
+/** Each column, or group of columns, that no two rows share. */
+const uniqueKeysOf = (body: string): string[][] => {
+  const lines = body.split(/\r?\n/).map((l) => l.trim());
+  const keys = lines.filter((l) => !l.startsWith("@") && /\s@(?:id|unique)\b/.test(l.replace(/"[^"]*"/g, '""'))).map((l) => [l.split(/\s+/)[0]!]);
+  for (const m of body.matchAll(/@@(?:unique|id)\s*\(/g)) {
+    const list = /\[([^\]]*)\]/.exec(attributeArgs(body, m.index + m[0].length).args)?.[1];
+    // `email(sort: Desc, length: 10)` has a comma of its own.
+    const columns = (list ?? "").replace(/\([^)]*\)/g, "").split(",").map(bareFieldRef).filter(Boolean);
+    if (columns.length > 0) keys.push(columns);
+  }
+  return keys;
 };
 
 const compoundAliases = (body: string): string[] => {
@@ -256,6 +274,7 @@ export const parsePrismaSchema = (sources: string[]): PrismaSchema => {
         fields,
         compoundAliases: compoundAliases(body),
         indexedFields: indexedFieldNames(body, fields),
+        uniqueKeys: uniqueKeysOf(body),
       });
     }
   }
@@ -270,4 +289,41 @@ export const parsePrismaSchema = (sources: string[]): PrismaSchema => {
   }
 
   return { models, enums };
+};
+
+/** Where a schema is, seen from a folder above the code that queries it. */
+const SCHEMA_PLACES = ["", "prisma", ...["", "packages/"].flatMap((at) => ["db", "database", "prisma"].flatMap((name) => [`${at}${name}`, `${at}${name}/prisma`]))].map((folder) => join(folder, "schema.prisma"));
+const MAX_FOLDERS_UP = 10;
+
+interface KnownSchemas {
+  byFolder: Map<string, PrismaSchema | null>;
+  byPath: Map<string, PrismaSchema>;
+}
+const schemasOf = new WeakMap<object, KnownSchemas>();
+
+/**
+ * The Prisma schema that a file's queries are checked against: the nearest one, beside the
+ * file or beside a folder above it. Null when there is none. `scan` is the project graph,
+ * which keeps what was read for one scan.
+ */
+export const prismaSchemaFor = (filePath: string, scan: object): PrismaSchema | null => {
+  if (!isAbsolute(filePath)) return null;
+  const known = schemasOf.get(scan) ?? { byFolder: new Map(), byPath: new Map() };
+  schemasOf.set(scan, known);
+  const nearest = (folder: string, up: number): PrismaSchema | null => {
+    const before = known.byFolder.get(folder);
+    if (before !== undefined) return before;
+    let found: PrismaSchema | null = null;
+    for (const place of SCHEMA_PLACES) {
+      const path = join(folder, place);
+      const text = known.byPath.has(path) ? null : readSettingsFile(path);
+      if (text !== null) known.byPath.set(path, parsePrismaSchema([text]));
+      found = known.byPath.get(path) ?? null;
+      if (found) break;
+    }
+    if (!found && up > 0 && dirname(folder) !== folder) found = nearest(dirname(folder), up - 1);
+    known.byFolder.set(folder, found);
+    return found;
+  };
+  return nearest(dirname(filePath), MAX_FOLDERS_UP);
 };

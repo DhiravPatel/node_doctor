@@ -1,8 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { importedName } from "../../core/import-source.ts";
-import { collectDescendants } from "../../core/walk.ts";
-import { findAncestor, isFunctionLike, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
+import { findAncestor, getCalleeName, isFunctionLike, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 
 /**
  * TLS certificate verification turned off. `rejectUnauthorized: false` (on an
@@ -23,6 +23,9 @@ import { findAncestor, isFunctionLike, staticMemberPath, unwrapChain } from "../
  * (`ssl = { rejectUnauthorized: false }`) is silent only when the condition NAMES the
  * opt-in, because `isCloudUrl ? { rejectUnauthorized: false } : {}` turns
  * verification off for everyone in production.
+ *
+ * A raw `tls.connect({ rejectUnauthorized: false })` in a file that then reads the socket's
+ * `authorized` checks the certificate by hand, which is how an inspector has to work.
  *
  * Fires when: verification is explicitly disabled. Stays silent otherwise.
  */
@@ -102,6 +105,13 @@ const isIgnoredByClickHouse = (property: AstNode, { program, scope }: Pick<Diagn
   return property.parent?.type === "ObjectExpression" && isTlsOption(property.parent);
 };
 
+/** `tls.connect({ rejectUnauthorized: false })` whose file reads `socket.authorized` itself. */
+const isCheckedByHand = (property: AstNode, { program }: Pick<DiagnosticContext, "program">): boolean => {
+  const call = property.parent?.parent;
+  if (call?.type !== "CallExpression" || !/^(?:tls\.)?connect$/.test(getCalleeName(call) ?? "")) return false;
+  return findDescendant(program, (n) => n.type === "MemberExpression" && !n.computed && /^(?:authorized|authorizationError)$/.test(n.property?.name)) !== null;
+};
+
 export const noDisabledTlsVerification = defineDiagnostic({
   id: "no-disabled-tls-verification",
   title: "TLS certificate verification disabled",
@@ -116,7 +126,7 @@ export const noDisabledTlsVerification = defineDiagnostic({
       const key = node.key;
       const keyName = key?.type === "Identifier" ? key.name : key?.type === "Literal" ? key.value : null;
       if (keyName !== "rejectUnauthorized" && keyName !== "strictSSL") return;
-      if (node.value?.type === "Literal" && node.value.value === false && !isOperatorOptIn(node) && !isIgnoredByClickHouse(node, ctx)) {
+      if (node.value?.type === "Literal" && node.value.value === false && !isOperatorOptIn(node) && !isIgnoredByClickHouse(node, ctx) && !isCheckedByHand(node, ctx)) {
         ctx.report(node, `\`${keyName}: false\` disables TLS certificate verification — the client will accept any certificate, enabling man-in-the-middle.`);
       }
     },

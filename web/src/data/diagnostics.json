@@ -1070,7 +1070,7 @@
     },
     {
       "id": "no-error-response-with-success-status",
-      "title": "Caught error returned to the client with a 2xx status",
+      "title": "Caught error hidden from the client: a 2xx status, or no answer at all",
       "category": "Bugs",
       "severity": "error",
       "scope": "file",
@@ -1083,7 +1083,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Return a status that matches what happened — 500 for an unexpected failure, 4xx where the caller can fix it. A 2xx makes `res.ok` true, resolves axios instead of rejecting, and records a success in APM and uptime checks, so the endpoint reports a 100% success rate while it is failing and no alert fires. The JSON body saying `success: false` is read by nothing that routes, retries, or alerts."
+      "recommendation": "Return a status that matches what happened — 500 for an unexpected failure, 4xx where the caller can fix it. A 2xx makes `res.ok` true, resolves axios instead of rejecting, and records a success in APM and uptime checks, so the endpoint reports a 100% success rate while it is failing and no alert fires. The JSON body saying `success: false` is read by nothing that routes, retries, or alerts. A `catch` that sends nothing at all is no better: the client gets an empty 200 or waits for an answer that never comes."
     },
     {
       "id": "no-eval-with-input",
@@ -1441,9 +1441,7 @@
         "ai",
         "injection"
       ],
-      "requires": [
-        "ai"
-      ],
+      "requires": [],
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
@@ -1893,9 +1891,7 @@
         "ai",
         "injection"
       ],
-      "requires": [
-        "ai"
-      ],
+      "requires": [],
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
@@ -2125,7 +2121,8 @@
       "requires": [],
       "requiresAny": [
         "express",
-        "hono"
+        "hono",
+        "adonis"
       ],
       "disabledWhen": [
         "fastify"
@@ -3062,15 +3059,17 @@
         "prisma",
         "transaction"
       ],
-      "requires": [
-        "prisma"
+      "requires": [],
+      "requiresAny": [
+        "prisma",
+        "drizzle",
+        "mongoose"
       ],
-      "requiresAny": [],
       "disabledWhen": [
         "ambient-transaction"
       ],
       "optIn": false,
-      "recommendation": "Wrap both writes in `prisma.$transaction(async (tx) => { … })` and issue them on `tx`. Outside a transaction each statement commits on its own, so if the second write fails the first is already durable and nothing undoes it — leaving a record the rest of the system believes cannot exist (a parent with no child, a balance moved with no ledger row). Nothing errors at the time; it surfaces later, far from the cause."
+      "recommendation": "Wrap both writes in `prisma.$transaction(async (tx) => { … })` and issue them on `tx`. Outside a transaction each statement commits on its own, so if the second write fails the first is already durable and nothing undoes it — leaving a record the rest of the system believes cannot exist (a parent with no child, a balance moved with no ledger row). Nothing errors at the time; it surfaces later, far from the cause. The same goes for rows that are deleted and then inserted again: if the insert fails, the old rows are gone."
     },
     {
       "id": "no-url-as-filesystem-path",

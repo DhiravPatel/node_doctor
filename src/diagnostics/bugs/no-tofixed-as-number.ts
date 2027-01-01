@@ -36,7 +36,7 @@ import type { Binding } from "../../core/scope.ts";
  * Where the analysis cannot PROVE the other operand is numeric, it stays silent —
  * uncertainty resolves to silence, never to a report.
  *
- * Two clauses, and only two:
+ * Three clauses, and only three:
  *
  *   - **Concatenation where addition was meant.** A `+` (or `+=`) with a
  *     formatted-string operand and an operand that is provably numeric: a numeric
@@ -51,6 +51,8 @@ import type { Binding } from "../../core/scope.ts";
  *     and therefore work — verified: `(100).toFixed(2) == 100` is `true`. So are
  *     `<`/`>`/`<=`/`>=`, which coerce too: `(100).toFixed(2) > 99` is `true`.
  *     Reporting either would be reporting correct code.
+ *   - **An ordering of two formatted strings.** With a string on both sides `<` and `>`
+ *     compare character by character: `(9).toFixed(2) > (10).toFixed(2)` is `true`.
  *
  * Silent, each for a reason that is structural rather than a guess:
  *
@@ -218,6 +220,8 @@ export const noTofixedAsNumber = defineDiagnostic({
 
     const CONCATENATION =
       "`toFixed` returns a STRING, so this `+` concatenates instead of adding — the digits are jammed together (`(100).toFixed(2) + (18).toFixed(2)` is `\"100.0018.00\"`, and a `sum` seeded at 0 becomes `\"018.00\"`). Nothing throws, and the wrong value keeps flowing into whatever stores or sends it.";
+    const ORDERING =
+      "Both sides are STRINGS, so this compares them character by character and not by size — `(9).toFixed(2) > (10).toFixed(2)` is `true`, because \"9\" comes after \"1\". The answer is right only while both numbers have the same number of digits.";
     const IMPOSSIBLE =
       "`toFixed` returns a STRING and `===` does not coerce, so this comparison is ALWAYS false and the branch is dead — verified: `(100).toFixed(2) === 100` is `false`. Compare numbers, or compare the string to a string.";
 
@@ -243,7 +247,12 @@ export const noTofixedAsNumber = defineDiagnostic({
           return;
         }
 
-        // `==`/`!=` coerce and work; `<`/`>` coerce and work. Only strict
+        if (["<", ">", "<=", ">="].includes(node.operator as string)) {
+          if (isFormattedString(left) && isFormattedString(right)) ctx.report(node, ORDERING, { recommendation: "Compare the numbers themselves, or `Number(a.toFixed(2)) > Number(b.toFixed(2))` if the rounding matters." });
+          return;
+        }
+
+        // `==`/`!=` coerce and work; `<`/`>` against a number coerce and work. Only strict
         // equality against a number is unreachable.
         if (node.operator !== "===" && node.operator !== "!==") return;
         if (isFormattedString(left) && isNumericLiteral(right)) ctx.report(node, IMPOSSIBLE);

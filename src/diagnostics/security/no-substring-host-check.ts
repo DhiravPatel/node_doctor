@@ -12,6 +12,7 @@ import {
   staticMemberPath,
   unwrapChain,
 } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { findDescendant } from "../../core/walk.ts";
 
 /**
@@ -81,6 +82,9 @@ import { findDescendant } from "../../core/walk.ts";
  *     reported its `normalizeRepoUrl`, which rewrites an SSH remote read out of
  *     the project's package.json, and the branch's EFFECT is what separates a
  *     rewrite from an allowlist.
+ *
+ *     `return url.replace("github.com", "raw.…")` next to `return url` is the same thing,
+ *     and so is writing back to the setting the value was read from.
  *
  *   - The branch does not merely LABEL it (`return "github"`), and the value is not
  *     the server's own setting (`WEBAPP_URL`), which no caller chooses.
@@ -191,19 +195,54 @@ const isBooleanGate = (node: AstNode): boolean => {
  * project's own package.json — a false positive, and the shape a gate check alone
  * cannot tell from an allowlist. The branch's EFFECT is what separates them.
  */
-const isNormalizingBranch = (node: AstNode, receiver: AstNode): boolean => {
+const isNormalizingBranch = (node: AstNode, receiver: AstNode, ctx: DiagnosticContext): boolean => {
   const root = unwrapChain(receiver);
   if (!root || root.type !== "Identifier") return false;
   const name = String(root.name);
   const branch = findAncestor(node, (n) => n.type === "IfStatement" || n.type === "ConditionalExpression");
   if (!branch) return false;
+  // `const url = app.pollUrl; if (url.includes("a.com")) app.pollUrl = "https://b.com"`.
+  const source = constInitializer(ctx.scope.resolveIdentifier(root));
+  const isSource = (path: string): boolean => source !== null && findDescendant(source, (n) => n.type === "MemberExpression" && staticMemberPath(n) === path) !== null;
   return (
     findDescendant(branch, (n) => {
       if (n.type !== "AssignmentExpression") return false;
       const left = unwrapChain(n.left as AstNode);
-      return left?.type === "Identifier" && String(left.name) === name;
+      if (left?.type === "Identifier") return String(left.name) === name;
+      const path = left?.type === "MemberExpression" ? staticMemberPath(left) : null;
+      return path !== null && isSource(path);
     }) !== null
   );
+};
+
+/** The value under `url.replace(…).replace(…)`, or null when nothing is replaced. */
+const rewrittenValue = (node: AstNode | null | undefined): AstNode | null => {
+  let at = unwrapChain(node);
+  let replaced = false;
+  while (at?.type === "CallExpression" && /^(?:replace|replaceAll|trim)$/.test(getMethodName(at) ?? "")) {
+    replaced ||= getMethodName(at) !== "trim";
+    at = unwrapChain((unwrapChain(at.callee as AstNode)?.object as AstNode | undefined) ?? null);
+  }
+  return replaced ? at : null;
+};
+
+/**
+ * `if (url.includes("github.com")) return url.replace(…); return url;` changes the spelling
+ * of one host and passes every other value on, so a match admits nothing.
+ */
+const returnsRewritten = (node: AstNode, receiver: AstNode): boolean => {
+  const name = unwrapChain(receiver);
+  const decision = decisionOf(node);
+  if (name?.type !== "Identifier" || !decision?.matched) return false;
+  const isName = (n: AstNode | null | undefined): boolean => n?.type === "Identifier" && n.name === name.name;
+  const { owner } = decision;
+  if (owner.type === "ConditionalExpression") return isName(rewrittenValue(owner.consequent)) && isName(owner.alternate);
+  if (owner.type !== "IfStatement") return false;
+  const statement = onlyStatement(owner.consequent);
+  if (statement?.type !== "ReturnStatement" || !isName(rewrittenValue(statement.argument))) return false;
+  const siblings = (owner.parent?.body as AstNode[] | undefined) ?? [];
+  const next = owner.alternate ? onlyStatement(owner.alternate) : Array.isArray(siblings) ? siblings[siblings.indexOf(owner) + 1] : null;
+  return next?.type === "ReturnStatement" && isName(next.argument);
 };
 
 /** The one statement a branch runs, unwrapped from its braces. */
@@ -316,7 +355,7 @@ export const noSubstringHostCheck = defineDiagnostic({
 
       if (method === "indexOf" ? !indexOfIsGate(node) : !isBooleanGate(node)) return;
       // A branch that rewrites the tested value is normalization, not admission.
-      if (isNormalizingBranch(node, receiver) || onlyLabels(node) || isOwnSetting(receiver, ctx)) return;
+      if (isNormalizingBranch(node, receiver, ctx) || returnsRewritten(node, receiver) || onlyLabels(node) || isOwnSetting(receiver, ctx)) return;
       if (refusesMatch(node) && !looksCallerControlled(receiver, ctx.taintedBindings)) return;
 
       if (parsedHost) {
@@ -330,6 +369,16 @@ export const noSubstringHostCheck = defineDiagnostic({
         ctx.report(
           node,
           `This gates on a **substring of a hostname**, and ${bypass} — measured, \`"nottrusted.com".endsWith("trusted.com")\` is \`true\` and \`"trusted.com.evil.com".startsWith("trusted.com")\` is \`true\`. Compare the hostname exactly (\`=== "${literal}"\`), and for subdomains use a **dot-prefixed** suffix (\`.endsWith(".${literal.replace(/^\./, "")}")\`) — the leading dot is what makes it a boundary rather than a substring.`,
+        );
+        return;
+      }
+
+      // An origin is scheme and host and nothing after, so only the front can be forged.
+      if (method === "endsWith" && name.endsWith("origin")) {
+        if (/^\.|:\/\//.test(literal)) return;
+        ctx.report(
+          node,
+          `\`https://evil${literal}\` ends with \`${literal}\` too, and anyone can register that name. A page there passes this check. Compare the whole origin instead (\`origin === "https://${literal}"\`), and for subdomains test for \`".${literal}"\` with the leading dot.`,
         );
         return;
       }

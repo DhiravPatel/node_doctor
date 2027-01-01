@@ -1,9 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { findAncestor, isFunctionLike } from "../../core/ast.ts";
+import { findAncestor, getCalleeName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { collectDescendants } from "../../core/walk.ts";
 import { isTestFile } from "../../core/test-file.ts";
-import type { Binding } from "../../core/scope.ts";
+import { constInitializer, type Binding } from "../../core/scope.ts";
 
 /**
  * A month added by mutating the month field alone, with nothing bounding the
@@ -66,6 +66,12 @@ import type { Binding } from "../../core/scope.ts";
  *     passes another first, or the same date shifted. All of them are read: one
  *     `setCurrentMonth(new Date())` and the shift is reported again.
  *   - **Test and fixture paths**, where a date two days off misreports nothing.
+ *   - **The start of a window that ends now.** "The last three months" for a list or a
+ *     report begins two days later than it could, and nobody can tell. Silent only when the
+ *     months are taken off a fresh `new Date()` and every use of the result says "from here
+ *     on": `{ gte: d }`, `>= '${d}'`, `row.at >= d`, `{ from: d, to: today }`, or a parameter
+ *     before the one that holds today. Anything else may be a stored date, a due date or the
+ *     name of a month, which a shift on the 31st skips, and is reported.
  *
  * The same overflow without a variable to shift is reported too:
  * `new Date(today).setMonth(today.getMonth() + n)`, and the constructor form
@@ -99,7 +105,7 @@ const DAY_SET = new Set(["setDate", "setUTCDate"]);
 const DAY_GET = new Set(["getDate", "getUTCDate"]);
 
 const OVERFLOWS =
-  "`setMonth` writes the month and leaves the day where it was, so a date on the 29th–31st overflows into the month AFTER the one intended — Jan 31 plus one month is Mar 2, and March 31 minus one month is also Mar 2. Nothing here bounds the day, so this shift is wrong for three days of most months.";
+  "`setMonth` writes the month and leaves the day where it was, so a date on the 29th–31st overflows into the month AFTER the one intended — Jan 31 plus one month is Mar 2, and March 31 minus one month is also Mar 2. Nothing here bounds the day, so the shift goes wrong on the last days of a month whenever the target month is shorter.";
 
 /** Paths where an off-by-two calendar date misreports nothing. */
 const TEST_OR_FIXTURE =
@@ -142,6 +148,19 @@ const stringLiteralDay = (node: AstNode | null | undefined): number | null => {
 /** `useState(…)` or `React.useState(…)`. */
 const isUseState = (node: AstNode | null | undefined): boolean =>
   node?.type === "CallExpression" && (node.callee?.name === "useState" || memberMethod(node.callee as AstNode) === "useState");
+
+/** `{ gte: d }`, `{ $gt: d }`. */
+const LOWER_BOUND = /^\$?gte?$/;
+const START_NAME = /^(?:(?:from|start|since)(?:_?(?:date|time|day|at))?|date_?(?:from|start))$/i;
+const END_NAME = /^(?:(?:to|till?|until|end)(?:_?(?:date|time|day|at))?|date_?(?:to|end))$/i;
+/** Text right before the value: `created_at >= '`, `BETWEEN '`, `&from=`. */
+const BEFORE_LOWER_BOUND = /(?:>=?\s*(?:\w+\(\s*)?|\bBETWEEN\s+)['"]?$|[?&](?:from|start|since)\w*=$/i;
+/** The same moment written another way. */
+const SAME_MOMENT = /^(?:toISOString|toJSON|getTime|valueOf|toString|split|slice|substring|replace|format)$/;
+const DATE_PARTS = /^get(?:UTC)?(?:FullYear|Month|Date)$/;
+const CLOCK_SET = /^set(?:UTC)?(?:Hours|Minutes|Seconds|Milliseconds)$/;
+/** `formatDate(d)`, `iso(d)`, `toYmd(d)`, `dayjs(d)`. */
+const WRITES_DATE = /(?:^|\.)(?:\w*(?:iso|ymd|date|day|format)\w*|String|moment)$/i;
 
 interface DayWrite {
   call: AstNode;
@@ -263,6 +282,147 @@ export const noUnclampedMonthShift = defineDiagnostic({
       provesSafeDay(source, 0) ||
       (dayWrites.get(source) ?? []).some((w) => w.call.start < node.start && ownerOf(w.call) === ownerOf(node) && isSafeDay(literalNumber(w.argument)));
 
+    /** Made from the clock alone: `new Date()`, `new Date(now)`, `partsOf(new Date())`. */
+    const isNow = (raw: AstNode | null | undefined, hops = 10): boolean => {
+      const n = unwrapChain(raw);
+      if (!n || hops === 0) return false;
+      const all = (parts: AstNode[]): boolean => {
+        const open = parts.filter((p) => p.type !== "Literal");
+        return open.length > 0 && open.every((p) => isNow(p, hops - 1));
+      };
+      switch (n.type) {
+        case "Identifier": {
+          const binding = ctx.scope.resolveIdentifier(n);
+          const given = binding?.declNode.parent;
+          // `(now = new Date()) =>`
+          if (binding?.kind === "param") return given?.type === "AssignmentPattern" && given.left === binding.declNode && isNow(given.right as AstNode, hops - 1);
+          return isNow(constInitializer(binding), hops - 1);
+        }
+        case "MemberExpression":
+          return !n.computed && isNow(n.object as AstNode, hops);
+        case "BinaryExpression":
+          return all([n.left as AstNode, n.right as AstNode]);
+        case "NewExpression":
+          return n.callee?.name === "Date" && ((n.arguments as AstNode[]).length === 0 || all(n.arguments as AstNode[]));
+        case "CallExpression": {
+          if (getCalleeName(n) === "Date.now") return true;
+          const on = unwrapChain(n.callee as AstNode)!;
+          return all(n.arguments as AstNode[]) || (on.type === "MemberExpression" && (n.arguments as AstNode[]).every((a) => a.type === "Literal") && isNow(on.object as AstNode, hops));
+        }
+        default:
+          return false;
+      }
+    };
+
+    /** Is every read of this variable, after the shift, the start of a window? */
+    const onlyStartsWindow = (binding: Binding, shift: AstNode, hops: number): boolean => {
+      const reads = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding).filter((n) => {
+        if (n.start >= shift.start && n.end <= shift.end) return false;
+        const p = n.parent!;
+        // `previous = …` writes, `d.setHours(0, 0, 0, 0)` adjusts.
+        return !(p.type === "AssignmentExpression" && p.left === n) && !(p.type === "MemberExpression" && p.object === n && CLOCK_SET.test(memberMethod(p) ?? ""));
+      });
+      return reads.length > 0 && reads.every((n) => startsWindow(n, hops));
+    };
+
+    /** Does this value say only "from here on"? */
+    const startsWindow = (value: AstNode, hops = 4): boolean => {
+      const p = value.parent as AstNode | null | undefined;
+      if (!p || hops === 0) return false;
+      switch (p.type) {
+        case "ChainExpression":
+        case "ParenthesizedExpression":
+        case "TSAsExpression":
+        case "TSNonNullExpression":
+        case "LogicalExpression":
+          return startsWindow(p, hops);
+        case "ConditionalExpression":
+          return p.test !== value && startsWindow(p, hops);
+        case "MemberExpression": {
+          if (p.object !== value) return false;
+          if (p.computed) return startsWindow(p, hops); // `.split("T")[0]`
+          const call = p.parent as AstNode;
+          const method = memberMethod(p) ?? "";
+          if (call.type !== "CallExpression" || call.callee !== p) return false;
+          // `slice(0, 7)` keeps the month, and a month can be the wrong one.
+          if (SAME_MOMENT.test(method)) return !(call.arguments as AstNode[]).some((a) => literalNumber(a) === 7 || literalNumber(a) === 4) && startsWindow(call, hops);
+          if (!DATE_PARTS.test(method)) return false;
+          // `ymd(d.getFullYear(), d.getMonth() + 1, d.getDate())`: the three together are the date.
+          const isWhole = (n: AstNode): boolean => n.type === "CallExpression" && WRITES_DATE.test(getCalleeName(n) ?? "") && hasDayOf(n, value);
+          let written = call.parent as AstNode | null | undefined;
+          while (written && /^(?:Call|Binary|Member)Expression$/.test(written.type) && !isWhole(written)) written = written.parent as AstNode | null | undefined;
+          return !!written && isWhole(written) && startsWindow(written, hops);
+        }
+        case "NewExpression":
+          return p.callee?.name === "Date" && p.arguments.length === 1 && startsWindow(p, hops);
+        case "CallExpression": {
+          const args = p.arguments as AstNode[];
+          const at = args.indexOf(value);
+          const name = getCalleeName(p) ?? "";
+          const method = memberMethod(p.callee as AstNode);
+          if (at > 0 && /^>=?$/.test(String(args[at - 1]!.value))) return true; // `.where("at", ">=", d)`
+          if (at === 1 && /(?:^|\.)gte?$/.test(name)) return true;
+          // `params.push(from, until)`, or beside the text that has `>= ?` in it.
+          if (method === "push") return endsNow(args[at + 1]) || followsLowerBound(p);
+          return args.length === 1 && WRITES_DATE.test(name) && startsWindow(p, hops);
+        }
+        case "ArrayExpression": {
+          const next = (p.elements as (AstNode | null)[])[(p.elements as (AstNode | null)[]).indexOf(value) + 1];
+          return endsNow(next);
+        }
+        case "Property": {
+          const key = String(p.key?.name ?? p.key?.value ?? "");
+          if (p.value !== value || p.computed) return false;
+          if (LOWER_BOUND.test(key)) return true;
+          const names = (p.parent!.properties as AstNode[]).map((q) => String(q.key?.name ?? q.key?.value ?? ""));
+          const user = p.parent!.parent;
+          const isStored = user?.type === "CallExpression" && /^(?:create|insert|save|update|upsert|set)/i.test(memberMethod(user.callee as AstNode) ?? "");
+          return START_NAME.test(key) && names.some((n) => END_NAME.test(n)) && !isStored;
+        }
+        case "BinaryExpression":
+          if (/^>=?$/.test(p.operator)) return p.right === value;
+          if (/^<=?$/.test(p.operator)) return p.left === value;
+          return p.operator === "+" && p.right === value && BEFORE_LOWER_BOUND.test(lastText(p.left as AstNode));
+        case "TemplateLiteral": {
+          const before = String((p.quasis as AstNode[])[(p.expressions as AstNode[]).indexOf(value)]?.value?.cooked ?? "");
+          return BEFORE_LOWER_BOUND.test(before);
+        }
+        case "VariableDeclarator":
+        case "AssignmentExpression": {
+          const name = (p.type === "VariableDeclarator" ? p.id : p.operator === "=" ? p.left : null) as AstNode | null;
+          if (name?.type === "MemberExpression" && !name.computed) return LOWER_BOUND.test(String(name.property?.name));
+          const binding = name?.type === "Identifier" ? ctx.scope.resolveIdentifier(name) : null;
+          return !!binding && (p.type === "AssignmentExpression" || p.init === value) && onlyStartsWindow(binding, p, hops - 1);
+        }
+        default:
+          return false;
+      }
+    };
+
+    /** Is the day of the same date read in here too? */
+    const hasDayOf = (within: AstNode, date: AstNode): boolean =>
+      collectDescendants(within, (n) => DAY_GET.has(memberMethod(n) ?? "") && n.object?.type === "Identifier" && n.object.name === date.name).length > 0;
+
+    /** `today`, also where the caller may replace it: `let until = new Date().toISOString();`. */
+    const endsNow = (next: AstNode | null | undefined): boolean => isNow(next) || (next?.type === "Identifier" && isNow(ctx.scope.resolveIdentifier(next)?.initNode));
+
+    /** The last literal text of a concatenation. */
+    const lastText = (n: AstNode): string => {
+      if (n.type === "BinaryExpression") return lastText(n.right as AstNode);
+      if (n.type === "TemplateLiteral") return String((n.quasis as AstNode[]).at(-1)?.value?.cooked ?? "");
+      return typeof n.value === "string" ? n.value : "";
+    };
+
+    /** ``where.push("created_at >= ?"); params.push(from);`` */
+    const followsLowerBound = (push: AstNode): boolean => {
+      const statement = push.parent as AstNode;
+      const block = statement.parent as AstNode;
+      const before = block?.type === "BlockStatement" ? (block.body as AstNode[])[(block.body as AstNode[]).indexOf(statement) - 1] : null;
+      const added = before?.type === "ExpressionStatement" ? unwrapChain(before.expression as AstNode) : null;
+      const text = added?.type === "CallExpression" && memberMethod(added.callee as AstNode) === "push" ? lastText((added.arguments as AstNode[]).at(-1)!) : "";
+      return />=?\s*\?\s*$/.test(text);
+    };
+
     return {
       Program: (root) => {
         // Every form this judges reads a month.
@@ -303,6 +463,7 @@ export const noUnclampedMonthShift = defineDiagnostic({
           const copied = receiver.arguments[0] as AstNode;
           const source = copied.type === "Identifier" ? ctx.scope.resolveIdentifier(copied) : null;
           if (!source || shiftedFrom(shift) !== source || startsOnSafeDay(source, node) || isRepairedLater(node)) return;
+          if (shift.operator === "-" && isNow(copied) && startsWindow(node)) return;
           ctx.report(node, OVERFLOWS);
           return;
         }
@@ -330,6 +491,7 @@ export const noUnclampedMonthShift = defineDiagnostic({
         }
 
         if (provesSafeDay(binding, 0)) return;
+        if (shift.operator === "-" && isNow(receiver) && onlyStartsWindow(binding, node, 4)) return;
 
         ctx.report(node, OVERFLOWS);
       },
@@ -342,6 +504,7 @@ export const noUnclampedMonthShift = defineDiagnostic({
         const source = shiftedFrom(args[1]);
         if (!source || readFrom(args[2], DAY_GET) !== source) return;
         if (startsOnSafeDay(source, node) || isRepairedLater(node)) return;
+        if (args[1]!.operator === "-" && isNow(constInitializer(source)) && startsWindow(node)) return;
         ctx.report(
           node,
           "This asks for the same day number in another month, and `Date` rolls a day that does not exist into the month AFTER: from Jan 31, one month on is Mar 2 or 3, not the end of February. Bound the day to the length of the target month.",

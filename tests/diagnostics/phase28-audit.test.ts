@@ -28,7 +28,7 @@ describe("no-timing-unsafe-secret-compare: a secret made into text first", () =>
   const RULE = "no-timing-unsafe-secret-compare";
   it("is compared the same way", () => {
     expectFires(RULE, "if (!authToken || String(authToken) !== String(sharedToken)) deny();");
-    expectFires(RULE, "if (String(storedOtp ?? '').trim() !== providedOtp.trim()) deny();");
+    expectFires(RULE, "if (String(storedSecret ?? '').trim() !== providedSecret.trim()) deny();");
     expectSilent(RULE, "const isMine = String(data.apiTokenId ?? '') === myTokenId;");
     expectSilent(RULE, "if (String(token) === 'bearer') next();");
     expectSilent(RULE, "if (String(n) === tokens[i]) next();");

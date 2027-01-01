@@ -1,6 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { getMethodName, getReceiverName, getStaticStringValue } from "../../core/ast.ts";
+import { getMethodName, getStaticStringValue, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import type { ProjectGraph } from "../../core/graph.ts";
+import { calleeSource } from "../../core/import-source.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
+import { findDescendant } from "../../core/walk.ts";
 
 /**
  * A route made unreachable by an earlier, more general route on the same router
@@ -40,6 +45,13 @@ import { getMethodName, getReceiverName, getStaticStringValue } from "../../core
  * correctly — the constraint cannot match — so reading the brace form as an
  * ordinary parameter would have reported working code.
  *
+ * ADONISJS IS ORDER-BASED as well. Its matcher (`@poppinss/matchit`) walks the routes in
+ * the order they were registered and returns the first that fits; a static path gets no
+ * preference. Its routes sit in `router.group(() => { … }).prefix("/users")`, so a path is
+ * read with the prefixes around it. A prefix that is not a literal, a `.domain()` and a
+ * `.where()` constraint are things we cannot weigh, and the route is left out. So are two
+ * routes registered by two different functions, which may run in either order.
+ *
  * Precision, sound toward silence:
  *  - Only routes on the **same router instance** — resolved through `ctx.scope` to
  *    the same binding, not just the same variable *name*. Two `express.Router()`
@@ -54,6 +66,9 @@ import { getMethodName, getReceiverName, getStaticStringValue } from "../../core
  *  - A **constrained** parameter (`:id(\\d+)`) is NOT assumed to match anything: we
  *    cannot evaluate the constraint, so `:id(\\d+)` does not shadow `/me`. This is
  *    what keeps the rule from a false positive on the common numeric-id pattern.
+ *    `/:from-:to` and `/:id.json` want their separator and cover nothing else either.
+ *  - An earlier handler that calls `next()` with nothing in it passes the request on. A
+ *    wildcard whose handler is not in this file probably is such a middleware.
  *  - An exact duplicate is `no-duplicate-route-definition`'s job, not this one.
  *
  * ❌ r.get("/u/:id", show); r.get("/u/me", me);        // "/u/me" is dead
@@ -71,7 +86,10 @@ interface Route {
   method: string;
   /** Path segments, no leading empty. */
   segments: string[];
-  node: AstNode;
+  /** The function that registers it, groups aside. Null for the top of the file. */
+  registeredIn: AstNode | null;
+  /** May its handler let a later route answer? Asked only once something would be reported. */
+  passesOn: () => boolean;
 }
 
 /** A segment shape: a literal, an unconstrained param, a constrained param, or a wildcard. */
@@ -87,7 +105,7 @@ const classifySegment = (seg: string): SegKind => {
     // `get("/u/:id{\\d+}")` before `get("/u/me")` serves "me" correctly, while the
     // unconstrained `get("/u/:id")` swallows it — so reading the brace form as an
     // ordinary param would report working code.
-    return seg.includes("(") || seg.includes("{") ? { kind: "constrained" } : { kind: "param" };
+    return /^:\w+\??$/.test(seg) ? { kind: "param" } : { kind: "constrained" };
   }
   return { kind: "literal", value: seg };
 };
@@ -131,19 +149,109 @@ const shadows = (a: Route, b: Route): boolean => {
   return strictlyMoreGeneral;
 };
 
+const ADONIS_ROUTERS = new Set(["@adonisjs/core/services/router", "@ioc:Adonis/Core/Route"]);
+
+/** The calls chained onto this one: `.prefix("/a")`, then `.use(auth)`. */
+const chainedCalls = (call: AstNode): AstNode[] => {
+  const out: AstNode[] = [];
+  for (let at = call; at.parent?.type === "MemberExpression" && at.parent.object === at; ) {
+    const outer = at.parent.parent;
+    if (outer?.type !== "CallExpression" || outer.callee !== at.parent) break;
+    out.push((at = outer));
+  }
+  return out;
+};
+
+/** The prefix a chain adds, or null when the chain says something we cannot weigh. */
+const prefixOf = (call: AstNode): string | null => {
+  let prefix = "";
+  for (const link of chainedCalls(call)) {
+    const name = getMethodName(link);
+    if (name === "domain" || name === "where") return null;
+    if (name !== "prefix") continue;
+    const text = getStaticStringValue((link.arguments as AstNode[])[0]);
+    if (text === null) return null;
+    prefix = `${text}/${prefix}`;
+  }
+  return prefix;
+};
+
+/**
+ * Where an AdonisJS route really lives: the prefixes around it, and the function that
+ * registers it once the group callbacks are looked through.
+ */
+const placeInGroups = (call: AstNode, router: unknown, scope: ScopeResolver): { prefix: string; registeredIn: AstNode | null } | null => {
+  let prefix = prefixOf(call);
+  if (prefix === null) return null;
+  for (let at = call.parent; at; at = at.parent) {
+    if (!isFunctionLike(at)) continue;
+    const group = at.parent;
+    const receiver = group?.type === "CallExpression" && getMethodName(group) === "group" && (group.arguments as AstNode[])[0] === at ? group.callee.object : null;
+    if (receiver?.type !== "Identifier" || scope.resolveIdentifier(receiver) !== router) return { prefix, registeredIn: at };
+    const outer = prefixOf(group!);
+    if (outer === null) return null;
+    prefix = `${outer}/${prefix}`;
+  }
+  return { prefix, registeredIn: null };
+};
+
+/** Does this handler call `next()` with no error in it, or can we not see it at a wildcard? */
+const mayPassOn = (raw: AstNode | undefined, isWildcard: boolean, scope: ScopeResolver): boolean => {
+  const handler = unwrapChain(raw);
+  const fn = handler?.type === "Identifier" ? functionBehind(handler, scope) : handler;
+  // Brought in from another file, or made by a call: `app.get("*", checkUser)`.
+  if (!isFunctionLike(fn)) return isWildcard && (handler?.type !== "Identifier" || scope.resolveIdentifier(handler) !== null);
+  // Express hands over `next` third, Hono second.
+  const names = (fn!.params as AstNode[]).slice(1).flatMap((p) => (p.type === "Identifier" ? [p.name as string] : []));
+  return !!fn!.body && findDescendant(fn!.body, (n) => {
+    if (n.type !== "CallExpression" || n.callee?.type !== "Identifier" || !names.includes(n.callee.name)) return false;
+    const [first] = n.arguments as AstNode[];
+    return !first || getStaticStringValue(first) === "route";
+  }) !== null;
+};
+
+const functionBehind = (name: AstNode, scope: ScopeResolver): AstNode | null => {
+  const binding = scope.resolveIdentifier(name);
+  return isFunctionLike(binding?.declNode) ? binding!.declNode : constInitializer(binding);
+};
+
+const isAdonisRouter = (call: AstNode, scope: ScopeResolver): boolean => ADONIS_ROUTERS.has(calleeSource(call, { scope }) ?? "");
+
+const constrained = new WeakMap<ProjectGraph, boolean>();
+
+/** `router.where("id", …)` in any file constrains `:id` in every route of an AdonisJS app. */
+const hasGlobalMatchers = (graph: ProjectGraph): boolean => {
+  let found = constrained.get(graph);
+  if (found === undefined) {
+    found = [...graph.modules.values()].some(
+      (m) => findDescendant(m.program, (n) => n.type === "CallExpression" && getMethodName(n) === "where" && n.callee.object?.type === "Identifier" && isAdonisRouter(n, m.scope)) !== null,
+    );
+    constrained.set(graph, found);
+  }
+  return found;
+};
+
+/** `router.route("/a").get(show).post(save)`: the `route("/a")` call a method hangs on. */
+const routeCallUnder = (call: AstNode): AstNode | null => {
+  let at = unwrapChain(call.callee?.object);
+  while (at?.type === "CallExpression" && HTTP_VERBS.has(getMethodName(at) ?? "")) at = unwrapChain(at.callee?.object);
+  return at?.type === "CallExpression" && getMethodName(at) === "route" && (at.arguments as AstNode[]).length === 1 ? at : null;
+};
+
 export const noShadowedRoute = defineDiagnostic({
   id: "no-shadowed-route",
   title: "Route made unreachable by an earlier, more general route",
   severity: "warn",
   category: "Bugs",
   confidence: "high",
-  // Order-based matching only — see the doc comment. Express guaranteed present;
+  // Order-based matching only — see the doc comment. One such router guaranteed present;
   // Fastify's tree-router guaranteed absent.
-  requiresAny: ["express", "hono"],
+  requiresAny: ["express", "hono", "adonis"],
   disabledWhen: ["fastify"],
   tags: ["express", "routing"],
   recommendation:
     "Register the specific route BEFORE the parameter route on the same router — matching is top-to-bottom and stops at the first hit, so `/users/:id` before `/users/me` swallows `/users/me`. Move the static route up, or add a constraint (`:id(\\d+)`) so the param cannot match it.",
+  refute: (node, { module, graph }) => isAdonisRouter(node, module.scope) && hasGlobalMatchers(graph),
   create: (ctx) => {
     let routes: Route[] = [];
     return {
@@ -157,33 +265,45 @@ export const noShadowedRoute = defineDiagnostic({
         if (binding) routes = routes.filter((r) => r.binding !== binding);
       },
       CallExpression: (node) => {
-        const method = getMethodName(node);
-        if (!method || !HTTP_VERBS.has(method)) return;
-        const receiver = getReceiverName(node);
-        if (!receiver) return;
+        let method = getMethodName(node);
         // Resolve the receiver to its binding — `router` in two factory functions
         // is two different routers. A receiver we cannot resolve (a bare global, a
         // `this.x` member) is not compared: we cannot prove it is the same instance.
-        const callee = node.callee as AstNode | undefined;
+        const routeCall = method && HTTP_VERBS.has(method) ? routeCallUnder(node) : null;
+        const callee = (routeCall ?? node).callee as AstNode | undefined;
         const receiverNode = callee?.type === "MemberExpression" ? (callee.object as AstNode) : undefined;
-        if (receiverNode?.type !== "Identifier") return;
-        const binding = ctx.scope.getBinding(receiverNode.name as string, receiverNode);
+        if (!method || receiverNode?.type !== "Identifier") return;
+        const receiver = receiverNode.name as string;
+        const binding = ctx.scope.getBinding(receiver, receiverNode);
         if (!binding) return;
 
         const args = node.arguments as AstNode[];
-        const path = getStaticStringValue(args[0]);
-        if (path === null || args.length < 2) return;
+        const isAdonis = isAdonisRouter(routeCall ?? node, ctx.scope);
+        if (isAdonis && method === "any") method = "all";
+        if (!HTTP_VERBS.has(method)) return;
+        const written = getStaticStringValue(routeCall ? (routeCall.arguments as AstNode[])[0] : args[0]);
+        if (written === null || args.length < (routeCall ? 1 : 2)) return;
+        const place = isAdonis ? placeInGroups(node, binding, ctx.scope) : { prefix: "", registeredIn: null };
+        if (!place) return;
 
-        const route: Route = { receiver, binding, method, segments: splitSegments(path), node };
+        const segments = splitSegments(`${place.prefix}/${written}`);
+        const isWildcard = segments.some((s) => classifySegment(s).kind === "wildcard");
+        const route: Route = {
+          receiver, binding, method, segments,
+          registeredIn: place.registeredIn,
+          passesOn: () => !isAdonis && mayPassOn(args.at(-1), isWildcard, ctx.scope),
+        };
         // Registration order is walk order (pre-order over the program), so any
         // route already collected was registered earlier.
         for (const earlier of routes) {
-          if (earlier.binding !== route.binding) continue;
-          if (shadows(earlier, route)) {
+          if (earlier.binding !== route.binding || earlier.registeredIn !== route.registeredIn) continue;
+          if (shadows(earlier, route) && !earlier.passesOn()) {
+            // `any` is how AdonisJS spells `all`.
+            const as = isAdonis && earlier.method === "all" ? "any" : earlier.method;
             const earlierPath = "/" + earlier.segments.join("/");
             ctx.report(
               node,
-              `This route is unreachable — \`${earlier.receiver}.${earlier.method}("${earlierPath}")\` is registered earlier and already matches it, so this handler never runs. Register the specific route before the parameter route.`,
+              `This route is unreachable — \`${earlier.receiver}.${as}("${earlierPath}")\` is registered earlier and already matches it, so this handler never runs. Register the specific route before the parameter route.`,
             );
             return; // one shadower is enough
           }

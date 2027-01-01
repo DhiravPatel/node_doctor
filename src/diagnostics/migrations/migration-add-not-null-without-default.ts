@@ -1,5 +1,6 @@
 import { defineTextDiagnostic } from "../../core/text-scan.ts";
 import { MIGRATION_FILE_GLOBS, analyzeMigration, clauseEnd, normalizeIdentifier, positionOf, splitStatements } from "./context.ts";
+import { isTableNew } from "./history.ts";
 
 /**
  * `ALTER TABLE … ADD COLUMN … NOT NULL` with no `DEFAULT`.
@@ -14,7 +15,8 @@ import { MIGRATION_FILE_GLOBS, analyzeMigration, clauseEnd, normalizeIdentifier,
  *
  * Silent on `CREATE TABLE` (a brand-new table has no rows, so NOT NULL is
  * correct and normal there), and on any statement that supplies a DEFAULT or a
- * generated/serial value.
+ * generated/serial value. Silent too on a table that the migration written just before this
+ * one creates: both run in the same deploy, so there are no rows yet (`isTableNew`).
  *
  * MySQL is different, measured on 8.x: it fills existing rows with `''`, `0` or the
  * first enum value and carries on. It refuses only for date types, whose implicit
@@ -54,7 +56,9 @@ export const migrationAddNotNullWithoutDefault = defineTextDiagnostic({
     const mysql = MYSQL_PATH_RE.test(ctx.normalizedFilePath) || MYSQL_RE.test(ctx.content);
 
     for (const unit of file.units) {
+      const earlier: string[] = [];
       for (const stmt of splitStatements(unit.text)) {
+        earlier.push(stmt.text);
         const alter = IS_ALTER_TABLE_RE.exec(stmt.text);
         if (!alter) continue; // CREATE TABLE and everything else is out of scope
         // A DEFAULT anywhere in the reconstructed statement means the intent is
@@ -70,6 +74,7 @@ export const migrationAddNotNullWithoutDefault = defineTextDiagnostic({
           if (!NOT_NULL_RE.test(clause)) continue;
           if (SELF_POPULATING_RE.test(clause)) continue;
           if (mysql && !DATE_TYPE_RE.test(clause)) continue;
+          if (file.kind === "sql" && isTableNew(ctx.filePath, table, earlier.slice(0, -1))) break;
           const column = normalizeIdentifier(m[1] ?? "");
           const { line, column: col } = positionOf(file.lineStarts, unit.base + stmt.start + m.index);
           ctx.report({

@@ -1,14 +1,17 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { ProjectGraph } from "../../core/graph.ts";
 import {
   getMethodName,
   rootObjectName,
   findEnclosingFunction,
+  isFunctionLike,
+  unwrapChain,
 } from "../../core/ast.ts";
 import { getCalleeName } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { comesFromCaller, writesTo } from "../../core/sql-text.ts";
-import { findDescendant } from "../../core/walk.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * `res.redirect(x)` (or `reply.redirect`/`ctx.redirect`) to a caller-controlled
@@ -22,6 +25,7 @@ import { findDescendant } from "../../core/walk.ts";
  * ❌ app.get("/go", (req, res) => res.redirect(req.query.url));
  * ✅ res.redirect("/dashboard"); // fixed path
  * ✅ if (ALLOW.includes(target)) res.redirect(target); // validated against allowlist
+ * ✅ res.redirect(buildOrderUrl("", id)); // a function, in any file, that always starts with "/orders"
  * ✅ const link = await Links.findOne({ code: req.params.code }); res.redirect(link.url); // stored, not sent
  */
 
@@ -154,6 +158,43 @@ export const isSteerable = (n: AstNode | null | undefined, ctx: DiagnosticContex
   return comesFromCaller(n, ctx);
 };
 
+/** How a URL starts when a function of the project makes it, as far as that is written in the code. */
+const writtenStart = (raw: AstNode, given: ReadonlyMap<string, string>, file: string, graph: ProjectGraph, hops: number): { text: string; isAll: boolean } => {
+  const nothing = { text: "", isAll: false };
+  const n = unwrapChain(raw)!;
+  const next = (x: AstNode): { text: string; isAll: boolean } => writtenStart(x, given, file, graph, hops);
+  if (n.type === "Literal") return { text: String(n.value), isAll: true };
+  if (n.type === "Identifier") return given.has(n.name) ? { text: given.get(n.name)!, isAll: true } : nothing;
+  if (n.type === "TemplateLiteral" || isConcat(n)) {
+    let text = "";
+    for (const piece of urlPieces(n)) {
+      const part = typeof piece === "string" ? { text: piece, isAll: true } : next(piece);
+      text += part.text;
+      if (!part.isAll) return { text, isAll: false };
+    }
+    return { text, isAll: true };
+  }
+  if (n.type !== "CallExpression") return nothing;
+  if (getCalleeName(n) === "String" && n.arguments[0]) return next(n.arguments[0]);
+  // `base.replace(/\/$/, "")`
+  if (getMethodName(n) === "replace" && n.arguments[0]?.regex?.pattern === "\\/$" && n.arguments[1]?.value === "") {
+    const on = next(n.callee.object);
+    return { ...on, text: on.isAll ? on.text.replace(/\/$/, "") : on.text };
+  }
+  const found = hops > 0 ? graph.resolveCall(n, file) : null;
+  const { fn, module } = found ?? {};
+  const results = !fn?.body || fn.async || fn.generator ? [] : fn.body.type === "BlockStatement" ? collectDescendants(fn.body, (x) => x.type === "ReturnStatement", isFunctionLike).map((r) => r.argument as AstNode | null) : [fn.body as AstNode];
+  const [only, ...more] = results;
+  if (!only || more.length > 0) return nothing;
+  const passed = new Map<string, string>();
+  for (const [i, param] of (fn!.params as AstNode[]).entries()) {
+    const binding = param.type === "Identifier" ? module!.scope.resolveIdentifier(param) : null;
+    const arg = n.arguments[i] && binding && !binding.rewritten ? next(n.arguments[i]) : nothing;
+    if (arg.isAll) passed.set(param.name, arg.text);
+  }
+  return writtenStart(only, passed, module!.filePath, graph, hops - 1);
+};
+
 export const noOpenRedirect = defineDiagnostic({
   id: "no-open-redirect",
   title: "Redirect to a caller-controlled URL",
@@ -162,6 +203,7 @@ export const noOpenRedirect = defineDiagnostic({
   tags: ["injection"],
   recommendation:
     "Redirect only to a fixed allowlist of paths or origins: compare the target against a known-good set, or resolve it and assert `new URL(target).origin` is one you trust before calling redirect.",
+  refute: (url, { module, graph }) => REDIRECT_DESTINATION_FIXED.test(writtenStart(url, new Map(), module.filePath, graph, 3).text),
   create: (ctx) => ({
     CallExpression: (node) => {
       if (getMethodName(node) !== "redirect") return;

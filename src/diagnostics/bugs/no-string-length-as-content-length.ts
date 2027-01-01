@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getMethodName, getStaticStringValue, staticMemberPath } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 
 /**
  * §202 — `Content-Length` measured in characters instead of bytes.
@@ -36,8 +38,10 @@ import { getMethodName, getStaticStringValue, staticMemberPath } from "../../cor
  *     produce ASCII, so `.length` is the byte count and the code is right.
  *     Distinguishing them from a non-ASCII case needs the value, not the name.
  *   - A bare identifier is NOT judged. `body` could just as easily be a Buffer,
- *     whose `.length` IS the byte count and is correct.
- *   - Only `setHeader` and `writeHead`, which are unambiguously HTTP. `set` and
+ *     whose `.length` IS the byte count and is correct. A name that always holds one of
+ *     the strings above is that string: `const data = JSON.stringify(order)`.
+ *   - Only `setHeader`, `writeHead` and the `headers: { … }` of a request
+ *     (`https.request({ headers: { "Content-Length": data.length } })`). `set` and
  *     `header` were removed: a `Map` of column widths keyed by a header name,
  *     and a report builder's `.header(name, width)`, are not responses.
  *   - `Buffer.byteLength(…)` is the fix and is never matched, because the
@@ -86,10 +90,13 @@ const measuresWrong = (node: AstNode | null | undefined): boolean => {
 };
 
 /** Is `node` a `.length` read whose subject is measured in the wrong unit? */
-const stringLengthRead = (node: AstNode | null | undefined): AstNode | null => {
+const stringLengthRead = (node: AstNode | null | undefined, scope: ScopeResolver): AstNode | null => {
+  // `String(data.length)`: header values are often turned into text.
+  if (node?.type === "CallExpression" && node.callee?.type === "Identifier" && node.callee.name === "String") node = (node.arguments as AstNode[])[0];
   if (!node || node.type !== "MemberExpression" || node.computed) return null;
   if ((node.property as AstNode | undefined)?.name !== "length") return null;
-  const object = node.object as AstNode | undefined;
+  const named = node.object as AstNode | undefined;
+  const object = named?.type === "Identifier" ? constInitializer(scope.resolveIdentifier(named)) : named;
   return measuresWrong(object) ? (object as AstNode) : null;
 };
 
@@ -110,8 +117,19 @@ export const noStringLengthAsContentLength = defineDiagnostic({
           : "the string";
       ctx.report(
         valueNode,
-        `\`Content-Length\` is set from \`.length\` of ${shape}, which counts UTF-16 code units rather than bytes. They agree only for ASCII; one non-ASCII character makes the header too small, and the client stops reading mid-body — truncating the response, or desynchronising a keep-alive connection so the leftover bytes are parsed as the next one. Use \`Buffer.byteLength(…)\`.`,
+        `\`Content-Length\` is set from \`.length\` of ${shape}, which counts UTF-16 code units rather than bytes. They agree only for ASCII; one non-ASCII character makes the header too small, and the other side stops reading mid-body — truncating it, or desynchronising a keep-alive connection so the leftover bytes are parsed as the next one. Use \`Buffer.byteLength(…)\`.`,
       );
+    };
+
+    const checkHeaders = (headers: AstNode | null | undefined): void => {
+      if (headers?.type !== "ObjectExpression") return;
+      for (const prop of headers.properties as AstNode[]) {
+        if (prop.type !== "Property") continue;
+        const key = prop.key as AstNode;
+        const name = key.type === "Identifier" && !prop.computed ? (key.name as string) : getStaticStringValue(key);
+        const subject = isContentLength(name) ? stringLengthRead(prop.value as AstNode, ctx.scope) : null;
+        if (subject) report(prop.value as AstNode, subject);
+      }
     };
 
     return {
@@ -122,26 +140,20 @@ export const noStringLengthAsContentLength = defineDiagnostic({
         // `res.setHeader("Content-Length", body.length)`
         if (method === "setHeader") {
           if (!isContentLength(getStaticStringValue(args[0]))) return;
-          const subject = stringLengthRead(args[1]);
+          const subject = stringLengthRead(args[1], ctx.scope);
           if (subject && args[1]) report(args[1], subject);
           return;
         }
 
         // `res.writeHead(200, { "Content-Length": body.length })`
         if (method !== "writeHead") return;
-        for (const arg of args) {
-          if (arg.type !== "ObjectExpression") continue;
-          for (const prop of (arg.properties as AstNode[] | undefined) ?? []) {
-            if (prop.type !== "Property") continue;
-            const key = prop.key as AstNode | undefined;
-            const name =
-              key?.type === "Identifier" && !prop.computed ? (key.name as string) : getStaticStringValue(key);
-            if (!isContentLength(name)) continue;
-            const value = prop.value as AstNode | undefined;
-            const subject = stringLengthRead(value);
-            if (subject && value) report(value, subject);
-          }
-        }
+        for (const arg of args) checkHeaders(arg);
+      },
+
+      // `https.request({ headers: { "Content-Length": data.length } })`
+      Property: (node) => {
+        const key = node.key as AstNode;
+        if (!node.computed && (key.type === "Identifier" ? key.name : key.value) === "headers") checkHeaders(node.value as AstNode);
       },
     };
   },

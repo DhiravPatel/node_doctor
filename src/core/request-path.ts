@@ -19,11 +19,13 @@
  * handler into a helper in another file — that is the Phase B call graph.
  */
 
+import { dirname, isAbsolute, join, relative, sep } from "node:path";
 import type { AstNode } from "./types.ts";
 import type { ScopeResolver } from "./scope.ts";
 import { walk, findDescendant } from "./walk.ts";
 import { getMethodName, getReceiverName, getStaticStringValue, isFunctionLike, findAncestor, unwrapChain } from "./ast.ts";
 import { importedName } from "./import-source.ts";
+import { readSettingsFile } from "./safe-fs.ts";
 
 /** Router/app method names that register a request handler. */
 const HTTP_METHODS = new Set([
@@ -542,3 +544,44 @@ export const isModuleScopePosition = (node: AstNode): boolean =>
 /** True when a handler function contains its own request-shaped work. */
 export const handlerHasAwait = (handler: AstNode): boolean =>
   findDescendant(handler, (n) => n.type === "AwaitExpression", isFunctionLike) !== null;
+
+/** How far above a file the package that ships it may be. */
+const MAX_FOLDERS_UP = 8;
+
+/** An Electron app says which file starts it and lists `electron`; a server that only tests with it has no `main`. */
+const startsElectron = (pkg: Record<string, any>): boolean =>
+  typeof pkg.main === "string" && ("electron" in (pkg.dependencies ?? {}) || "electron" in (pkg.devDependencies ?? {}));
+
+const desktopFolders = new WeakMap<object, Map<string, boolean>>();
+
+/**
+ * Does this file run inside an Electron app? Its HTTP server then answers the person at the
+ * screen, and a call that blocks keeps nobody else waiting. Known from the nearest
+ * `package.json`, or from one above it that names this folder among the files it packs
+ * (`build.files`). `scan` is the project graph, which keeps the answers for one scan.
+ */
+export const isDesktopApp = (filePath: string, scan: object): boolean => {
+  if (!isAbsolute(filePath)) return false;
+  const known = desktopFolders.get(scan) ?? new Map<string, boolean>();
+  desktopFolders.set(scan, known);
+  const start = dirname(filePath);
+  const answer = known.get(start);
+  if (answer !== undefined) return answer;
+  let own: string | null = null; // the folder of the nearest package
+  let found = false;
+  for (let at = start, up = 0; up <= MAX_FOLDERS_UP && !found; at = dirname(at), up++) {
+    const text = readSettingsFile(join(at, "package.json"));
+    if (text === null) continue;
+    let pkg: Record<string, any>;
+    try {
+      pkg = JSON.parse(text) ?? {};
+    } catch {
+      break;
+    }
+    const packs = own === null || JSON.stringify(pkg.build?.files ?? "").includes(`"${relative(at, own).split(sep).join("/")}/`);
+    found = packs && startsElectron(pkg);
+    own ??= at;
+  }
+  known.set(start, found);
+  return found;
+};

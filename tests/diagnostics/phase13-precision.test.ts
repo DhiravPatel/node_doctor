@@ -113,6 +113,8 @@ describe("no-secret-in-config-file: a key made for a test", () => {
     assert.equal(await scanText(noSecretInConfigFile, "config/crypto.json", pem), 1);
   });
   test("fires on a provider key even in a fixture", async () => {
-    assert.equal(await scanText(noSecretInConfigFile, "test/user.json", `{ "Key": "${"AKIA" + "R4X3VE4ZALQYFEMT"}" }`), 1);
+    assert.equal(await scanText(noSecretInConfigFile, "test/user.json", `{ "Key": "${"AKIA" + "R4X3VE4ZALQYFEMT"}", "Other": "${"q7Zt0Vb3Lk9Xw2Rf6Ny1" + "Hc8Md5Pg4Sj0Ta7Ue3Bi"}" }`), 1);
+    // The id alone is the public half of the key.
+    assert.equal(await scanText(noSecretInConfigFile, "test/user.json", `{ "Key": "${"AKIA" + "R4X3VE4ZALQYFEMT"}" }`), 0);
   });
 });

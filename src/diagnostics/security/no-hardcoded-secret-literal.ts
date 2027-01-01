@@ -21,6 +21,9 @@ import {
   looksGeneratedToken,
   connectionUrlWithPassword,
   META_TOKEN_RE,
+  isDeclaredFake,
+  isEmptyJwt,
+  isLoneAwsKeyId,
 } from "../../core/secret-patterns.ts";
 import { classifyFileContext } from "../../core/file-context.ts";
 
@@ -51,6 +54,9 @@ import { classifyFileContext } from "../../core/file-context.ts";
  *    `'fake-access-token-12345'`). A generated-looking value in a test still
  *    fires: a real key pasted into a spec is a leak like any other.
  * The provider-prefix branch is unaffected by all of the above.
+ *
+ * Also silent: a value whose own comment says it is fake or no secret, a JWT with an empty
+ * payload, and in tests a value that cannot belong to a running server (see `isMadeForTest`).
  *
  * Three more places a secret is written, none of them a secret-shaped binding:
  *  - the check itself, `if (token !== "IRry4k…")`. The other side has to come from the
@@ -148,11 +154,37 @@ const isExpectedJwt = (node: AstNode): boolean =>
     return root.type === "Identifier" && root.name === "expect";
   }) !== null;
 
+const SAYS_TEST_RE = /(?:^|_)(?:test|fake|mock|dummy|demo)(?:_|$)/i;
+const spaced = (name: string): string => name.replace(/([a-z0-9])([A-Z])/g, "$1_$2");
+
+/** A component test, or the values a suite shares: `Users.test.tsx`, `tests/groupsFixtures.ts`. */
+const FAKE_BACKEND_RE = /\.(?:test|spec)\.[jt]sx$|fixtures?\.[cm]?[jt]sx?$/i;
+const LOCAL_URL_RE = /:\/\/(?:[^/@\s]*@)?(?:localhost|127\.0\.0\.1)\b/;
+
+/**
+ * In a test, a generated-looking value may be the key of a running server, pasted in. Not
+ * when its name says test, when the test renders a component and answers its requests
+ * itself, or when it is set next to a database on this machine.
+ */
+const isMadeForTest = (node: AstNode, name: string, path: string): boolean => {
+  if (SAYS_TEST_RE.test(spaced(name)) || FAKE_BACKEND_RE.test(path)) return true;
+  const settings = node.parent?.type === "Property" ? (node.parent.parent as AstNode) : null;
+  return settings?.type === "ObjectExpression" && (settings.properties as AstNode[]).some((p) => LOCAL_URL_RE.test(getStaticStringValue(p.value) ?? ""));
+};
+
 const CONNECTION_URL_MESSAGE =
   "The password in this connection URL is written in source. Whoever can read the repository, or an old copy of it, can log in to that server. Move the URL to the environment, and change the password: it stays in the git history.";
 
+/** What is known about the file a literal is in. */
+interface FileFacts {
+  isTestFile: boolean;
+  isShownPage: boolean;
+  path: string;
+  sourceText: string;
+}
+
 /** What is wrong with this string literal, or null. */
-const literalProblem = (node: AstNode, isTestFile: boolean, isShownPage: boolean): string | null => {
+const literalProblem = (node: AstNode, { isTestFile, isShownPage, path, sourceText }: FileFacts): string | null => {
   if (node.type !== "Literal" || typeof node.value !== "string") return null;
   const value = node.value;
   if (value.length < 8) return null;
@@ -164,7 +196,7 @@ const literalProblem = (node: AstNode, isTestFile: boolean, isShownPage: boolean
   if (connectionUrlWithPassword(value) === 0) return isTestFile || isShownText(node) ? null : CONNECTION_URL_MESSAGE;
   const prefix = KEY_PREFIX_RE.exec(value);
   if ((prefix && keyMaterialLength(value, prefix[0]) >= minMaterialFor(prefix[0])) || META_TOKEN_RE.test(value)) {
-    if (isTestFile && announcesFakeKey(value)) return null;
+    if (isTestFile && (announcesFakeKey(value) || isLoneAwsKeyId(value, sourceText))) return null;
     return "A credential with a recognizable provider key prefix is hardcoded in source — move it to the environment or a secret manager.";
   }
 
@@ -187,7 +219,10 @@ const literalProblem = (node: AstNode, isTestFile: boolean, isShownPage: boolean
   // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
   // credential TYPE. Only a password binding holds a word as its value.
   if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return null;
-  if (isTestFile && (!looksGeneratedCredential(value) || isExpectedJwt(node))) return null;
+  if (isEmptyJwt(value)) return null;
+  if (isTestFile && (!looksGeneratedCredential(value) || isExpectedJwt(node) || isMadeForTest(node, name, path))) return null;
+  // `TEST_PASSWORD = "password123"` in a seed script logs in to the user that script makes.
+  if (/^(?:test|demo)_/i.test(spaced(name)) && !looksGeneratedCredential(value)) return null;
   return `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`;
 };
 
@@ -326,13 +361,17 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
   recommendation:
     "Load secrets from the environment (`process.env.X`) or a secret manager (AWS Secrets Manager, Vault). Never commit a credential — it lives forever in git history and cannot be rotated without a code change.",
   create: (ctx) => {
-    const isTestFile = classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test";
+    // `playwright.studio.config.ts` starts the server its tests talk to.
+    const isTestFile =
+      classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test" || /\bfrom\s*["']@playwright\/test["']/.test(ctx.sourceText);
     const isShownPage = SHOWN_PAGE_RE.test(ctx.normalizedFilePath);
+    const file: FileFacts = { isTestFile, isShownPage, path: ctx.normalizedFilePath, sourceText: ctx.sourceText };
     const judged = new Set<AstNode>();
+    const isLabelledFake = (node: AstNode): boolean => isDeclaredFake(ctx.sourceText, Number(node.start));
     return {
       Literal: (node) => {
-        const message = literalProblem(node, isTestFile, isShownPage);
-        if (message && !isApiDocExample(node)) ctx.report(node, message);
+        const message = literalProblem(node, file);
+        if (message && !isApiDocExample(node) && !isLabelledFake(node)) ctx.report(node, message);
       },
 
       /** `mongodb+srv://user:pw@host/${name}`: only the end is filled in later. */
@@ -374,7 +413,7 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
         const text = fixedText(source, ctx.scope);
         // A public key or certificate is meant to be read.
         if (!text || PUBLIC_PEM_RE.test(text) || PROTOCOL_HMAC_KEYS.has(text)) return;
-        if (literalProblem(source, isTestFile, isShownPage)) return; // already reported where it is written
+        if (literalProblem(source, file) && !isLabelledFake(source)) return; // already reported where it is written
         ctx.report(use.key, `This ${use.does} with a key written in source. Whoever can read the repository can ${use.lets}, however weak or placeholder-like the key looks. Load it from the environment and fail at startup when it is missing.`);
       },
     };

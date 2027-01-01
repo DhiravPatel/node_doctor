@@ -1,5 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { Binding } from "../../core/scope.ts";
 import {
   findEnclosingFunction,
   hasInterpolation,
@@ -8,10 +9,12 @@ import {
 } from "../../core/ast.ts";
 import { cannotCarryInput } from "../../core/fixed-text.ts";
 import { calleeImport } from "../../core/import-source.ts";
+import { isSettledHere, isValidator } from "../../core/request-data.ts";
+import { constInitializer } from "../../core/scope.ts";
 import { ALWAYS_SHELL } from "../../core/shell.ts";
 import { isShellExecCall } from "../../core/signals.ts";
-import { interpolatedParts, isInert, MAX_HOPS, writesTo } from "../../core/sql-text.ts";
-import { collectDescendants } from "../../core/walk.ts";
+import { givenByCallers, interpolatedParts, isInert, MAX_HOPS, writesTo } from "../../core/sql-text.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
  * A shell command built by string interpolation or concatenation. `exec` spawns
@@ -29,9 +32,49 @@ import { collectDescendants } from "../../core/walk.ts";
  * constant, an element of a literal list, a path built from `__dirname`, a process
  * id or a commit hash. So is a parameter of a function private to the file, when each
  * of its callers passes such a value: `const has = (cmd) => exec(`${cmd} --version`)`
- * called as `has("docker")`. Any other parameter proves nothing and still fires, in a
+ * called as `has("docker")`. The same goes for an option with a default that no caller
+ * sets, and for an address that `net.isIP` has accepted. Any other parameter proves nothing and still fires, in a
  * build script too: a branch name reaches those from whoever opened the pull request.
  */
+
+/** `{ name = "app", port = 80 } = options`, and no caller sets that option: the default is what it holds. */
+const unsetOption = (binding: Binding, ctx: DiagnosticContext): AstNode | null => {
+  const given = binding.declNode.parent as AstNode | undefined;
+  const property = given?.type === "AssignmentPattern" && given.left === binding.declNode ? (given.parent as AstNode | undefined) : null;
+  const pattern = property?.type === "Property" && !property.computed ? (property.parent as AstNode) : null;
+  if (!pattern || binding.kind !== "const") return null;
+  const declarator = pattern.parent as AstNode;
+  const options = declarator.type === "VariableDeclarator" && declarator.init?.type === "Identifier" ? ctx.scope.resolveIdentifier(declarator.init) : null;
+  const objects = options?.kind === "param" && writesTo(options, ctx).length === 0 ? givenByCallers(options, ctx) : null;
+  const name = String(property!.key?.name ?? property!.key?.value);
+  const isUnset = (o: AstNode): boolean => o.type === "ObjectExpression" && (o.properties as AstNode[]).every((p) => p.type === "Property" && !p.computed && String(p.key?.name ?? p.key?.value) !== name);
+  return objects?.every((o) => isUnset(o.node)) ? (given!.right as AstNode) : null;
+};
+
+/** The program's own text, also when it comes by way of a private function or an option nobody sets. */
+const isOwnText = (part: AstNode, ctx: DiagnosticContext, hops = 6): boolean => {
+  if (cannotCarryInput(part, ctx)) return true;
+  if (hops === 0) return false;
+  const next = (n: AstNode): boolean => isOwnText(n, ctx, hops - 1);
+  if (part.type === "TemplateLiteral" || part.type === "BinaryExpression") return interpolatedParts(part).every((p) => p !== part && next(p));
+  if (part.type === "ArrayExpression") return (part.elements as (AstNode | null)[]).every((e) => !!e && next(e));
+  const binding = part.type === "Identifier" ? ctx.scope.resolveIdentifier(part) : null;
+  if (!binding) return false;
+  const init = constInitializer(binding) ?? unsetOption(binding, ctx);
+  const writes = writesTo(binding, ctx);
+  // `names.push(process.argv[2])` after `const names = ["a"]`.
+  if (init) return writes.length === 1 && next(init);
+  // `for (const port of ports)`
+  if (binding.kind === "const") return writes.length === 1 && writes[0]!.type === "ForOfStatement" && writes[0]!.left.declarations?.[0]?.id === binding.declNode && next(writes[0]!.right);
+  const given = binding.kind === "param" && writes.length === 0 ? givenByCallers(binding, ctx) : null;
+  return !!given && given.every((v) => next(v.node));
+};
+
+/** `if (!net.isIP(host)) return;`. A check of our own may let through what a shell reads, so it proves nothing. */
+const isNumberOrAddress = (part: AstNode, ctx: DiagnosticContext): boolean => {
+  const fn = findEnclosingFunction(part);
+  return !!fn && isSettledHere(part, ctx, writesTo) && findDescendant(fn, isValidator) === null;
+};
 
 /** Is this a private function's parameter that every caller fills with the program's own text? */
 const isFixedByCallers = (part: AstNode, ctx: DiagnosticContext): boolean => {
@@ -66,7 +109,7 @@ export const noExecWithInterpolation = defineDiagnostic({
       const arg0 = (node.arguments as AstNode[])[0];
       if (!arg0) return;
       if (!hasInterpolation(arg0) && !isStringConcatWithVariable(arg0)) return;
-      if (cannotCarryInput(arg0, ctx) || interpolatedParts(arg0).every((p) => cannotCarryInput(p, ctx) || isFixedByCallers(p, ctx))) return;
+      if (cannotCarryInput(arg0, ctx) || interpolatedParts(arg0).every((p) => cannotCarryInput(p, ctx) || isOwnText(p, ctx) || isNumberOrAddress(p, ctx) || isFixedByCallers(p, ctx))) return;
 
       const tainted = looksCallerControlled(arg0, ctx.taintedBindings);
       // `const run = promisify(exec)` is mostly build and tooling code: there, only the caller's own input counts.

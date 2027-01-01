@@ -1018,8 +1018,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
   }
 
   // Real, and harmful the day somebody calls it: kept, but never as urgent as what runs now.
-  // A secret is out whether or not the code around it runs.
-  const inFunctions = pending.filter((p) => (!p.tags.includes("secrets") || p.tags.includes("crypto")) && SOURCE_FILE.test(p.filePath));
+  // A secret in the source is out whether or not the code around it runs. One that is logged is not.
+  const inFunctions = pending.filter((p) => (!p.tags.includes("secrets") || p.tags.includes("crypto") || p.tags.includes("logging")) && SOURCE_FILE.test(p.filePath));
   if (inFunctions.length > 0) {
     const trees = new Map<string, SourceTree>([...moduleFactsList, ...(options.alreadyChecked ?? []).map((p) => p.facts)].map((f) => [f.filePath, f]));
     const offsets = new Map<string, number[]>();

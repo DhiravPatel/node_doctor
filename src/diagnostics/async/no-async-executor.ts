@@ -14,10 +14,11 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  *
  * Why it matters: the Promise constructor ignores its executor's return value,
  * so it also ignores the promise an async executor returns — including its
- * rejection. Any error thrown *after the first `await`* rejects that ignored
- * promise, not the one you constructed, which then hangs unresolved forever (or
- * surfaces as an unhandledRejection). The executor's `resolve`/`reject` are the
- * only channel out, and a post-await throw bypasses them.
+ * rejection. An error in it, before the first `await` or after, rejects that ignored
+ * promise, not the one you constructed, which then hangs unresolved forever while the
+ * error surfaces as an unhandledRejection. A plain executor is better off: what it throws
+ * the constructor catches and turns into a rejection.
+ * An async executor that awaits nothing and only settles or sets timers is left alone.
  *
  * ❌ new Promise(async (resolve, reject) => { const x = await load(); resolve(x); });
  * ✅ new Promise((resolve, reject) => { load().then(resolve, reject); });
@@ -65,6 +66,22 @@ const rejectsEveryFailure = (executor: AstNode): boolean => {
   if (call?.type !== "CallExpression" || call.callee?.type !== "Identifier" || call.callee.name !== reject.name) return false;
   // `reject(describe(error))` could throw before it rejects; `reject(new Error(…))` does not.
   return (call.arguments as AstNode[]).every((a) => collectDescendants(a, (n) => n.type === "CallExpression" || n.type === "AwaitExpression", isFunctionLike, true).length === 0);
+};
+
+const TIMERS = new Set(["setTimeout", "setInterval", "setImmediate", "clearTimeout", "clearInterval"]);
+
+/**
+ * Is there nothing in the executor's own code that could fail? It awaits nothing and only
+ * settles the promise or sets timers. What its callbacks do is a matter of its own.
+ */
+const cannotFail = (executor: AstNode): boolean => {
+  const params = ((executor.params as AstNode[]) ?? []).filter((p) => p.type === "Identifier").map((p) => p.name as string);
+  if (params.length !== executor.params.length) return false;
+  const mayFail = (n: AstNode): boolean => {
+    if (n.type === "CallExpression") return n.callee?.type !== "Identifier" || !(params.includes(n.callee.name) || TIMERS.has(n.callee.name));
+    return ["AwaitExpression", "ThrowStatement", "NewExpression", "MemberExpression", "ForOfStatement", "TaggedTemplateExpression", "SpreadElement", "ImportExpression", "ObjectPattern", "ArrayPattern"].includes(n.type);
+  };
+  return findDescendant(executor.body, mayFail, isFunctionLike) === null && !mayFail(executor.body);
 };
 
 // ---------------------------------------------------------------------------
@@ -346,9 +363,9 @@ const isMadeSafe = (awaited: AstNode, scope: ScopeResolver): boolean =>
   awaited.type === "CallExpression" && calleeImport(awaited, { scope })?.module === "await-to-js";
 
 /** `setTimeout(() => reject(new Error("timeout")), 5000)`: the promise settles whatever happens. */
-const hasDeadline = (executor: AstNode, except: AstNode, scope: ScopeResolver): boolean =>
+const hasDeadline = (executor: AstNode, except: AstNode | null, scope: ScopeResolver, before = Infinity): boolean =>
   collectDescendants(executor.body, (n) => n.type === "CallExpression" && getMethodName(n) === "setTimeout", (n) => n === except, true).some(
-    (timer) => settlingIn(timer, executor, scope, (n) => n === except).sites.length > 0,
+    (timer) => timer.start < before && settlingIn(timer, executor, scope, (n) => n === except).sites.length > 0,
   );
 
 /** Called more than once, so one failed run is not the end. */
@@ -379,7 +396,8 @@ export const noAsyncExecutor = defineDiagnostic({
     return strandingAwait(fn, executor, module.scope, (awaited) => rejectionsIn(graph).isHarmless(awaited, module)) === null;
   },
   create: (ctx) => {
-    const checkCallbacks = (executor: AstNode): void => {
+    const checkCallbacks = (executor: AstNode): boolean => {
+      let hasFound = false;
       // An executor inside this one has a promise of its own and is visited by itself.
       const callbacks = collectDescendants(
         executor.body,
@@ -390,6 +408,7 @@ export const noAsyncExecutor = defineDiagnostic({
       for (const fn of callbacks) {
         const found = strandingAwait(fn, executor, ctx.scope, (awaited) => oneFile.isHarmless(awaited, null));
         if (!found || hasDeadline(executor, fn, ctx.scope) || isTestFile(ctx.program, ctx.normalizedFilePath)) continue;
+        hasFound = true;
         const line = ctx.sourceText.slice(0, found.awaited.start).split("\n").length;
         ctx.report(
           fn,
@@ -403,6 +422,7 @@ export const noAsyncExecutor = defineDiagnostic({
           },
         );
       }
+      return hasFound;
     };
 
     return {
@@ -410,11 +430,19 @@ export const noAsyncExecutor = defineDiagnostic({
         if (getCalleeName(node) !== "Promise") return;
         const executor = (node.arguments as AstNode[])?.[0];
         if (!isFunctionLike(executor)) return;
-        if (!executor!.async) return checkCallbacks(executor!);
-        if (rejectsEveryFailure(executor!)) return;
+        const isCallbackAtFault = checkCallbacks(executor!);
+        if (!executor!.async || rejectsEveryFailure(executor!) || cannotFail(executor!)) return;
+        const awaits = collectDescendants(executor!.body, (n) => n.type === "AwaitExpression", isFunctionLike, true);
+        const awaited = awaits.find((n) => !isCaught(n, executor!));
+        const isTimed = hasDeadline(executor!, null, ctx.scope, awaited?.start);
+        // With no `await` left to fail, the callback is the finding, or the timer is the answer.
+        if (!awaited && (isCallbackAtFault || isTimed)) return;
+        const end = isTimed ? "nobody hears of it until the timer settles this Promise with something else" : "this Promise never settles";
         ctx.report(
           executor!,
-          "Async function used as a Promise executor — the constructor ignores the returned promise, so any rejection thrown after the first `await` is swallowed and the Promise never settles.",
+          awaited
+            ? `Async function used as a Promise executor — the constructor ignores the promise it returns. If the \`await\` on line ${ctx.sourceText.slice(0, awaited.start).split("\n").length} fails, or anything around it throws, the error becomes an unhandled rejection and ${end}.`
+            : `Async function used as a Promise executor — the constructor ignores the promise it returns. Anything this function throws outside a \`try\` becomes an unhandled rejection and ${end}.${awaits.length === 0 ? " It awaits nothing itself: without \`async\` the constructor would catch the error and reject." : ""}`,
         );
       },
     };

@@ -8,6 +8,7 @@ import {
   splitStatements,
   splitTopLevel,
 } from "./context.ts";
+import { schemaBefore, type SchemaBefore } from "./history.ts";
 
 /**
  * A migration that drops a table, drops a column, or truncates — outside a
@@ -28,7 +29,10 @@ import {
  * (`tmp_*`, `*_tmp`). Silent as well when an earlier statement copied the data:
  * `INSERT INTO new SELECT … FROM old` before `DROP TABLE old`, which is the only way
  * SQLite can change a column, or `UPDATE t SET b = a` before dropping `a`. A copy
- * with a filter leaves rows behind and does not count. A drop that precedes a re-add of the same name is a
+ * with a filter leaves rows behind and does not count. Silent too on `DROP … IF EXISTS` of
+ * something an earlier migration in the folder dropped already (see `history.ts`).
+ *
+ * The columns a file drops from one table are one decision, so they are one finding. A drop that precedes a re-add of the same name is a
  * replacement and still fires.
  *
  * ❌ ALTER TABLE users DROP COLUMN legacy_email;
@@ -39,9 +43,9 @@ import {
  */
 
 /** `DROP TABLE` but never `DROP TABLESPACE`; the temp keyword is captured to gate on. */
-const DROP_TABLE_RE = /\bDROP\s+(?:(TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\b\s*(?:IF\s+EXISTS\b\s*)?([^\s;(,]*)/gi;
+const DROP_TABLE_RE = /\bDROP\s+(?:(TEMP|TEMPORARY|UNLOGGED)\s+)?TABLE\b\s*(IF\s+EXISTS\b\s*)?([^\s;(,]*)/gi;
 /** Only the explicit `DROP COLUMN` form — MySQL's bare `DROP col` is ambiguous with DROP CONSTRAINT. */
-const DROP_COLUMN_RE = /\bDROP\s+COLUMN\b\s*(?:IF\s+EXISTS\b\s*)?([^\s;(,]*)/gi;
+const DROP_COLUMN_RE = /\bDROP\s+COLUMN\b\s*(IF\s+EXISTS\b\s*)?([^\s;(,]*)/gi;
 const TRUNCATE_RE = /\bTRUNCATE\s+(?:TABLE\s+)?(?:ONLY\s+)?([^\s;(,]*)/gi;
 const CREATE_TABLE_RE =
   /\bCREATE\s+(?:GLOBAL\s+|LOCAL\s+)?(?:TEMP\s+|TEMPORARY\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([^\s(;]+)/gi;
@@ -193,6 +197,10 @@ export const migrationDestructiveWithoutGuard = defineTextDiagnostic({
     const columnCopiedBefore = (table: string, column: string, offset: number): boolean =>
       copiedBefore(copies.columns, `${table}.${column}`, offset) || copiedBefore(copies.columns, `${table}.*`, offset);
 
+    let history: SchemaBefore | null | undefined;
+    const before = (): SchemaBefore | null => (history === undefined ? (history = schemaBefore(ctx.filePath, ctx.content)) : history);
+    const droppedColumns = new Map<string, { offset: number; labels: string[] }>();
+
     for (const unit of file.units) {
       for (const stmt of splitStatements(unit.text)) {
         const at = (index: number): number => unit.base + stmt.start + index;
@@ -201,7 +209,8 @@ export const migrationDestructiveWithoutGuard = defineTextDiagnostic({
         let m: RegExpExecArray | null;
         while ((m = dropTable.exec(stmt.text)) !== null) {
           if (m[1]) continue; // explicitly TEMP/TEMPORARY/UNLOGGED
-          const name = normalizeIdentifier(m[2] ?? "");
+          const name = normalizeIdentifier(m[3] ?? "");
+          if (m[2] && name && before()?.isTableGone(name)) continue;
           if (isScratch(name) || (name && copiedBefore(copies.tables, name, at(m.index)))) continue;
           report(
             at(m.index),
@@ -226,16 +235,25 @@ export const migrationDestructiveWithoutGuard = defineTextDiagnostic({
         if (target.length > 0 && createdHere.has(target)) continue;
         const dropColumn = new RegExp(DROP_COLUMN_RE.source, DROP_COLUMN_RE.flags);
         while ((m = dropColumn.exec(stmt.text)) !== null) {
-          const name = normalizeIdentifier(m[1] ?? "");
+          const name = normalizeIdentifier(m[2] ?? "");
+          if (m[1] && target && name && before()?.isColumnGone(target, name)) continue;
           if (name && (SCRATCH_NAME_RE.test(name) || introducedBefore(target, name, at(m.index)))) continue;
           if (name && columnCopiedBefore(target, name, at(m.index))) continue;
+          if (inRegions(file.downRegions, at(m.index))) continue;
           const label = target && name ? `\`${target}.${name}\`` : name ? `\`${name}\`` : "(name not statically known)";
-          report(
-            at(m.index),
-            `Migration drops column ${label} outside a down/rollback section — the values are unrecoverable once this deploys.`,
-          );
+          // Without a table name two drops may be about two tables.
+          const key = target || `@${at(m.index)}`;
+          const same = droppedColumns.get(key);
+          if (same) same.labels.push(label);
+          else droppedColumns.set(key, { offset: at(m.index), labels: [label] });
         }
       }
+    }
+    for (const { offset, labels } of droppedColumns.values()) {
+      report(
+        offset,
+        `Migration drops column${labels.length > 1 ? "s" : ""} ${labels.join(", ")} outside a down/rollback section — the values are unrecoverable once this deploys.`,
+      );
     }
 
     for (const call of file.builderCalls) {

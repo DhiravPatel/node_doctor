@@ -1,5 +1,9 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
+import type { AstNode, Visitors } from "../../core/types.ts";
+import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
+import type { Binding } from "../../core/scope.ts";
+import { isValidator, unwrap, type RequestDataContext } from "../../core/request-data.ts";
+import { isSqlDatabaseCall, statementGivenTo, writesTo } from "../../core/sql-text.ts";
 import {
   getCalleeName,
   getMethodName,
@@ -10,8 +14,7 @@ import {
   unwrapChain,
 } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
-import { importsMatching } from "../api/context.ts";
-import { AI_SDK_IMPORT_RE, isModelResultCall, unwrapAwait } from "./shared.ts";
+import { importsAiSdk, isModelResultCall, isModelTextShape, unwrapAwait } from "./shared.ts";
 
 /**
  * Model OUTPUT used without validation in a dangerous position — the mirror of
@@ -27,11 +30,18 @@ import { AI_SDK_IMPORT_RE, isModelResultCall, unwrapAwait } from "./shared.ts";
  * Model output that is merely returned to the caller (`res.json({ answer })`),
  * logged, or stored is NOT a sink and stays silent.
  *
- * Gated twice: the `ai` capability and an AI-SDK import in the file.
+ * A call counts as one to a model when the file imports an AI SDK. The text of an answer
+ * is also known by its shape (`….choices[0].message.content`), which is all there is to see
+ * where a project calls the model through a service of its own.
+ *
+ * A statement written wholly by the model has no SQL of ours around it, so what runs it has
+ * to be a database: by its name, its client, its option (`{ rawQuery }`), or by the body of
+ * the helper it is given to (`refute`). Text that is tested first is not reported.
  *
  * ❌ const { text } = await generateText(...); eval(text);
  * ❌ const c = (await openai.chat.completions.create(...)).choices[0].message.content; exec(c);
  * ❌ res.send(`<div>${answer}</div>`); // answer from the model → stored/reflected XSS
+ * ❌ const sql = result.data.choices[0].message.content; await db.query(sql);
  * ✅ res.json({ answer });             // returned as data, not executed
  * ✅ const parsed = JSON.parse(text); if (ALLOWED.has(parsed.action)) run(parsed.action);
  */
@@ -88,18 +98,110 @@ const staticText = (node: AstNode | null | undefined): string => {
   return "";
 };
 
+/** Is this an exec/spawn call on child_process (not `regex.exec`)? */
+const isChildProcessExec = (node: AstNode): boolean => {
+  const method = getMethodName(node);
+  if (!method || !EXEC_METHODS.has(method)) return false;
+  const callee = node.callee as AstNode;
+  if (callee?.type === "Identifier") return true; // bare `exec(...)` (destructured)
+  const root = rootObjectName(callee);
+  return !!root && (CHILD_PROCESS_RECEIVERS.has(root) || root === "require");
+};
+
+/** Leave the model's text what it is. `replace` with fixed text strips the ``` around an answer. */
+const KEEPS_TEXT = new Set(["trim", "trimStart", "trimEnd", "toString", "slice", "substring", "replace", "replaceAll"]);
+
+/** Is all of this text the model's: the answer itself, its trimmed form, or a variable that holds nothing else? */
+const isWhollyModelText = (raw: AstNode | null | undefined, ctx: RequestDataContext, isAnswer: (n: AstNode) => boolean, open: Set<Binding> = new Set()): boolean => {
+  const n = unwrap(raw);
+  if (!n) return false;
+  const next = (x: AstNode): boolean => isWhollyModelText(x, ctx, isAnswer, open);
+  if (isAnswer(n)) return true;
+  if (n.type === "LogicalExpression") return n.operator !== "&&" && next(n.left) && unwrap(n.right)?.type === "Literal";
+  if (n.type === "CallExpression") {
+    const on = unwrapChain(n.callee as AstNode);
+    return on?.type === "MemberExpression" && KEEPS_TEXT.has(getMethodName(n) ?? "") && (n.arguments as AstNode[]).every((a) => a.type === "Literal") && next(on.object as AstNode);
+  }
+  const binding = n.type === "Identifier" ? ctx.scope.resolveIdentifier(n) : null;
+  if (!binding || !["const", "let", "var"].includes(binding.kind) || open.has(binding)) return false;
+  open.add(binding);
+  /** `sql = sql.replace("x", "")` adds nothing that was not there. */
+  const isOwn = (w: AstNode): boolean => w.type !== "Literal" && findDescendant(w, (x) => x.type === "Identifier" && ctx.scope.resolveIdentifier(x) === binding) !== null;
+  const writes = writesTo(binding, ctx).filter((w) => w.type !== "Literal");
+  const [own, others] = [writes.filter(isOwn), writes.filter((w) => !isOwn(w))];
+  return others.length > 0 && others.every(next) && own.every((w) => isWhollyModelText(w, ctx, (x) => x.type === "Identifier" && ctx.scope.resolveIdentifier(x) === binding, open));
+};
+
+/** `isSafeSelect(sql)`, `/^select/i.test(sql)`, `sql.startsWith("SELECT")`: somebody looked at what the model wrote. */
+const isLookedAt = (text: AstNode, ctx: RequestDataContext): boolean => {
+  const id = unwrap(text);
+  const binding = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id) : null;
+  if (!binding) return false;
+  return findDescendant(findEnclosingFunction(text) ?? ctx.program, (n) => {
+    if (n.type !== "CallExpression") return false;
+    const method = getMethodName(n) ?? "";
+    const isIt = (x: AstNode): boolean => x.type === "Identifier" && ctx.scope.resolveIdentifier(x) === binding;
+    const mentions = (x: AstNode | null | undefined): boolean => !!x && (isIt(x) || findDescendant(x, isIt) !== null);
+    if (/^(?:startsWith|match|search)$/.test(method)) return mentions(unwrapChain(n.callee as AstNode)?.object as AstNode);
+    const looks = method === "test" || /^(?:parse|astify|is[A-Z])/.test(method) || isValidator(n);
+    return looks && (n.arguments as AstNode[]).some(mentions);
+  }) !== null;
+};
+
+/** Does this helper run on a database what it is given in `{ [key]: text }`, or as its first argument? */
+const runsWhatItIsGiven = (fn: AstNode, module: ModuleFacts, key: string | null, graph: ProjectGraph, hops = 2): boolean => {
+  const param = (fn.params as AstNode[])[0];
+  const holder = param?.type === "AssignmentPattern" ? (param.left as AstNode) : param;
+  const nameIn = (pattern: AstNode): AstNode | null => {
+    const p = (pattern.properties as AstNode[]).find((x) => x.type === "Property" && !x.computed && String(x.key?.name ?? x.key?.value) === key);
+    return p ? ((p.value.type === "AssignmentPattern" ? p.value.left : p.value) as AstNode) : null;
+  };
+  const same = (a: AstNode | null | undefined, b: AstNode | null | undefined): boolean => {
+    const binding = b?.type === "Identifier" ? module.scope.resolveIdentifier(b) : null;
+    return a?.type === "Identifier" && !!binding && module.scope.resolveIdentifier(a) === binding;
+  };
+  const isText = (raw: AstNode): boolean => {
+    const n = unwrap(raw);
+    if (!n || !holder) return false;
+    if (holder.type === "ObjectPattern") return key !== null && same(n, nameIn(holder));
+    if (key === null) return same(n, holder);
+    if (n.type === "MemberExpression") return !n.computed && n.property?.name === key && same(n.object as AstNode, holder);
+    // `const { rawQuery } = options;`
+    const taken = n.type === "Identifier" ? (module.scope.resolveIdentifier(n)?.declNode.parent as AstNode | undefined) : undefined;
+    const from = taken?.type === "Property" ? (taken.parent?.parent as AstNode | undefined) : undefined;
+    return from?.type === "VariableDeclarator" && from.id?.type === "ObjectPattern" && same(nameIn(from.id), n) && same(unwrap(from.init), holder);
+  };
+  return findDescendant(fn.body as AstNode, (n) => {
+    const given = n.type === "CallExpression" ? statementGivenTo(n, module) : null;
+    if (!given || !isText(given.text)) return false;
+    if (isSqlDatabaseCall(n, given.key, module)) return true;
+    const deeper = hops > 0 ? graph.resolveCall(n, module.filePath) : null;
+    return !!deeper && runsWhatItIsGiven(deeper.fn, deeper.module, given.key, graph, hops - 1);
+  }) !== null;
+};
+
 export const noLlmOutputInSink = defineDiagnostic({
   id: "no-llm-output-in-sink",
   title: "LLM output used unvalidated in a dangerous sink",
   severity: "error",
   category: "Security",
-  requires: ["ai"],
   confidence: "high",
   tags: ["ai", "injection"],
   recommendation:
     "Treat model output as untrusted. Never eval/exec it or splice it into SQL, HTML, or a URL. Parse structured output and dispatch through an explicit allowlist, parameterize SQL, escape before rendering, and validate a URL's host against an allowlist.",
-  create: (ctx) => {
-    const isAiFile = importsMatching(ctx.program, AI_SDK_IMPORT_RE);
+  // A whole statement handed to a helper: the body of the helper says whether it runs it.
+  refute: (arg, { module, graph }) => {
+    const call = arg.parent as AstNode;
+    if (call?.type !== "CallExpression" || call.arguments[0] !== arg || SQL_KEYWORD_RE.test(staticText(arg))) return false;
+    const given = statementGivenTo(call, module);
+    if (!given || isChildProcessExec(call) || isSqlDatabaseCall(call, given.key, module)) return false;
+    const helper = graph.resolveCall(call, module.filePath);
+    return !helper || !runsWhatItIsGiven(helper.fn, helper.module, given.key, graph);
+  },
+  create: (ctx): Visitors => {
+    const isAiFile = importsAiSdk(ctx.program, ctx.sourceText);
+    // Without an SDK only the shape of an answer can show that a model wrote it.
+    if (!isAiFile && !/\b(?:choices|candidates)\b/.test(ctx.sourceText)) return {};
 
     /**
      * Does the root of this expression chain resolve to a recognized LLM call?
@@ -110,7 +212,7 @@ export const noLlmOutputInSink = defineDiagnostic({
       let cur = unwrapChain(node ?? null);
       let hops = 0;
       while (cur && hops++ < 64) {
-        if (isModelResultCall(cur)) return true;
+        if ((isAiFile && isModelResultCall(cur)) || isModelTextShape(cur)) return true;
         switch (cur.type) {
           case "AwaitExpression":
             cur = unwrapChain(cur.argument as AstNode);
@@ -131,10 +233,14 @@ export const noLlmOutputInSink = defineDiagnostic({
     // Names bound to model output. Collected in document order so an alias of an
     // earlier model binding (`const c = resp.choices[0].message.content`) is seen.
     const modelBindings = new Set<string>();
+    /** `text` of `const { text } = await generateText(…)`. */
+    const textFields = new Set<string>();
 
     const initIsModel = (init: AstNode | null | undefined): boolean => {
       if (!init) return false;
-      const expr = unwrapAwait(init);
+      const value = unwrap(init);
+      // `….content || ""`
+      const expr = unwrapAwait(value?.type === "LogicalExpression" && value.operator !== "&&" ? (value.left as AstNode) : init);
       if (isModelDerivedExpr(expr)) return true;
       // Alias / field access off an already-known model binding.
       const root = rootObjectName(expr);
@@ -152,16 +258,6 @@ export const noLlmOutputInSink = defineDiagnostic({
     };
 
     const report = (node: AstNode, message: string): void => ctx.report(node, message);
-
-    /** Is this an exec/spawn call on child_process (not `regex.exec`)? */
-    const isChildProcessExec = (node: AstNode): boolean => {
-      const method = getMethodName(node);
-      if (!method || !EXEC_METHODS.has(method)) return false;
-      const callee = node.callee as AstNode;
-      if (callee?.type === "Identifier") return true; // bare `exec(...)` (destructured)
-      const root = rootObjectName(callee);
-      return !!root && (CHILD_PROCESS_RECEIVERS.has(root) || root === "require");
-    };
 
     /** The URL argument of a recognized outbound call, or null. */
     const outboundUrlArg = (node: AstNode): AstNode | null => {
@@ -205,6 +301,7 @@ export const noLlmOutputInSink = defineDiagnostic({
               const val = prop.value as AstNode;
               if (keyName && RESULT_FIELDS.has(keyName) && val?.type === "Identifier") {
                 modelBindings.add(val.name);
+                if (isModelResultCall(unwrapAwait(init))) textFields.add(val.name);
               }
             }
           }
@@ -213,7 +310,6 @@ export const noLlmOutputInSink = defineDiagnostic({
 
       // Pass 2: model output reaching a dangerous sink.
       CallExpression: (node) => {
-        if (!isAiFile) return;
         const args = (node.arguments as AstNode[]) ?? [];
 
         // eval(modelOutput)
@@ -245,6 +341,18 @@ export const noLlmOutputInSink = defineDiagnostic({
           }
         }
 
+        // A whole statement the model wrote.
+        const given = statementGivenTo(node, ctx);
+        const isAnswer = (n: AstNode): boolean => isModelTextShape(n) || (n.type === "Identifier" && textFields.has(n.name));
+        if (given && isWhollyModelText(given.text, ctx, isAnswer) && !isLookedAt(given.text, ctx)) {
+          const text = ctx.sourceText.slice(given.text.start, given.text.end);
+          report(
+            args[0]!,
+            `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` is SQL written by the model, and \`${method}\` runs it as it is — whoever words the question decides what is read or changed, and rules in a prompt do not stop that. Run it as a read-only user that sees only the caller's rows, and accept nothing but one SELECT over tables you list.`,
+          );
+          return;
+        }
+
         // HTML response body built from model output.
         if (method && HTML_BODY_SINKS.has(method)) {
           const receiver = rootObjectName(node.callee as AstNode);
@@ -271,7 +379,6 @@ export const noLlmOutputInSink = defineDiagnostic({
 
       // new Function(modelOutput)
       NewExpression: (node) => {
-        if (!isAiFile) return;
         if (getCalleeName(node) !== "Function") return;
         const args = (node.arguments as AstNode[]) ?? [];
         for (const arg of args) {

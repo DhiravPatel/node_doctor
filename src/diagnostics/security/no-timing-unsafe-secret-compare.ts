@@ -4,6 +4,7 @@ import { constInitializer } from "../../core/scope.ts";
 import { enclosingFunctionName, findEnclosingFunction, getCalleeName, getMethodName, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 import { isRawRequestData } from "../../core/request-data.ts";
 import { writesTo } from "../../core/sql-text.ts";
+import { findDescendant } from "../../core/walk.ts";
 
 /**
  * A secret compared with `===` instead of a constant-time comparison. `===`
@@ -227,6 +228,18 @@ const isWebhookHandshake = (sides: AstNode[], ctx: DiagnosticContext): boolean =
     return !!root && /hub[._]verify_token/.test(ctx.sourceText.slice(Number(root.start), Number(root.end)));
   });
 
+const OTHER_SECRET_WORD_RE = /secret|token|hmac|signature|key|password|passwd|pwd|digest/;
+
+/**
+ * `row.otp !== req.body.otp`: six digits that expire in minutes. Nobody measures a string
+ * comparison over the network that fast, and a million guesses are quicker than that
+ * anyway: what such a code needs is a limit on attempts. `otpSecret` is a stored key.
+ */
+const isOneTimeCode = (n: AstNode): boolean => {
+  const name = (operandName(n) ?? "").replace(/([a-z0-9])([A-Z])/g, "$1_$2").toLowerCase();
+  return /(?:^|_)otp(?:_|$)/.test(name) && !OTHER_SECRET_WORD_RE.test(name);
+};
+
 /** `this.config.secret !== this.cached.secret` — the process diffing its own two copies. */
 const comparesOwnState = (left: AstNode, right: AstNode): boolean =>
   [left, right].every((n) => staticMemberPath(n)?.startsWith("this.") ?? false) &&
@@ -273,8 +286,7 @@ const VERIFIER_NAME_RE = /verif|valid|check|auth|webhook|signature|sig(?:[^a-z]|
 
 const isFingerprintComparison = (node: AstNode, left: AstNode, right: AstNode, sourceText: string): boolean => {
   if (!namesOnlyASignature(left) || !namesOnlyASignature(right)) return false;
-  let outer: AstNode | null = null;
-  for (let fn = findEnclosingFunction(node); fn !== null; fn = findEnclosingFunction(fn.parent)) outer = fn;
+  const outer = outermostFunction(node);
   if (outer === null) return false; // module scope: no function to read, so keep judging
   if (VERIFIER_NAME_RE.test(enclosingFunctionName(outer) ?? "")) return false;
   const start = Number(outer.start ?? 0);
@@ -333,6 +345,40 @@ const comparesOwnMintedValue = (node: AstNode, left: AstNode, right: AstNode, ct
   );
 };
 
+const REFUSES_RE = /\bthrow\b|unauthori[sz]ed|forbidden|\b40[0-4]\b|\bnext\(|\breturn\s+(?:false|null|;)/i;
+const STORES_RE = /^(?:upsert|update|save|replace|store|persist)/i;
+
+/**
+ * `if (stored.password !== password) await save(userId, { password })`: is it a new one? A wrong
+ * guess is not refused, it is written over the stored value, so the next guess meets the
+ * last one and nothing can be recovered byte by byte. The very value that was compared has
+ * to be what is saved, and being unequal must not end in a refusal.
+ */
+const onlyAsksIfChanged = (node: AstNode, left: AstNode, right: AstNode, ctx: DiagnosticContext): boolean => {
+  const fn = outermostFunction(node);
+  const test = node.parent;
+  if (!fn || test?.type !== "IfStatement" || test.test !== node) return false;
+  const unequal = (node.operator.startsWith("!") ? test.consequent : test.alternate) as AstNode | null;
+  const isSaved = (raw: AstNode, within: AstNode): boolean => {
+    const binding = raw.type === "Identifier" ? ctx.scope.resolveIdentifier(raw) : null;
+    if (!binding) return false;
+    const isIt = (n: AstNode): boolean => n.type === "Identifier" && n !== raw && ctx.scope.resolveIdentifier(n) === binding;
+    // From where the two are known to differ up to the save, nobody is turned away.
+    const from = unequal ? unequal.start : test.end;
+    const isSave = (n: AstNode): boolean =>
+      n.type === "CallExpression" && n.start > from && STORES_RE.test(getMethodName(n) ?? "") && !REFUSES_RE.test(ctx.sourceText.slice(from, n.start)) &&
+      (n.arguments as AstNode[]).some((a) => isIt(a) || findDescendant(a, isIt) !== null);
+    return findDescendant(within, isSave) !== null;
+  };
+  return [left, right].some((side) => isSaved(side, unequal ?? fn));
+};
+
+const outermostFunction = (node: AstNode): AstNode | null => {
+  let outer: AstNode | null = null;
+  for (let fn = findEnclosingFunction(node); fn !== null; fn = findEnclosingFunction(fn.parent)) outer = fn;
+  return outer;
+};
+
 const PASSWORD_FIELD_RE = /^(?:password|passwd|pwd)$/i;
 const LOADS_A_RECORD_RE = /^(?:find|get|fetch|load|select|query|first)/i;
 
@@ -379,7 +425,9 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
 
       // Two values the same submitter just supplied leak nothing to that submitter.
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r, ctx) || comparesOwnState(l, r)) return;
+      if (isOneTimeCode(l) || isOneTimeCode(r)) return;
       if (isDoubleSubmitCsrf(l, r, ctx) || isWebhookHandshake([l, r], ctx) || comparesOwnMintedValue(node, l, r, ctx)) return;
+      if (onlyAsksIfChanged(node, l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 
       if (comparesStoredPlainText(l, r, ctx)) {

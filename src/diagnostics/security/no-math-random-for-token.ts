@@ -147,6 +147,15 @@ export const isGroupingLabel = (node: AstNode, name: string, ctx: FileContext): 
   return uses.length > 0 && uses.every((use) => isGroupingUse(use, ctx, MAX_FORWARDS));
 };
 
+/** Where the variable this value goes into is declared: `let password`, for each `password += …`. */
+const declaredAt = (node: AstNode, name: string, ctx: FileContext): AstNode | null => {
+  for (let at = node.parent as AstNode | null | undefined; at; at = at.parent) {
+    const target = at.type === "VariableDeclarator" ? at.id : at.type === "AssignmentExpression" ? at.left : null;
+    if (target?.type === "Identifier" && target.name === name) return ctx.scope.resolveIdentifier(target)?.declNode ?? null;
+  }
+  return null;
+};
+
 export const noMathRandomForToken = defineDiagnostic({
   id: "no-math-random-for-token",
   title: "Math.random() used for a security token",
@@ -155,19 +164,26 @@ export const noMathRandomForToken = defineDiagnostic({
   tags: ["crypto", "secrets"],
   recommendation:
     "Use a CSPRNG: `crypto.randomBytes(n)` / `crypto.randomUUID()` / `crypto.randomInt()`. `Math.random()` is predictable, so any token, OTP, or session id derived from it can be guessed.",
-  create: (ctx) => ({
-    CallExpression: (node) => {
-      if (getCalleeName(node) !== "Math.random") return;
+  create: (ctx) => {
+    /** A password picked letter by letter calls `Math.random()` several times, and is one mistake. */
+    const reported = new Set<AstNode>();
+    return {
+      CallExpression: (node) => {
+        if (getCalleeName(node) !== "Math.random") return;
 
-      const security = securityValueName(node);
-      if (security === null) return;
-      if (security.via === "binding" && isGroupingLabel(node, security.name, ctx)) return;
-      ctx.report(
-        node,
-        security.via === "binding"
-          ? `\`Math.random()\` feeds the security value \`${security.name}\` — its output is predictable and can be guessed.`
-          : `\`Math.random()\` is used inside \`${security.name}\` to build security material — use a CSPRNG instead.`,
-      );
-    },
-  }),
+        const security = securityValueName(node);
+        if (security === null) return;
+        if (security.via === "binding" && isGroupingLabel(node, security.name, ctx)) return;
+        const variable = security.via === "binding" ? declaredAt(node, security.name, ctx) : null;
+        if (variable && reported.has(variable)) return;
+        if (variable) reported.add(variable);
+        ctx.report(
+          node,
+          security.via === "binding"
+            ? `\`Math.random()\` feeds the security value \`${security.name}\` — its output is predictable and can be guessed.`
+            : `\`Math.random()\` is used inside \`${security.name}\` to build security material — use a CSPRNG instead.`,
+        );
+      },
+    };
+  },
 });

@@ -450,7 +450,7 @@ export const noPrototypePollution = defineDiagnostic({
           }
           if (property.type === "Literal") continue;
           // A column of a row looked up by the caller's id is the server's own name.
-          if (!comesFromCaller(property, ctx)) continue;
+          if (!comesFromCaller(property, ctx, "key")) continue;
           if (passedAnAllowlist(property, node, ctx)) continue;
 
           // A NUMBER CAN NEVER BE THE STRING `__proto__`. Array element writes

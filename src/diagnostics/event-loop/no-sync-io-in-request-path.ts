@@ -1,8 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import { getMethodName } from "../../core/ast.ts";
-import { isOnRequestPath } from "../../core/request-path.ts";
+import { isDesktopApp, isOnRequestPath } from "../../core/request-path.ts";
 import { SYNC_IO_METHODS } from "../../core/signals.ts";
-import { weighSyncCalls, type SyncCall } from "../../core/sync-io.ts";
+import { adviceFor, weighSyncCalls, type SyncCall } from "../../core/sync-io.ts";
 
 /**
  * A blocking synchronous call (`*Sync` fs/child_process/crypto/zlib) on a
@@ -23,6 +23,7 @@ import { weighSyncCalls, type SyncCall } from "../../core/sync-io.ts";
  * `existsSync` and its like ask the file system one question, which a local disk answers
  * in microseconds, less than awaiting the async form costs. So it is reported only when it
  * is repeated in a loop. What is read once and kept (`if (cached) return cached;`) is not reported (see `core/sync-io.ts`).
+ * Nor is a single read or write in an Electron app, which serves the person at the screen.
  */
 
 export const noSyncIoInRequestPath = defineDiagnostic({
@@ -33,6 +34,8 @@ export const noSyncIoInRequestPath = defineDiagnostic({
   tags: ["event-loop", "fs", "performance"],
   recommendation:
     "Use the async form (`await fs.promises.readFile(...)`, `await execFile(...)`). The synchronous call blocks the single event-loop thread, freezing every concurrent request, the timers, and the liveness probe.",
+  refute: (node, { module, graph }) =>
+    isDesktopApp(module.filePath, graph) && weighSyncCalls([{ node, method: getMethodName(node) ?? "" }], module.scope, true).length === 0,
   create: (ctx) => {
     const calls: SyncCall[] = [];
     return {
@@ -42,8 +45,9 @@ export const noSyncIoInRequestPath = defineDiagnostic({
       },
 
       "Program:exit": () => {
-        for (const { node, method } of weighSyncCalls(calls, ctx.scope)) {
-          ctx.report(node, `\`${method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`);
+        for (const call of weighSyncCalls(calls, ctx.scope)) {
+          const advice = adviceFor(call, ctx.scope);
+          ctx.report(call.node, `\`${call.method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`, advice ? { recommendation: advice } : undefined);
         }
       },
     };

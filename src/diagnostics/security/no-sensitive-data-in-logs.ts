@@ -1,10 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import type { ModuleFacts } from "../../core/graph.ts";
-import type { ScopeResolver } from "../../core/scope.ts";
+import type { Binding, ScopeResolver } from "../../core/scope.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import { calleeSource } from "../../core/import-source.ts";
+import { isAxios } from "../../core/axios-calls.ts";
 import { findAncestor, getCalleeName, getMethodName, getReceiverName, isFunctionLike, staticMemberPath, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
 
 /**
@@ -27,6 +28,7 @@ import { findAncestor, getCalleeName, getMethodName, getReceiverName, isFunction
  * ❌ logger.error("failed", JSON.stringify({ password }));
  * ❌ const payload = { shopId, access_token: env.get("POS_TOKEN") }; console.log(payload);
  * ❌ LogService.outbound({ url, requestBody: payload });  // which stores what it is given
+ * ❌ const res = await axios.get(url, { headers: { Authorization: key } }); console.log(res);  // with its config
  * ✅ console.log("password reset requested", userId);   // literal text, not a value
  * ✅ console.log("has token:", !!token);                 // presence, not the secret
  * ✅ logger.info({ password: redact(password) });        // redacted
@@ -289,6 +291,131 @@ const writesItsParameter = (fn: AstNode, module: ModuleFacts): boolean => {
   return findDescendant(fn.body, (n) => n.type === "CallExpression" && isSink(n) && (n.arguments as AstNode[]).some(handsOn), isFunctionLike) !== null;
 };
 
+// ---------------------------------------------------------------------------
+// What axios gives back carries the request
+// ---------------------------------------------------------------------------
+
+/** Headers that hold a key. `auth` is the option for a user name and password. */
+const KEY_HEADER_RE = /^(?:(?:proxy-)?authorization|(?:x-)?(?:goog-)?api-?key|x-(?:auth|access)-token|access-?token|auth-?token)$/i;
+
+const AXIOS_METHODS = new Set(["request", "get", "delete", "head", "options", "post", "put", "patch", "postForm", "putForm", "patchForm"]);
+
+/** The credential written into this request config, by the name of its header. Null when none is in sight. */
+const credentialIn = (raw: AstNode | null | undefined, scope: ScopeResolver): string | null => {
+  const config = literalHeld(raw, scope, 2);
+  if (!config) return null;
+  const fields = fieldsOf(config, scope, 2);
+  if (fields.has("redact")) return null; // axios takes out what is listed there
+  const headers = literalHeld(fields.get("headers"), scope, 2);
+  for (const [name, value] of headers ? fieldsOf(headers, scope, 2) : []) if (KEY_HEADER_RE.test(name) && unwrap(value)?.type !== "Literal") return name;
+  const auth = fields.get("auth");
+  return auth && unwrap(auth)?.type !== "Literal" ? "auth" : null;
+};
+
+/** The credential that this call sends through axios, or through a client this file made with `axios.create`. */
+const sentCredential = (call: AstNode, scope: ScopeResolver): string | null => {
+  if (call.type !== "CallExpression") return null;
+  const callee = unwrap(call.callee as AstNode);
+  const client = callee?.type === "MemberExpression" && AXIOS_METHODS.has(getMethodName(call) ?? "") ? unwrap(callee.object as AstNode) : callee;
+  const made = client?.type === "Identifier" ? unwrap(constInitializer(scope.resolveIdentifier(client))) : null;
+  const isOwnClient = made?.type === "CallExpression" && getMethodName(made) === "create" && isAxios(unwrapChain(made.callee as AstNode)?.object as AstNode, scope);
+  if (!isOwnClient && !isAxios(client, scope)) return null;
+  for (const arg of [...(call.arguments as AstNode[]), ...(isOwnClient ? (made!.arguments as AstNode[]) : [])]) {
+    const found = credentialIn(arg, scope);
+    if (found) return found;
+  }
+  return null;
+};
+
+/** `axios.post(…)` at the start of `axios.post(…).then(…).catch(…)`. */
+const startOfChain = (raw: AstNode | null | undefined): AstNode | null => {
+  let n = unwrap(raw);
+  while (n?.type === "CallExpression" && /^(?:then|catch|finally)$/.test(getMethodName(n) ?? "")) n = unwrap(unwrapChain(n.callee as AstNode)?.object as AstNode);
+  return n;
+};
+
+/** Does what this call rejects with end up in the `catch` of `statement`? */
+const failsInto = (call: AstNode, statement: AstNode): boolean => {
+  let isAwaited = false;
+  for (let n = call, at = call.parent; at; n = at, at = at.parent) {
+    if (at === statement) return isAwaited && n === statement.block;
+    if (isFunctionLike(at)) return false;
+    if (at.type === "AwaitExpression") isAwaited = true;
+    // Something else deals with it first.
+    if (at.type === "TryStatement" && at.handler && n === at.block) return false;
+    if (at.type === "CallExpression" && at.callee === n && getMethodName(at) === "catch") return false;
+  }
+  return false;
+};
+
+/** The credential in the request that `binding` is the answer to, or the failure of. */
+const requestBehind = (binding: Binding, scope: ScopeResolver): { header: string; isError: boolean } | null => {
+  const decl = binding.declNode;
+  const holder = decl.parent as AstNode | undefined;
+  const sent = (raw: AstNode | null | undefined, isError: boolean): { header: string; isError: boolean } | null => {
+    const call = startOfChain(raw);
+    const header = call && sentCredential(call, scope);
+    return header ? { header, isError } : null;
+  };
+  if (holder?.type === "VariableDeclarator") {
+    const init = unwrap(constInitializer(binding));
+    const call = init?.type === "AwaitExpression" ? unwrap(init.argument as AstNode) : null;
+    // `await axios.get(url).then((r) => r.data)` is something else.
+    return call && startOfChain(call) === call ? sent(call, false) : null;
+  }
+  if (holder?.type === "CatchClause") {
+    const statement = holder.parent as AstNode;
+    const call = findDescendant(statement.block as AstNode, (n) => n.type === "CallExpression" && sentCredential(n, scope) !== null && failsInto(n, statement), isFunctionLike);
+    return call && sent(call, true);
+  }
+  const given = isFunctionLike(holder) && holder!.params[0] === decl ? (holder!.parent as AstNode | undefined) : undefined;
+  if (given?.type !== "CallExpression") return null;
+  const method = getMethodName(given);
+  const before = unwrap(unwrapChain(given.callee as AstNode)?.object as AstNode);
+  if (method === "catch" && given.arguments[0] === holder) return sent(before, true);
+  // A second `.then` gets what the first one returned.
+  return method === "then" && given.arguments[0] === holder && startOfChain(before) === before ? sent(before, false) : null;
+};
+
+/** `if (axios.isAxiosError(err)) { … } else console.error(err)`: here the error is another one. */
+const isOtherKindOfError = (log: AstNode, name: string, sourceText: string): boolean => {
+  const asks = (test: AstNode): boolean => /isAxiosError|\binstanceof\b/.test(sourceText.slice(test.start, test.end));
+  for (let n = log, at = log.parent; at && at.type !== "CatchClause" && !isFunctionLike(at); n = at, at = at.parent) {
+    if (at.type === "IfStatement" && n !== at.test && asks(at.test)) return n !== at.consequent || !/isAxiosError|instanceof\s+(?:Axios)?Error\b/.test(sourceText.slice(at.test.start, at.test.end));
+    if (at.type === "BlockStatement" && (at.body as AstNode[]).some((s) => s.start < n.start && s.type === "IfStatement" && asks(s.test))) return true;
+    // `delete err.config`, `err.config = undefined`
+    if (at.type === "BlockStatement" && new RegExp(`\\b${name}\\.(?:config|request|response)(?:\\.\\w+)*\\s*=[^=]|delete\\s+${name}\\.`).test(sourceText.slice(at.start, n.start))) return true;
+  }
+  return false;
+};
+
+/** Code for a browser: what its console shows is the visitor's own token, on the visitor's own screen. */
+const BROWSER_RE = /\b(?:localStorage|sessionStorage|import\.meta\.env)\b|\b(?:window|document)\.|from\s+["'](?:react(?:-dom)?|vue|js-cookie|next\/(?:router|navigation))["']/;
+
+/**
+ * `const res = await axios.post(url, body, { headers: { Authorization: token } });
+ * console.log(res)`. The answer, and the error of a failed call, carry `config.headers`, and
+ * the console opens an object two levels deep: exactly that far. One level more
+ * (`console.log({ err })`, `err.response` inside another object) prints `[AxiosHeaders]`.
+ */
+const loggedRequest = (log: AstNode, raw: AstNode, ctx: DiagnosticContext): { what: string; header: string; isError: boolean } | null => {
+  if (getReceiverName(log) !== "console") return null;
+  const arg = unwrap(raw);
+  const written = arg?.type === "CallExpression" ? unwrap(stringified(arg)) : null;
+  const whole = written ?? arg;
+  // `err.response` is the answer, with the same `config` in it.
+  const isPart = whole?.type === "MemberExpression" && /^(?:response|config)$/.test(propertyName(whole) ?? "");
+  const id = isPart ? unwrap(whole!.object as AstNode) : whole;
+  const binding = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id) : null;
+  if (!binding || binding.rewritten) return null;
+  const found = requestBehind(binding, ctx.scope);
+  if (!found || BROWSER_RE.test(ctx.sourceText) || (found.isError && isOtherKindOfError(log, String(id!.name), ctx.sourceText))) return null;
+  // An answer refers to itself, so `JSON.stringify(res)` throws. An error knows how to be written.
+  if (written && (isPart ? propertyName(whole!) !== "config" : !found.isError)) return null;
+  if (isPart && !found.isError && propertyName(whole!) === "response") return null;
+  return { what: ctx.sourceText.slice(whole!.start, whole!.end), ...found };
+};
+
 export const noSensitiveDataInLogs = defineDiagnostic({
   id: "no-sensitive-data-in-logs",
   title: "Secret or credential written to a log",
@@ -323,6 +450,17 @@ export const noSensitiveDataInLogs = defineDiagnostic({
           `\`${name}\` is written to a log by value — logs are shipped to aggregators and retained for years, so this is a long-lived credential leak.`,
         );
         return; // one finding per log call
+      }
+      for (const arg of (node.arguments as AstNode[] | undefined) ?? []) {
+        const found = loggedRequest(node, arg, ctx);
+        if (!found) continue;
+        const key = found.header === "auth" ? "the password in its `auth` option" : `the \`${found.header}\` header`;
+        ctx.report(
+          arg,
+          `\`${found.what}\` is ${found.isError ? "what a failed axios call throws" : "the whole axios response"}, and it carries the request it belongs to: this log line prints ${key} with its value.`,
+          { recommendation: `Log what you need from it: ${found.isError ? "`err.message`, `err.response?.status` and `err.response?.data`" : "`res.status` and `res.data`"}. If the line has been running, treat the credential as leaked and replace it.` },
+        );
+        return;
       }
     },
   }),

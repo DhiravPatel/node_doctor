@@ -14,7 +14,7 @@ import { findEnclosingFunction, getCalleeName, getMethodName, getObjectProperty,
 import { isDbReceiver, isTransactionHandle } from "./db-receiver.ts";
 import { calleeSource } from "./import-source.ts";
 import { isLocalCall } from "./local-work.ts";
-import { constInitializer } from "./scope.ts";
+import { constInitializer, type Binding } from "./scope.ts";
 import { QUERY_METHODS } from "./signals.ts";
 import { requiredPath } from "./value-resolver.ts";
 import { collectDescendants } from "./walk.ts";
@@ -95,6 +95,40 @@ export const isWriteQuery = (n: AstNode, file: SourceFile): boolean => {
 /** The calls a function makes itself, not those of functions written inside it. */
 const ownNodes = (fn: AstNode, wanted: (n: AstNode) => boolean): AstNode[] => collectDescendants(fn.body as AstNode, wanted, isFunctionLike, true);
 
+/**
+ * Is this called on something the code constructed, imported or holds in a field? Whether
+ * that is a wrapper around the database only its class can tell.
+ */
+export const mayBeWrapper = (call: AstNode, file: SourceFile): boolean => {
+  if (unwrapChain(call.callee as AstNode)?.type !== "MemberExpression") return false;
+  const object = receiverOf(call);
+  if (object?.type === "NewExpression") return true;
+  if (object?.type === "MemberExpression") return unwrapChain(object.object as AstNode)?.type === "ThisExpression";
+  if (object?.type !== "Identifier") return false;
+  const binding = file.scope.resolveIdentifier(object);
+  return binding?.kind === "import" || binding?.kind === "class" || unwrapChain(binding?.initNode)?.type === "NewExpression";
+};
+
+/**
+ * `let h = new Store("a"); … h = new Store("b"); h.find(q)`: whichever of the two it holds, the
+ * method is the same one. The same call, made on a `new Store(…)` in place, for the resolver to follow.
+ */
+const callOnSameClass = (call: AstNode, module: ModuleFacts): AstNode | null => {
+  const object = receiverOf(call);
+  const binding = object?.type === "Identifier" ? module.scope.resolveIdentifier(object) : null;
+  const made = unwrapChain(binding?.initNode);
+  if (binding?.rewritten !== true || made?.type !== "NewExpression" || made.callee.type !== "Identifier") return null;
+  let same = sameClassBindings.get(binding);
+  if (same === undefined) {
+    const isWrite = (n: AstNode): boolean => n.type === "AssignmentExpression" && n.left.type === "Identifier" && n.left.name === binding.name && module.scope.resolveIdentifier(n.left) === binding;
+    const values = collectDescendants(module.program, isWrite).map((n) => (n.operator === "=" ? unwrapChain(n.right as AstNode) : null));
+    same = values.length > 0 && values.every((v) => v?.type === "NewExpression" && v.callee.type === "Identifier" && v.callee.name === made.callee.name);
+    sameClassBindings.set(binding, same);
+  }
+  return same ? { ...call, callee: { ...unwrapChain(call.callee as AstNode)!, object: made } } as AstNode : null;
+};
+const sameClassBindings = new WeakMap<Binding, boolean>();
+
 const isMethodOfClass = (fn: AstNode): boolean => fn.parent?.type === "MethodDefinition" || fn.parent?.type === "PropertyDefinition";
 
 /** Is this argument one of the function's own parameters, or an object that looks a row up by one: `{ _id: id }`? */
@@ -158,6 +192,8 @@ export const isWaitedFor = (call: AstNode): boolean => {
 export interface QueryProof {
   /** The method of a project class this call runs, when running it is one trip to the database and little else. */
   wrapperOf(call: AstNode, module: ModuleFacts): { writes: boolean } | null;
+  /** Is this a method of a project class that gives back a promise which settles when its query has? */
+  givesQueryPromise(call: AstNode, module: ModuleFacts): boolean;
   /** Does this call make another service do something: a charge, a mail, an upload? Fetching a page does not. */
   changesOutside(call: AstNode, module: ModuleFacts): boolean;
   /** Is all that this call waits for a query or work in this process? */
@@ -219,9 +255,15 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
       (n) => n.type === "CallExpression" && rootOf(n.callee as AstNode)?.type === "ThisExpression" && isDriverQuery(n, module) && isWriteQuery(n, module) && comesFromCaller((n.arguments as AstNode[])[0], fn, module),
     );
 
+  const resolve = (call: AstNode, module: ModuleFacts): { fn: AstNode; module: ModuleFacts } | null => {
+    const found = graph.resolveCall(call, module.filePath);
+    const same = found ? null : callOnSameClass(call, module);
+    return same ? graph.resolveCall(same, module.filePath) : found;
+  };
+
   const wrappers = new Map<AstNode, { writes: boolean } | null>();
   const wrapperOf = (call: AstNode, module: ModuleFacts): { writes: boolean } | null => {
-    const found = graph.resolveCall(call, module.filePath);
+    const found = resolve(call, module);
     if (!found || !isMethodOfClass(found.fn) || !found.fn.body) return null;
     const name = getMethodName(call) ?? "";
     let answer = wrappers.get(found.fn);
@@ -234,6 +276,14 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
       wrappers.set(found.fn, answer);
     }
     return answer;
+  };
+
+  const givesQueryPromise = (call: AstNode, module: ModuleFacts): boolean => {
+    if (!wrapperOf(call, module)) return false;
+    const { fn, module: home } = resolve(call, module)!;
+    // Without `async` only the declared type says so: a synchronous store has the same method names.
+    if (fn.async !== true && fn.returnType?.typeAnnotation?.typeName?.name !== "Promise") return false;
+    return ownNodes(fn, (n) => isDriverQuery(n, home) && isWaitedFor(n)).length > 0;
   };
 
   /** `this.s3 = new S3Client()` in the same class file. */
@@ -310,6 +360,7 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
 
   const proof: QueryProof = {
     wrapperOf,
+    givesQueryPromise,
     changesOutside: (call, module) => leaves(call, module, OUTSIDE_DEPTH),
     staysInside: (call, module) => stays(call, module, OUTSIDE_DEPTH),
   };

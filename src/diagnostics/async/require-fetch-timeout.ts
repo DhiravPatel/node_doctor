@@ -1,7 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { findEnclosingFunction, getCalleeName, getMethodName, getObjectProperty, getStaticStringValue, isFunctionLike } from "../../core/ast.ts";
-import { axiosCall, axiosLimitsOf, axiosUrl, isClientLimitedLater, isTimedByCaller } from "../../core/axios-calls.ts";
+import { axiosCall, axiosLimitsOf, axiosUrl, isClientLimitedLater, isLimitedBySibling, isTimedByCaller } from "../../core/axios-calls.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { requiredPath } from "../../core/value-resolver.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
@@ -181,6 +181,16 @@ const AXIOS_FIX =
   "Set a limit on the call, `axios.get(url, { timeout: 5_000 })` or `axios.post(url, body, { timeout: 5_000 })`, or one for the whole program at startup: `axios.defaults.timeout = 5_000`.";
 const AXIOS_CLIENT_FIX = "Give the client a limit that every request inherits: `axios.create({ baseURL, timeout: 5_000 })`.";
 
+/** `fetch(url, options).catch(() => {});` as a statement: nothing waits for it, and whatever becomes of it is dropped. */
+const isForgotten = (call: AstNode): boolean => {
+  const member = call.parent;
+  const chained = member?.type === "MemberExpression" && member.object === call && member.property?.name === "catch" ? member.parent : null;
+  const handler = chained?.type === "CallExpression" && chained.callee === member ? (chained.arguments as AstNode[])[0] : null;
+  if (!isFunctionLike(handler) || handler!.body?.type !== "BlockStatement" || handler!.body.body.length > 0) return false;
+  const by = chained!.parent;
+  return by?.type === "ExpressionStatement" || (by?.type === "UnaryExpression" && by.operator === "void");
+};
+
 export const requireFetchTimeout = defineDiagnostic({
   id: "require-fetch-timeout",
   title: "Outbound request without a timeout or abort signal",
@@ -190,10 +200,10 @@ export const requireFetchTimeout = defineDiagnostic({
   recommendation:
     "Pass an abort signal: `fetch(url, { signal: AbortSignal.timeout(5_000) })` (Node 18+). Without it a stalled upstream pins a request slot, then a connection, then the whole pool.",
   // The limit for all of axios is usually set in another file.
-  refute: (node, { graph }) => {
+  refute: (node, { module, graph }) => {
     if (getCalleeName(node) === "fetch") return false;
     const limits = axiosLimitsOf(graph);
-    return limits.defaults || (getMethodName(node) === "create" ? limits.clients : limits.interceptor);
+    return limits.defaults || (getMethodName(node) === "create" ? limits.clients : limits.interceptor) || isLimitedBySibling(module.filePath, graph);
   },
   create: (ctx) => {
     const usesAxios = ctx.sourceText.includes("axios") && !SCRIPT_PATH.test(ctx.normalizedFilePath);
@@ -215,7 +225,7 @@ export const requireFetchTimeout = defineDiagnostic({
 
         if (isRootRelative((node.arguments as AstNode[])[0]) || isAnotherFetch(node.callee as AstNode, ctx)) return;
 
-        if ((node.arguments as AstNode[])[0]?.type === "SpreadElement") return;
+        if ((node.arguments as AstNode[])[0]?.type === "SpreadElement" || isForgotten(node)) return;
 
         // node-fetch has no limit of its own, not even the one Node's own `fetch` has.
         const waits = isNodeFetch(node.callee as AstNode, ctx)

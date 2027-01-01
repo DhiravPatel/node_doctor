@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
-import { findAncestor, findEnclosingFunction, getMethodName, isFunctionLike, rootObjectName, unwrapChain } from "../../core/ast.ts";
+import { findAncestor, findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, rootObjectName, unwrapChain } from "../../core/ast.ts";
 import { constInitializer } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -71,6 +71,12 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * is reported once, at the helper, with the number of catches that use it. A helper with a
  * comment that gives the 200 as the contract is silent, and so is one that is never
  * called from a catch: a validation message is another question.
+ *
+ * **No answer at all.** `try { …; return response.ok(data) } catch (e) {}`, with that `try` the
+ * last thing the handler does: when it throws, nobody answers. AdonisJS and Fastify then end
+ * the request with an empty 200 (read in their sources: `Response.finish`, `wrap-thenable`),
+ * and Express leaves the client waiting. A catch that only logs is the same to the client.
+ * A comment in the catch is a decision somebody wrote down, and is silent.
  *
  * **A status set further out counts.** After `res.status(500)` in a catch, a send in a
  * `try`/`catch` nested below it is a 500 too, when that call always runs first.
@@ -167,6 +173,20 @@ const assignedStatus = (n: AstNode): number | "dynamic" | null => {
   return n.right.type === "Literal" && typeof n.right.value === "number" ? n.right.value : "dynamic";
 };
 
+/** Does the handler end the request by itself when this runs: a body, a redirect, a stream? */
+const isAnswer = (n: AstNode): boolean => {
+  const method = n.type === "CallExpression" && isOnResponse(n) ? (getMethodName(n) ?? "") : "";
+  return ANSWERS.has(method);
+};
+/** Express, Fastify and AdonisJS calls that end the request. */
+const ANSWERS = new Set([...BODY_SINKS, ...NAMED_SUCCESS.keys(), "end", "jsonp", "redirect", "render", "sendFile", "sendStatus", "download", "stream", "attachment", "noContent"]);
+
+const LOG_CALL_RE = /^(?:console|(?:\w+\.)*(?:log|logger))\.(?:log|info|warn|error|debug|trace|fatal)$/;
+
+/** `console.error(err);` and nothing more. */
+const onlyLogs = (statement: AstNode): boolean =>
+  statement.type === "ExpressionStatement" && statement.expression.type === "CallExpression" && LOG_CALL_RE.test(getCalleeName(statement.expression) ?? "");
+
 /** `class CartController`, or a class in `controllers/`. A service may take the context too, and its caller answers. */
 const isInController = (method: AstNode, path: string): boolean => {
   const owner = method.parent?.parent;
@@ -207,15 +227,19 @@ const SAYS_200_RE = /\b200\b/;
 const IS_COMPLAINT_RE = /\b(?:todo|fixme|hack|should|wrong|bug)\b/i;
 const CHOSEN_200_RE = /\b(?:returned? (?:as|with)|answer(?:ed)? with|always|keep|deliberately|intentionally)\s+(?:a |an |http |status )*200\b|\b200\b[^.\n]*\b(?:on purpose|by design|deliberate(?:ly)?|intentional(?:ly)?)\b/i;
 
+/** `every endpoint returns HTTP 200 with either { status: true } or { status: false } on failure`. */
+const EVERY_ANSWER_IS_200_RE = /\b(?:every|all|each|any)\b[^.]*\b200\b/i;
+const NAMES_THE_FAILURE_RE = /\b(?:status|success|ok)["']?\s*:\s*false\b|\b(?:errors?|failures?|failed)\b/i;
+
 export const noErrorResponseWithSuccessStatus = defineDiagnostic({
   id: "no-error-response-with-success-status",
-  title: "Caught error returned to the client with a 2xx status",
+  title: "Caught error hidden from the client: a 2xx status, or no answer at all",
   severity: "error",
   category: "Bugs",
   confidence: "high",
   tags: ["http", "error-handling", "observability"],
   recommendation:
-    "Return a status that matches what happened — 500 for an unexpected failure, 4xx where the caller can fix it. A 2xx makes `res.ok` true, resolves axios instead of rejecting, and records a success in APM and uptime checks, so the endpoint reports a 100% success rate while it is failing and no alert fires. The JSON body saying `success: false` is read by nothing that routes, retries, or alerts.",
+    "Return a status that matches what happened — 500 for an unexpected failure, 4xx where the caller can fix it. A 2xx makes `res.ok` true, resolves axios instead of rejecting, and records a success in APM and uptime checks, so the endpoint reports a 100% success rate while it is failing and no alert fires. The JSON body saying `success: false` is read by nothing that routes, retries, or alerts. A `catch` that sends nothing at all is no better: the client gets an empty 200 or waits for an answer that never comes.",
   create: (ctx) => {
     /** Names bound as caught errors: `catch (err) { … }`. */
     const errorNames = new Set<string>();
@@ -335,7 +359,21 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
     // Webhook acknowledgements and OAuth callbacks return 2xx on purpose.
     const isDeliberate = (node: AstNode): boolean =>
-      DELIBERATE_2XX_CONTEXT.test(`${ctx.normalizedFilePath} ${functionNameAround(node)}`) || isExplained(node);
+      DELIBERATE_2XX_CONTEXT.test(`${ctx.normalizedFilePath} ${functionNameAround(node)}`) || isExplained(node) || isClassContract(node);
+
+    const classContracts = new Map<AstNode, boolean>();
+    /** Does the comment above the controller promise a 200 for every answer, failures included? */
+    const isClassContract = (node: AstNode): boolean => {
+      const owner = findAncestor(node, (n) => n.type === "ClassDeclaration" || n.type === "ClassExpression");
+      if (!owner) return false;
+      let promised = classContracts.get(owner);
+      if (promised === undefined) {
+        const above = /\/\*(?:(?!\*\/)[\s\S])*\*\/\s*(?:export\s+|default\s+|abstract\s+|@\w+\([^()]*\)\s*)*$/.exec(ctx.sourceText.slice(Math.max(0, owner.start - 4_000), owner.start))?.[0] ?? "";
+        promised = EVERY_ANSWER_IS_200_RE.test(above) && NAMES_THE_FAILURE_RE.test(above) && !IS_COMPLAINT_RE.test(above);
+        classContracts.set(owner, promised);
+      }
+      return promised;
+    };
 
     /** `// Returned as 200 so the message reaches the UI`, in the catch and before the reply. */
     const isExplained = (node: AstNode): boolean => {
@@ -465,6 +503,36 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         return typeof code?.value !== "number" || code.value < 200 || code.value > 299;
       }) !== null;
 
+    /** The framework that runs this function with the response in hand, or null. */
+    const frameworkOf = (fn: AstNode): "AdonisJS" | "Fastify" | "Express" | null => {
+      if (ctx.hasCapability("adonis") && isAdonisAction(fn)) return "AdonisJS";
+      const [request, response] = ((fn.params as AstNode[]) ?? []).map((p) => (p.type === "Identifier" ? String(p.name) : ""));
+      if (!/^_?(?:req|request)$/.test(request ?? "")) return null;
+      if (response === "reply") return ctx.hasCapability("fastify") ? "Fastify" : null;
+      return /^(?:res|response)$/.test(response ?? "") && ctx.hasCapability("express") ? "Express" : null;
+    };
+
+    /** `catch (e) {}` around a whole handler: says what the client gets when the `try` throws. */
+    const leftUnanswered = (clause: AstNode): string | null => {
+      const attempt = clause.parent as AstNode;
+      const body = clause.body.body as AstNode[];
+      if (attempt.finalizer || !body.every(onlyLogs) || ctx.comments.some((c) => c.start >= clause.start && c.end <= clause.end)) return null;
+      const fn = attempt.parent?.type === "BlockStatement" && isFunctionLike(attempt.parent.parent) ? (attempt.parent.parent as AstNode) : null;
+      if (!fn || (fn.body.body as AstNode[]).at(-1) !== attempt) return null;
+      const framework = frameworkOf(fn);
+      // What fails is the waiting before the reply. A `try` that waits for nothing rarely throws.
+      const answers = framework ? collectDescendants(attempt.block as AstNode, isAnswer, isFunctionLike) : [];
+      const waits = answers.length > 0 ? findDescendant(attempt.block as AstNode, (n) => n.type === "AwaitExpression", isFunctionLike) : null;
+      if (!waits || answers.at(-1)!.end < waits.start) return null;
+      const silence = body.length === 0 ? "This `catch` is empty" : "This `catch` only logs";
+      if (framework === "Express") {
+        return `${silence}, and it is the last thing this handler does. When something in the \`try\` throws, no answer is ever sent: Express does not end a request by itself, so the client waits until it or a proxy gives up, and the connection stays open that long. Answer with a 500 here, or pass the error to \`next(err)\`.`;
+      }
+      const status = statusSetBefore(clause) ?? 200;
+      if (!isProvenSuccess(status) || isDeliberate(clause)) return null;
+      return `${silence}, and it is the last thing this handler does. When something in the \`try\` throws, the handler ends without an answer and ${framework} sends HTTP ${status} with an empty body: the client is told the request worked and gets no data${body.length === 0 ? ", and no log says otherwise" : ""}. Answer with a 500 here, or leave the \`catch\` out and let the framework's error handler do it.`;
+    };
+
     return {
       Program: (root) => {
         if (!ctx.sourceText.includes("catch")) return;
@@ -483,6 +551,8 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
 
           const body = clause.body as AstNode | undefined;
           if (!body) continue;
+          const unanswered = leftUnanswered(clause);
+          if (unanswered) ctx.report(clause, unanswered);
           if (ctx.hasCapability("adonis")) {
             // An inner clause comes later and takes over the returns that are its own.
             for (const statement of collectDescendants(body, (n) => n.type === "ReturnStatement", isFunctionLike)) returnedInCatch.set(statement, clause);

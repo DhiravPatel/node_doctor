@@ -2,7 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { findEnclosingFunction, getCalleeName, getMethodName, getReceiverName, looksCallerControlled } from "../../core/ast.ts";
 import { calleeSource } from "../../core/import-source.ts";
-import { isOnRequestPath } from "../../core/request-path.ts";
+import { isDesktopApp, isOnRequestPath } from "../../core/request-path.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
 /**
@@ -132,6 +132,14 @@ const isThrownAway = (create: AstNode, ctx: DiagnosticContext): boolean => {
   );
 };
 
+/** `conn = await createConnection(…)`, and `conn.end()` further on in the same function. */
+const isClosedHere = (create: AstNode): boolean => {
+  const made = create.parent?.type === "AwaitExpression" ? create.parent.parent : create.parent;
+  const name = made?.type === "VariableDeclarator" ? made.id?.name : made?.type === "AssignmentExpression" ? made.left?.name : undefined;
+  const fn = findEnclosingFunction(create);
+  return !!fn && typeof name === "string" && collectDescendants(fn, (n) => n.type === "CallExpression" && getReceiverName(n) === name && /^(?:end|close|destroy|disconnect|\$disconnect|release)$/.test(getMethodName(n) ?? "")).length > 0;
+};
+
 export const noDbConnectionPerRequest = defineDiagnostic({
   id: "no-db-connection-per-request",
   title: "Database client/pool constructed per request",
@@ -140,6 +148,8 @@ export const noDbConnectionPerRequest = defineDiagnostic({
   tags: ["db", "performance"],
   recommendation:
     "Construct the client/pool once at module scope and reuse the singleton across requests (e.g. `const prisma = new PrismaClient();`). A per-request client opens a new connection every time and exhausts the pool.",
+  // In a desktop app one person asks at a time, so one connection that is closed again fills no pool.
+  refute: (node, { module, graph }) => isDesktopApp(module.filePath, graph) && isClosedHere(node),
   create: (ctx) => {
     const flag = (node: AstNode, what: string): void => {
       if (!isOnRequestPath(node, ctx.requestHandlers)) return;

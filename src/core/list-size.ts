@@ -20,6 +20,11 @@ import { CATEGORY_KEY_RE, isBoundedWhere, resolveFilter, unwrapValue } from "./q
 import { constInitializer, destructuredMember, fixedNumber, type Binding } from "./scope.ts";
 import { collectDescendants, walk } from "./walk.ts";
 
+/** `chunk`, `_.chunk`, `chunkArray`, `splitIntoChunks`. */
+const CUTS = /^(?:chunk|chunk(?:Array|List|Items)|(?:split|cut|to)\w*Chunks?|\w+Chunk)$/;
+/** A list cut in pieces this small still has many pieces. */
+const SMALL_CHUNK = 100;
+
 /** Names and functions followed in a row; what one expression says costs nothing. */
 const MAX_HOPS = 10;
 
@@ -52,7 +57,7 @@ const REQUEST_PART = /^(?:req|request|body|query|params)$/;
 /** Put on the request by the server itself. */
 const SERVER_PART = /^(?:user|auth|session|account|state|locals|app|container|tenant|config|services?|files?)$/;
 /** What somebody puts together by hand on one screen, a few at a time, though the code sets no limit. */
-const COMPOSED_BY_HAND = /(?:^|[a-z_])(?:steps|cards|slides|images|videos|creatives|attachments|presets|conditions|ranges|tabs|limitTypes)$|^carousel/i;
+const COMPOSED_BY_HAND = /(?:^|[a-z_])(?:steps|cards|slides|images|videos|creatives|discounts|(?:tax|cess|cwt)(?:es|_?totals)|attachments|presets|conditions|ranges|tabs|limitTypes)$|^carousel/i;
 /** `row.connection.campaignIds`, `settings.recipients`: what somebody filled in on a settings page. */
 const SETTINGS = /(?:settings?|config|configuration|connection|preferences)$/i;
 /** What one person or thing is in or has a few of: `teamIds`, `roleIds`. */
@@ -172,9 +177,20 @@ const groupKeyOf = (set: AstNode, binding: Binding, module: ModuleFacts): string
   return columnOf(made) ?? (key.type === "Identifier" ? key.name : "");
 };
 
+/** `if (batch.length >= 500) { batches.push(batch); batch = []; }`: what is pushed is emptied for the next ones. */
+const isFullBatch = (push: AstNode, home: AstNode, module: ModuleFacts): boolean => {
+  const batch = push.type === "CallExpression" ? unwrapChain((push.arguments as AstNode[])[0]) : null;
+  const binding = batch?.type === "Identifier" ? module.scope.resolveIdentifier(batch) : null;
+  if (!binding || unwrapChain(binding.initNode)?.type !== "ArrayExpression") return false;
+  const isEmptied = (n: AstNode): boolean =>
+    n.type === "AssignmentExpression" && n.operator === "=" && n.left.type === "Identifier" && n.right.type === "ArrayExpression" && (n.right.elements as unknown[]).length === 0 && module.scope.resolveIdentifier(n.left as AstNode) === binding;
+  return collectDescendants(home, isEmptied).length > 0;
+};
+
 /** `for (let i = 0; i < ids.length; i += SIZE) chunks.push(ids.slice(i, i + SIZE))`: one per thousand, not one each. */
-const isCutIntoChunks = (push: AstNode, binding: Binding): boolean => {
+const isCutIntoChunks = (push: AstNode, binding: Binding, module: ModuleFacts): boolean => {
   const home = findEnclosingFunction(binding.declNode);
+  if (home && isFullBatch(push, home, module)) return true;
   for (let n = push.parent as AstNode | null | undefined; n && n !== home; n = n.parent as AstNode | null | undefined) {
     if (n.type === "ForStatement" && n.update?.type === "AssignmentExpression" && n.update.operator === "+=" && n.update.right?.value !== 1) return true;
   }
@@ -182,8 +198,21 @@ const isCutIntoChunks = (push: AstNode, binding: Binding): boolean => {
 };
 
 /** Where a list that can be long gets its elements, or null when nothing says it can. */
-export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): ListSource | null => {
+export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): ListSource | null => traceList(raw, module, graph).source;
+
+/**
+ * Did this list come with the request, as something one person puts together on one screen:
+ * the cards of an ad? Not rows that were looked up with it.
+ */
+export const isComposedByHand = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): boolean => {
+  const { source, isComposed } = traceList(raw, module, graph);
+  return source === null && isComposed;
+};
+
+const traceList = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): { source: ListSource | null; isComposed: boolean } => {
   const open = new Set<unknown>();
+  let isComposed = false;
+  let isQueried = false;
 
   /** `const { MOST } = require("./sizes")`, where that file says `module.exports = { MOST: 5000 }`. */
   const requiredNumber = (load: AstNode, key: string, file: ModuleFacts): number | null => {
@@ -287,6 +316,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
 
   /** `{ where: { id: { in: ids } } }` gives back as many as were asked for, `{ where: { userId } }` what one person has. */
   const byFilter = (call: AstNode, file: ModuleFacts, hops: number): { source: ListSource | null } | null => {
+    isQueried = true;
     const args = call.arguments as AstNode[];
     // `.where("user_id", id)`, `.where("user_id", "=", id)`, `.whereIn("id", ids)`, `.where("id", "in", ids)`, `.where(eq(rows.userId, id))`
     if (/^(?:where|andWhere|whereIn|inArray)$/.test(getMethodName(call) ?? "") && args[0]) {
@@ -469,7 +499,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
         const group = at.type === "CallExpression" ? groupKeyOf(at, binding, file) : null;
         if (group !== null && CATEGORY_KEY_RE.test(group)) continue;
         // Who owns the rows, asked by one of them, is one or a few; in a whole table it is everybody.
-        const needsQuery = (group !== null && isOwnerKey(group)) || isCutIntoChunks(at, binding);
+        const needsQuery = (group !== null && isOwnerKey(group)) || isCutIntoChunks(at, binding, file);
         for (const list of repeatedBy(at, binding)) {
           const source = look(list, file, hops - 1);
           if (source && (source.kind === "query" || (!needsQuery && (group === null || source.kind !== "name")))) return source;
@@ -496,7 +526,13 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     const full = getCalleeName(call) ?? "";
     const args = call.arguments as AstNode[];
     const on = callee?.type === "MemberExpression" ? (callee.object as AstNode) : null;
-    if (/^(?:Array\.from|Object\.(?:keys|values|entries|fromEntries)|Promise\.(?:all|allSettled)|JSON\.parse|\w*[cC]hunk|(?:_|lodash)\.\w+|get|String|Math\.\w+|\w*[uU]niq\w*)$/.test(full)) return args[0] ? look(args[0], file, hops) : null;
+    if (/^(?:Array\.from|Object\.(?:keys|values|entries|fromEntries)|Promise\.(?:all|allSettled)|JSON\.parse|(?:_|lodash)\.\w+|get|String|Math\.\w+|\w*[uU]niq\w*)$/.test(full)) return args[0] ? look(args[0], file, hops) : null;
+    // `chunk(ids, 1000)`, `this.chunkArray(ids, SIZE)`: one for each thousand, which only a whole table makes many.
+    if (CUTS.test(method) && args.length === 2 && args[0]) {
+      const source = look(args[0], file, hops);
+      const size = fixedNumber(args[1], file.scope);
+      return source?.kind === "query" || (size !== null && size < SMALL_CHUNK) ? source : null;
+    }
     if (LISTS_FILES.test(method)) return { kind: "files" };
     if (limited(call, file)) return null;
     // `this.getInputData()` in an n8n node: every item the workflow passes on.
@@ -558,7 +594,12 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     return SAYS_ALL.test(method) && !OF_ONE.test(method) ? { kind: "query" } : null;
   };
 
-  const unlessComposed = (name: string, source: ListSource | null): ListSource | null => (source?.kind === "request" && (COMPOSED_BY_HAND.test(name) || FEW_NAME.test(name)) ? null : source);
+  const unlessComposed = (name: string, source: ListSource | null): ListSource | null => {
+    if (source?.kind !== "request") return source;
+    if (COMPOSED_BY_HAND.test(name)) isComposed = true;
+    else if (!FEW_NAME.test(name)) return source;
+    return null;
+  };
 
   const fromMember = (node: AstNode, file: ModuleFacts, hops: number): ListSource | null => {
     const name = node.computed ? "" : String(node.property?.name);
@@ -604,5 +645,6 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     }
   };
 
-  return look(raw, module, MAX_HOPS);
+  const source = look(raw, module, MAX_HOPS);
+  return { source, isComposed: isComposed && !isQueried };
 };

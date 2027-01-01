@@ -1,6 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { getMethodName, getCalleeName } from "../../core/ast.ts";
+import { constInitializer } from "../../core/scope.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 
 /**
  * §204 — a timer delay that overflows, so the timer fires immediately.
@@ -24,9 +26,10 @@ import { getMethodName, getCalleeName } from "../../core/ast.ts";
  * arithmetic is:
  *
  *   - The delay must **fold to a number from literals alone** — a numeric
- *     literal, or `+ - * /` over numeric literals. A variable, a config read,
- *     or a call is not folded and is never reported, even if its name says
- *     `THIRTY_DAYS`.
+ *     literal, `+ - * /` over them, or a name in this file that always holds
+ *     such a number (`const DAY = 86_400_000`). A variable that changes, an
+ *     import, a config read or a call is not folded and is never reported,
+ *     even if its name says `THIRTY_DAYS`.
  *   - The callee must be a global `setTimeout`/`setInterval` with no local
  *     binding shadowing it, or `timers.setTimeout` from `node:timers` — and the
  *     imported name must still resolve to that import at the CALL SITE. A
@@ -42,21 +45,22 @@ const TIMER_MAX = 2_147_483_647;
 const TIMER_FUNCTIONS = new Set(["setTimeout", "setInterval"]);
 
 /**
- * Fold an expression to a number using literals ALONE. Anything else — an
- * identifier, a call, a member read — makes the value unknown, and an unknown
+ * Fold an expression to a number using literals and names that always hold one.
+ * Anything else — a parameter, a call, a member read — makes the value unknown, and an unknown
  * value is never reported.
  */
-const foldNumber = (node: AstNode | null | undefined, depth = 0): number | null => {
+const foldNumber = (node: AstNode | null | undefined, scope: ScopeResolver, depth = 0): number | null => {
   if (!node || depth > 12) return null;
   if (node.type === "Literal") return typeof node.value === "number" ? (node.value as number) : null;
+  if (node.type === "Identifier") return foldNumber(constInitializer(scope.resolveIdentifier(node)), scope, depth + 1);
   if (node.type === "UnaryExpression" && (node.operator === "-" || node.operator === "+")) {
-    const value = foldNumber(node.argument as AstNode, depth + 1);
+    const value = foldNumber(node.argument as AstNode, scope, depth + 1);
     if (value === null) return null;
     return node.operator === "-" ? -value : value;
   }
   if (node.type === "BinaryExpression") {
-    const left = foldNumber(node.left as AstNode, depth + 1);
-    const right = foldNumber(node.right as AstNode, depth + 1);
+    const left = foldNumber(node.left as AstNode, scope, depth + 1);
+    const right = foldNumber(node.right as AstNode, scope, depth + 1);
     if (left === null || right === null) return null;
     switch (node.operator as string) {
       case "*":
@@ -161,7 +165,7 @@ export const noOversizedTimerDelay = defineDiagnostic({
         const args = (node.arguments as AstNode[] | undefined) ?? [];
         const delayNode = args[1];
         if (!delayNode) return;
-        const delay = foldNumber(delayNode);
+        const delay = foldNumber(delayNode, ctx.scope);
         if (delay === null || !Number.isFinite(delay) || delay <= TIMER_MAX) return;
 
         ctx.report(

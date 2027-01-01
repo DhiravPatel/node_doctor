@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, Visitors } from "../../core/types.ts";
 import { getMethodName, unwrapChain, findAncestor, findEnclosingFunction } from "../../core/ast.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
 import { collectDescendants } from "../../core/walk.ts";
 
 /**
@@ -34,6 +35,9 @@ import { collectDescendants } from "../../core/walk.ts";
  *     symmetric `while (RE.test(str)) count++` are the CORRECT, idiomatic way to
  *     walk every match of a global regex (advancing `lastIndex` is the point, and
  *     it resets when exhausted); firing on either would be this rule's worst FP.
+ *     A loop over the ITEMS is the other way round: `for (const s of list) if (RE.test(s))`
+ *     begins each new item where the last one matched, and skips every other valid one.
+ *     That fires, unless the regex belongs to the function and the first match ends the loop.
  *   - A regex created inside the function that uses it once — every call builds a
  *     fresh one, so `lastIndex` always starts at 0.
  *   - Any regex whose name the code reassigns, or whose `.lastIndex` the code
@@ -56,6 +60,31 @@ const LOOP_TYPES = new Set([
 
 const isRegexLiteral = (node: AstNode | null | undefined): node is AstNode =>
   !!node && node.type === "Literal" && !!node.regex && typeof node.regex.pattern === "string";
+
+/**
+ * Does each round of this loop test another text? `for (const line of lines)` with
+ * `RE.test(line)`, or with a `const` made from it inside the loop.
+ */
+const testsAnotherText = (call: AstNode, loop: AstNode, scope: ScopeResolver): boolean => {
+  const text = unwrapChain((call.arguments as AstNode[])[0]);
+  if (loop.type !== "ForOfStatement" && loop.type !== "ForInStatement" && loop.type !== "ForStatement") return false;
+  if (!text || (call.start >= (loop.test?.start ?? Infinity) && call.end <= (loop.test?.end ?? -1))) return false;
+  const isOwn = (name: AstNode): boolean => {
+    const binding = name.type === "Identifier" ? scope.resolveIdentifier(name) : null;
+    return !!binding && binding.declNode.start >= loop.start && binding.declNode.end <= loop.end;
+  };
+  // `lines[i]` and `row.name` are read anew each round as well.
+  return isOwn(text) || (text.type === "MemberExpression" && (isOwn(text.object as AstNode) || (text.computed && isOwn(text.property as AstNode))));
+};
+
+/** `if (RE.test(s)) return true;`: nothing is tested after the first match. */
+const stopsAtMatch = (call: AstNode, loop: AstNode): boolean => {
+  const branch = findAncestor(call, (a) => a === loop || a.type === "IfStatement");
+  if (branch?.type !== "IfStatement") return false;
+  const body = branch.consequent as AstNode;
+  const last = body.type === "BlockStatement" ? (body.body as AstNode[]).at(-1) : body;
+  return !!last && ["ReturnStatement", "BreakStatement", "ThrowStatement"].includes(last.type);
+};
 
 export const noStatefulGlobalRegexTest = defineDiagnostic({
   id: "no-stateful-global-regex-test",
@@ -112,16 +141,27 @@ export const noStatefulGlobalRegexTest = defineDiagnostic({
         // both rely on `lastIndex` advancing to walk every occurrence and reset at the
         // end. Only a stored global regex reused as a one-shot check ACROSS calls (a
         // validator, not a loop) exhibits the flip-flop bug, so we back off in a loop.
-        if (findAncestor(node, (a) => LOOP_TYPES.has(a.type))) return;
+        // A loop over items is not one: each round hands it another text.
+        const loop = findAncestor(node, (a) => LOOP_TYPES.has(a.type));
+        if (loop && !testsAnotherText(node, loop, ctx.scope)) return;
 
         const owner = findEnclosingFunction(binding.declNode);
-        if (owner && owner === findEnclosingFunction(node)) {
+        if (loop) {
+          const isMadeInside = binding.declNode.start >= loop.start && binding.declNode.end <= loop.end;
+          if (isMadeInside || (owner && stopsAtMatch(node, loop))) return;
+        } else if (owner && owner === findEnclosingFunction(node)) {
           const uses = collectDescendants(
             owner,
             (n) => n.type === "Identifier" && n.name === receiver.name && n !== binding.declNode,
           );
           if (uses.length === 1) return;
         }
+        // `let m = RE.exec(s); while (m) { …; m = RE.exec(s); }`: the first step of the walk.
+        const around = findEnclosingFunction(node) ?? ctx.program;
+        const isNextStep = (n: AstNode): boolean =>
+          n !== node && n.type === "CallExpression" && getMethodName(n) === "exec" && n.callee.object?.type === "Identifier" && n.callee.object.name === receiver.name &&
+          findAncestor(n, (a) => a === around || a.type === "WhileStatement" || a.type === "DoWhileStatement") !== around;
+        if (!loop && method === "exec" && collectDescendants(around, isNextStep).length > 0) return;
 
         const flag = flags.includes("g") ? "g" : "y";
         ctx.report(

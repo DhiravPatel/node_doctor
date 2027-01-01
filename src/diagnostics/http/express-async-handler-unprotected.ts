@@ -156,7 +156,7 @@ export const expressAsyncHandlerUnprotected = defineDiagnostic({
       const line = ctx.sourceText.slice(0, open.start).split("\n").length;
       ctx.report(
         fn,
-        `This async handler has a try/catch, but it waits outside it as well, first on line ${line}, and nothing wraps the handler. A rejection there escapes Express 4 error handling and the request hangs. Start the \`try\` before the first \`await\`.`,
+        `This async handler has a try/catch, but it waits outside it as well, first on line ${line}, and nothing wraps the handler. A rejection outside the \`try\` escapes Express 4 error handling and the request hangs. Start the \`try\` before the first \`await\`.`,
       );
     };
 
