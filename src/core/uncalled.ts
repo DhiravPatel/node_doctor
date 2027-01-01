@@ -96,6 +96,14 @@ const isOnlyExported = (id: AstNode): boolean => {
   return by?.type === "AssignmentExpression" && by.right === id && by.left?.type === "MemberExpression" && isExportsPath(by.left.object);
 };
 
+/** `router.post("save_mapping", [Users, "saveAll"])`: the address of a route, which names its own handler. */
+const isRoutePath = (node: AstNode): boolean => {
+  const call = node.parent;
+  if (call?.type !== "CallExpression" || call.arguments[0] !== node || !/^(?:get|post|put|patch|delete|head|options|any|all)$/.test(String(call.callee?.property?.name))) return false;
+  const handler = call.arguments[1] as AstNode | undefined;
+  return handler?.type === "ArrayExpression" && handler.elements.length === 2 && handler.elements[1]?.type === "Literal";
+};
+
 const WORD = /[A-Za-z_$][\w$]*/g;
 
 /** Of these names, those said in a text. */
@@ -226,6 +234,7 @@ export const findUncalled = async <F extends Placed>(findings: readonly F[], opt
       enter: (n) => {
         const said = n.type === "Literal" && typeof n.value === "string" ? n.value : n.type === "TemplateElement" ? String(n.value?.raw ?? "") : n.type === "JSXText" ? String(n.value ?? "") : null;
         if (said !== null) {
+          if (isRoutePath(n)) return;
           for (const name of wordsIn(said, names)) mention(name, filePath, n);
           return;
         }

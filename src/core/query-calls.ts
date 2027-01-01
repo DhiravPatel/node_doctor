@@ -97,6 +97,35 @@ const ownNodes = (fn: AstNode, wanted: (n: AstNode) => boolean): AstNode[] => co
 
 const isMethodOfClass = (fn: AstNode): boolean => fn.parent?.type === "MethodDefinition" || fn.parent?.type === "PropertyDefinition";
 
+/** Is this argument one of the function's own parameters, or an object that looks a row up by one: `{ _id: id }`? */
+const comesFromCaller = (raw: AstNode | null | undefined, fn: AstNode, file: SourceFile): boolean => {
+  const n = unwrapChain(raw);
+  if (n?.type === "ObjectExpression") return (n.properties as AstNode[]).some((p) => p.type === "Property" && comesFromCaller(p.value as AstNode, fn, file));
+  const binding = n?.type === "Identifier" ? file.scope.resolveIdentifier(n) : null;
+  return binding?.kind === "param" && findEnclosingFunction(binding.declNode) === fn;
+};
+
+/**
+ * Does every path through this block send a query that `isTheQuery` accepts? An `if` does when
+ * both its sides do. One that can leave first, `if (cached) return cached;`, proves nothing.
+ */
+const alwaysSends = (statements: readonly AstNode[], isTheQuery: (n: AstNode) => boolean): boolean => {
+  for (const s of statements) {
+    if (s.type === "IfStatement") {
+      if (collectDescendants(s.test as AstNode, isTheQuery, isFunctionLike, true).length > 0) return true;
+      if (s.alternate && [s.consequent, s.alternate].every((side) => alwaysSends(sideOf(side as AstNode), isTheQuery))) return true;
+    } else if (s.type === "BlockStatement" || s.type === "TryStatement") {
+      if (alwaysSends(sideOf((s.type === "TryStatement" ? s.block : s) as AstNode), isTheQuery)) return true;
+    } else if (/^(?:Expression|Return)Statement$|^VariableDeclaration$/.test(s.type)) {
+      const maybe = (n: AstNode): boolean => isFunctionLike(n) || n.type === "ConditionalExpression" || n.type === "LogicalExpression";
+      if (collectDescendants(s, isTheQuery, maybe).length > 0) return true;
+    }
+    if (collectDescendants(s, (n) => n.type === "ReturnStatement", isFunctionLike, true).length > 0) return false;
+  }
+  return false;
+};
+const sideOf = (side: AstNode): readonly AstNode[] => (side.type === "BlockStatement" ? (side.body as AstNode[]) : [side]);
+
 /** The value under `await`, `.lean()`, `.toArray()`: the call the chain starts with. */
 const chainStart = (raw: AstNode): AstNode | null => {
   let n = unwrapChain(raw);
@@ -178,6 +207,18 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
     });
   };
 
+  /**
+   * `updateRecord(filter, update)`: whatever else it notes down, each way through it writes the
+   * row its caller names, on what the class holds: `this.collection`. A method of several reads
+   * is left alone: `findPage(filter, { limit: 1, sort })` is the latest row, and has no batched form.
+   */
+  const passesOn = (fn: AstNode, module: ModuleFacts): boolean =>
+    fn.body.type === "BlockStatement" &&
+    alwaysSends(
+      fn.body.body as AstNode[],
+      (n) => n.type === "CallExpression" && rootOf(n.callee as AstNode)?.type === "ThisExpression" && isDriverQuery(n, module) && isWriteQuery(n, module) && comesFromCaller((n.arguments as AstNode[])[0], fn, module),
+    );
+
   const wrappers = new Map<AstNode, { writes: boolean } | null>();
   const wrapperOf = (call: AstNode, module: ModuleFacts): { writes: boolean } | null => {
     const found = graph.resolveCall(call, module.filePath);
@@ -188,7 +229,7 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
       const queries = ownNodes(found.fn, (n) => isDriverQuery(n, found.module));
       // A class that copies the names of a database API is a wrapper, whatever else it notes down.
       const copiesApi = SINGLE_READS.has(name) || SINGLE_WRITES.has(name) || FILTER_METHODS.has(name) || QUERY_METHODS.has(name);
-      const proven = queries.length > 0 && (copiesApi || (queries.length <= MOST_QUERIES && onlyQueries(found.fn, found.module)));
+      const proven = queries.length > 0 && (copiesApi || (queries.length <= MOST_QUERIES && onlyQueries(found.fn, found.module)) || passesOn(found.fn, found.module));
       answer = proven ? { writes: queries.some((q) => isWriteQuery(q, found.module)) } : null;
       wrappers.set(found.fn, answer);
     }
@@ -220,7 +261,16 @@ export const queryProofOf = (graph: ProjectGraph, settles: SettlesInProcess): Qu
     if (!binding) return root.name === "fetch";
     if (OUTSIDE_PACKAGE.test(calleeSource(call, module) ?? "")) return true;
     const init = binding.initNode;
-    return binding.kind !== "import" && (init?.type === "NewExpression" || init?.type === "CallExpression") && OUTSIDE_PACKAGE.test(calleeSource(init, module) ?? "");
+    if (binding.kind === "import" || (init?.type !== "NewExpression" && init?.type !== "CallExpression")) return false;
+    return OUTSIDE_PACKAGE.test(calleeSource(init, module) ?? "") || (init.type === "CallExpression" && makesClient(init, module));
+  };
+
+  /** `const twilio = createClient()`, where `createClient` ends in `return Twilio(sid, token)`. */
+  const makesClient = (call: AstNode, module: ModuleFacts): boolean => {
+    const found = graph.resolveCall(call, module.filePath);
+    if (!found?.fn.body) return false;
+    const returned = found.fn.body.type === "BlockStatement" ? ownNodes(found.fn, (n) => n.type === "ReturnStatement").map((r) => unwrapChain(r.argument as AstNode | null)) : [unwrapChain(found.fn.body as AstNode)];
+    return returned.some((v) => (v?.type === "CallExpression" || v?.type === "NewExpression") && OUTSIDE_PACKAGE.test(calleeSource(v, found.module) ?? ""));
   };
 
   const outside = new Map<AstNode, boolean>();

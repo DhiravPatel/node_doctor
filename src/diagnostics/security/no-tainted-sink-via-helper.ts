@@ -18,6 +18,10 @@ import { defineDiagnostic } from "../../core/types.ts";
  * The trail printed is the one the blamed value took, and one text that feeds several
  * queries of a helper is reported once.
  *
+ * SQL that is fed in the same function is reported here too when only another file shows
+ * it: an `escape` helper that doubles quotes used where there are none (`id = ${escape(id)}`),
+ * or a zod schema that takes the field as any text.
+ *
  * Calls are followed through `import`, `require`, static methods, `new Service()`
  * singletons, `this.helper()` and services injected by class (see `value-resolver.ts`).
  */
@@ -30,8 +34,11 @@ const MESSAGE = {
   url: "chooses the host this request goes to — it can reach internal services and cloud metadata (SSRF)",
 } as const;
 
-const HALF_ESCAPED =
-  "is joined into SQL that runs on ClickHouse with only its quotes doubled. ClickHouse also reads `\\'` as a quote, so `\\' OR 1=1 --` gets out of the string — this is SQL injection";
+const WEAK = {
+  backslash:
+    "is joined into SQL that runs on ClickHouse with only its quotes doubled. ClickHouse also reads `\\'` as a quote, so `\\' OR 1=1 --` gets out of the string — this is SQL injection",
+  unquoted: "is joined into this SQL outside of quotes. Doubling the quotes in it does not help there: `0 OR 1=1` has none — this is SQL injection",
+} as const;
 
 export const noTaintedSinkViaHelper = defineDiagnostic({
   id: "no-tainted-sink-via-helper",
@@ -52,7 +59,7 @@ export const noTaintedSinkViaHelper = defineDiagnostic({
       for (const site of sites) {
         const via = site.via.length > 1 ? ` (${site.via.join(" → ")})` : "";
         const value = site.value.length > 60 ? `${site.value.slice(0, 57)}…` : site.value;
-        ctx.report(site.node, `\`${value}\` is request text passed in by a caller, and ${site.halfEscaped ? HALF_ESCAPED : MESSAGE[site.kind]}${via}.`);
+        ctx.report(site.node, `\`${value}\` is request text${site.via.length > 0 ? " passed in by a caller" : ""}, and ${site.weak ? WEAK[site.weak] : MESSAGE[site.kind]}${via}.`);
       }
     },
   }),

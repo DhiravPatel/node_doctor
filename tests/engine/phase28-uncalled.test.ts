@@ -56,6 +56,13 @@ describe("a function that nothing calls", () => {
     assert.deepEqual(await scan({ "service.js": service(), "serverless.yml": "functions:\n  u:\n    handler: service.listUsers\n" }), LIVE);
   });
 
+  it("is not called by the address of a route, which names its handler, nor by an assistant's notes", async () => {
+    assert.deepEqual(await scan({ "service.js": service(), "routes.js": 'router.get("/listUsers", [Users, "listAll"]);' }), IDLE);
+    assert.deepEqual(await scan({ "service.js": service(), "routes.js": 'router.get("/x", [Users, "listUsers"]);' }), LIVE);
+    assert.deepEqual(await scan({ "service.js": service(), "routes.js": 'bus.emit("listUsers", [Users, "listAll"]);' }), LIVE);
+    assert.deepEqual(await scan({ "service.js": service(), ".claude/map.json": '{ "service.js": ["listUsers"] }' }), IDLE);
+  });
+
   it("is not claimed for what somebody else may call", async () => {
     assert.deepEqual(await scan({ "service.js": service("exports.handler = async (req, res) =>") }), LIVE);
     const inClass = (head: string) => service(head).replace(/\};\n$/, "} };\n");

@@ -25,10 +25,16 @@ const MAX_HOPS = 10;
 
 /** Returns every row that matches, on any database client. */
 const READS_MANY = /^(?:find|findAll|findMany|findBy|findAndCount(?:All|By)?|getMany|getRawMany|select|query|queryRaw|execute|raw|rawQuery|aggregate|scan|groupBy|distinct|toArray|fetchAll|all|lean|exec)$|^\$queryRaw(?:Unsafe)?$|(?:Raw|Clickhouse|Sql|Mysql|Postgres)\w*(?:Query|Select)$|^(?:execute|run)\w*(?:Query|Sql)$/i;
+/** Steps of a query that change what it returns, not that it returns rows: `db.from("t").select().orderBy("id")`. */
+const REFINES_QUERY = /^(?:limit|offset|skip|order|orderBy|sort|where\w*|andWhere\w*|from|join|\w+Join|groupBy|having|if|when|populate|maxTimeMS|hint|option|setOptions|collation|session|read|batchSize|allowDiskUse|comment|preload|cast)$/;
+/** One row, whatever is chained onto it: `Model.findOne({ id }).lean().exec()`. */
+const READS_ONE = /^(?:findOne|findUnique|findFirst|findById|findByPk|findOneBy)(?![a-z])/;
 /** `getAllCampaigns()`, `listUsers()`: a helper that says it returns them all. */
 const SAYS_ALL = /^(?:get|fetch|load|find|list|read)_?All(?![a-z])|(?:^|[a-z])All$/;
 /** `findAllByTeamId(id)`, `findAllForBooking(id)`: all that one of them has. `findAllByIds` is not of one. */
 const OF_ONE = /AllBy\w*?(?:Id|Uid|Uuid)(?![a-z])|AllFor[A-Z]\w*(?<!s)$/;
+/** `findManyByIds({ ids })`, in a package that is not scanned: as many as were asked for. */
+const BY_KEYS = /^(?:find|get|fetch|load|list)\w*By(?:Ids|Uids|Emails|\w+Ids)(?![a-z])/;
 /** What a pattern matches. One folder read with `readdir` is as often the program's own. */
 const LISTS_FILES = /^(?:glob|globSync|globby|fg|walkDir)$/;
 const READS_REQUEST = /pars|valid|decode|cast|normali[sz]e|sanitize|safe/i;
@@ -45,12 +51,26 @@ const REQUEST_NAME = /^(?:input|dto|body|payload|query)$|(?:Dto|DTO|Input|Payloa
 const REQUEST_PART = /^(?:req|request|body|query|params)$/;
 /** Put on the request by the server itself. */
 const SERVER_PART = /^(?:user|auth|session|account|state|locals|app|container|tenant|config|services?|files?)$/;
+/** What somebody puts together by hand on one screen, a few at a time, though the code sets no limit. */
+const COMPOSED_BY_HAND = /(?:^|[a-z_])(?:steps|cards|slides|images|videos|creatives|attachments|presets|conditions|ranges|tabs|limitTypes)$|^carousel/i;
+/** `row.connection.campaignIds`, `settings.recipients`: what somebody filled in on a settings page. */
+const SETTINGS = /(?:settings?|config|configuration|connection|preferences)$/i;
+/** What one person or thing is in or has a few of: `teamIds`, `roleIds`. */
+const FEW_NAME = /(?:team|org|organi[sz]ation|workspace|calendar|role|permission|category|tag)_?ids$/i;
+/** The account or team many rows share. */
+const FEW_KEY = /(?:team|org|organi[sz]ation|workspace|account|signup)_?id$|^(?:team|role|status|type|kind|category|country|plan)$/i;
 /** Names of whole tables' worth of things. */
 const MANY_NAME = /(?:^|[a-z_])(?:ids|recipients|rows|records|customers|restaurants|outlets|merchants|tenants|contacts|leads|orders|emails|phones|numbers|invites|invitations)$/i;
 
 export interface ListSource {
+  /** `name` is the weakest: nothing but what the list is called. */
   kind: "request" | "query" | "files" | "name";
 }
+
+const isManyName = (name: string): boolean => MANY_NAME.test(name) && !FEW_NAME.test(name);
+
+/** Is this what something belongs to, by its column: `user_id`, `teamId`? Everybody can have the same `status_id`. */
+const isOwnerKey = (column: string): boolean => /(?:^|\.)(?:id|\w+_id|\w*[a-z]Id)$/.test(column) && !CATEGORY_KEY_RE.test(column);
 
 interface Callers {
   of(fn: AstNode, name: string): { call: AstNode; module: ModuleFacts }[];
@@ -81,10 +101,19 @@ const callersIn = (graph: ProjectGraph): Callers => {
   return found;
 };
 
+const getMemberText = (n: AstNode): string => (n.type === "MemberExpression" && !n.computed && n.object?.type === "Identifier" ? `${n.object.name}.${n.property?.name}` : "");
+
 const nameOfFunction = (fn: AstNode): string | null => {
   const holder = fn.parent;
   const name = fn.id ?? (holder?.type === "VariableDeclarator" ? holder.id : holder?.type === "MethodDefinition" || holder?.type === "PropertyDefinition" || holder?.type === "Property" ? holder.key : null);
   return name?.type === "Identifier" ? name.name : null;
+};
+
+/** `attendees: NonNullable<TNoShowInputSchema["attendees"]>`: a part of what a request is checked against. */
+const isTypedAsInput = (pattern: AstNode, key: string, module: ModuleFacts): boolean => {
+  const type = pattern.typeAnnotation?.typeAnnotation as AstNode | undefined;
+  const member = type?.type === "TSTypeLiteral" ? (type.members as AstNode[]).find((m) => m.type === "TSPropertySignature" && m.key?.name === key) : null;
+  return !!member?.typeAnnotation && /(?:Input(?:Schema)?|Dto|DTO|Body)\[/.test(module.sourceText.slice(member.typeAnnotation.start, member.typeAnnotation.end));
 };
 
 const typeNameOf = (declared: AstNode | null | undefined): string => {
@@ -109,36 +138,138 @@ const additionsTo = (binding: Binding, module: ModuleFacts): { value: AstNode; a
   return out;
 };
 
+/** The column a value is, through `String(row.roleId)` and `row.roleId ?? null`. */
+const columnOf = (raw: AstNode | null | undefined): string | null => {
+  const value = unwrapChain(raw);
+  if (value?.type === "CallExpression" && /^(?:String|Number)$/.test(getCalleeName(value) ?? "")) return columnOf(value.arguments[0] as AstNode);
+  if (value?.type === "LogicalExpression" && value.operator !== "&&") return columnOf(value.left as AstNode);
+  return value?.type === "MemberExpression" && !value.computed ? String(value.property?.name) : null;
+};
+
 /** `new Set(users.map((u) => u.roleId))`: as many as there are roles, however many users. */
 const isSetOfKinds = (made: AstNode): boolean => {
   const map = getCalleeName(made) === "Set" ? unwrapChain(made.arguments[0] as AstNode) : null;
   const fn = map?.type === "CallExpression" && getMethodName(map) === "map" ? unwrapChain((map.arguments as AstNode[])[0]) : null;
-  const value = isFunctionLike(fn) ? unwrapChain(fn!.body as AstNode) : null;
-  return value?.type === "MemberExpression" && !value.computed && CATEGORY_KEY_RE.test(String(value.property?.name));
+  const column = isFunctionLike(fn) ? columnOf(fn!.body as AstNode) : null;
+  return column !== null && (CATEGORY_KEY_RE.test(column) || FEW_KEY.test(column));
+};
+
+/**
+ * `groups.set(row.restaurant_id, [...(groups.get(row.restaurant_id) ?? []), row])`: as many as
+ * there are groups, which is fewer than there are rows. The key, or null when nothing is grouped.
+ */
+const groupKeyOf = (set: AstNode, binding: Binding, module: ModuleFacts): string | null => {
+  const key = getMethodName(set) === "set" ? unwrapChain((set.arguments as AstNode[])[0]) : null;
+  if (!key) return null;
+  const textOf = (n: AstNode): string => module.sourceText.slice(n.start, n.end);
+  const home = findEnclosingFunction(set) ?? module.program;
+  const looksUp = (n: AstNode): boolean => {
+    const on = n.type === "CallExpression" && /^(?:get|has)$/.test(getMethodName(n) ?? "") ? unwrapChain((unwrapChain(n.callee as AstNode) as AstNode).object as AstNode) : null;
+    return on?.type === "Identifier" && on.name === binding.name && !!n.arguments[0] && textOf(n.arguments[0]) === textOf(key);
+  };
+  if (collectDescendants(home, looksUp).length === 0) return null;
+  const made = key.type === "Identifier" ? constInitializer(module.scope.resolveIdentifier(key)) : key;
+  return columnOf(made) ?? (key.type === "Identifier" ? key.name : "");
+};
+
+/** `for (let i = 0; i < ids.length; i += SIZE) chunks.push(ids.slice(i, i + SIZE))`: one per thousand, not one each. */
+const isCutIntoChunks = (push: AstNode, binding: Binding): boolean => {
+  const home = findEnclosingFunction(binding.declNode);
+  for (let n = push.parent as AstNode | null | undefined; n && n !== home; n = n.parent as AstNode | null | undefined) {
+    if (n.type === "ForStatement" && n.update?.type === "AssignmentExpression" && n.update.operator === "+=" && n.update.right?.value !== 1) return true;
+  }
+  return false;
 };
 
 /** Where a list that can be long gets its elements, or null when nothing says it can. */
 export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): ListSource | null => {
   const open = new Set<unknown>();
 
+  /** `const { MOST } = require("./sizes")`, where that file says `module.exports = { MOST: 5000 }`. */
+  const requiredNumber = (load: AstNode, key: string, file: ModuleFacts): number | null => {
+    const from = load.type === "CallExpression" && getCalleeName(load) === "require" ? load.arguments[0]?.value : null;
+    const path = typeof from === "string" ? graph.resolveImport(from, file.filePath) : null;
+    const module = path === null ? null : graph.modules.get(path);
+    for (const s of (module?.program.body as AstNode[] | undefined) ?? []) {
+      const set = s.type === "ExpressionStatement" ? unwrapChain(s.expression as AstNode) : null;
+      if (set?.type !== "AssignmentExpression" || getMemberText(set.left as AstNode) !== "module.exports" || set.right?.type !== "ObjectExpression") continue;
+      return fixedNumber(getObjectProperty(set.right as AstNode, key)?.value as AstNode | undefined, module!.scope);
+    }
+    return null;
+  };
+  /** A number written there, or held by a constant of this file or another. */
+  const numberOf = (size: AstNode, file: ModuleFacts): number | null => {
+    const here = fixedNumber(size, file.scope);
+    if (here !== null || size.type !== "Identifier") return here;
+    const taken = destructuredMember(file.scope.resolveIdentifier(size));
+    if (taken) return requiredNumber(unwrapChain(taken.object)!, taken.key, file);
+    const found = declarationOf(size.name, file, graph);
+    const from = found && graph.modules.get(found.file.filePath);
+    return from && found.node.init ? fixedNumber(found.node.init as AstNode, from.scope) : null;
+  };
   /** `take: undefined` takes everything. */
   const isGiven = (size: AstNode | undefined, file: ModuleFacts): boolean =>
-    size !== undefined && !(size.type === "Identifier" && size.name === "undefined") && (fixedNumber(size, file.scope) ?? 0) <= MOST_IN_A_PAGE;
+    size !== undefined && !(size.type === "Identifier" && size.name === "undefined") && (numberOf(size, file) ?? 0) <= MOST_IN_A_PAGE;
+
+  /** `[{ $match }, { $limit: 20 }]`, also as the page of a `$facet` or pushed on later. The `$limit` of a `$lookup` is another list's. */
+  const limitsPipeline = (pipeline: AstNode, file: ModuleFacts, added: AstNode[] = []): boolean =>
+    [...(pipeline.elements as (AstNode | null)[]), ...added].some((raw) => {
+      const stage = unwrapChain(raw);
+      if (stage?.type !== "ObjectExpression") return false;
+      if (isGiven(getObjectProperty(stage, "$limit")?.value as AstNode | undefined, file)) return true;
+      const facet = getObjectProperty(stage, "$facet")?.value as AstNode | undefined;
+      return facet?.type === "ObjectExpression" && (facet.properties as AstNode[]).some((p) => p.value?.type === "ArrayExpression" && limitsPipeline(p.value as AstNode, file));
+    });
   const limited = (call: AstNode, file: ModuleFacts): boolean =>
     (LIMITS.has(getMethodName(call) ?? "") && isGiven(call.arguments[0] ?? call, file)) ||
     (call.arguments as AstNode[]).some((arg) => {
-      const options = unwrapChain(arg);
+      const held = unwrapChain(arg)?.type === "Identifier" ? file.scope.resolveIdentifier(unwrapChain(arg)!) : null;
+      const options = held ? unwrapChain(constInitializer(held)) : unwrapChain(arg);
+      // `const page = db.selectFrom("t").limit(20).compile(); await db.executeQuery(page);`
+      if (held && options?.type === "CallExpression") return stepsOf(options, file).some((n) => LIMITS.has(getMethodName(n) ?? "") && isGiven(n.arguments[0], file));
       if (options?.type === "ObjectExpression") return LIMIT_KEYS.some((k) => isGiven(getObjectProperty(options, k)?.value as AstNode | undefined, file));
-      return options?.type === "ArrayExpression" && (options.elements as AstNode[]).some((e) => e?.type === "ObjectExpression" && isGiven(getObjectProperty(e, "$limit")?.value as AstNode | undefined, file));
+      return options?.type === "ArrayExpression" && limitsPipeline(options, file, held ? additionsTo(held, file).map((a) => a.value) : []);
     });
 
   /** `LIMIT 20`, `LIMIT ?`, `LIMIT ${PAGE}`, unless the number is there to read and large. */
   const limitedText = (args: AstNode[], file: ModuleFacts): boolean => {
-    const text = args.map((a) => file.sourceText.slice(a.start, a.end)).join(" ");
+    // `const sql = "SELECT …"; query(sql + …)`, `sql += " LIMIT ?"`
+    const parts = args.flatMap((a) => {
+      const held = a.type === "Identifier" ? file.scope.resolveIdentifier(a) : null;
+      return held?.declNode.parent?.type === "VariableDeclarator" && held.initNode ? [held.initNode, ...additionsTo(held, file).map((x) => x.value)] : [a];
+    });
+    const text = parts.map((a) => file.sourceText.slice(a.start, a.end)).join(" ");
     const size = /\blimit\s+(?:(\d+)|\$\{\s*(\w+)\s*\}|\$|\?|:)/i.exec(text);
     if (!size) return false;
-    const named = size[2] ? constInitializer(file.scope.getBinding(size[2], args[0]!)) : null;
-    return Number(size[1] ?? (named && fixedNumber(named, file.scope)) ?? 0) <= MOST_IN_A_PAGE;
+    const name = size[2] ? parts.flatMap((a) => collectDescendants(a, (n) => n.type === "Identifier" && n.name === size[2], undefined, true))[0] : null;
+    return Number(size[1] ?? (name && numberOf(name, file)) ?? 0) <= MOST_IN_A_PAGE;
+  };
+
+  /**
+   * Every step of a query, the last first. One put together in statements counts as one:
+   * `const q = Model.find(f); q.skip(n).limit(20); await q.exec();`
+   */
+  const stepsOf = (call: AstNode, file: ModuleFacts): AstNode[] => {
+    const out: AstNode[] = [];
+    for (let n: AstNode | null = call; n; ) {
+      if (n.type === "CallExpression") {
+        out.push(n);
+        const callee = unwrapChain(n.callee as AstNode);
+        n = callee?.type === "MemberExpression" ? unwrapChain(callee.object as AstNode) : null;
+      } else if (n.type === "Identifier") {
+        const held = file.scope.resolveIdentifier(n);
+        const made: AstNode | null = held ? unwrapChain(constInitializer(held)) : null;
+        if (made?.type !== "CallExpression" || out.includes(made)) break;
+        for (const statement of collectDescendants(file.program, (s) => s.type === "ExpressionStatement")) {
+          const added = unwrapChain(statement.expression as AstNode);
+          let root = added;
+          while (root?.type === "CallExpression") root = rootOf(root.callee as AstNode);
+          if (root?.type === "Identifier" && root.name === n.name && file.scope.resolveIdentifier(root) === held) out.push(...collectDescendants(added!, (c) => c.type === "CallExpression", isFunctionLike, true));
+        }
+        n = made;
+      } else break;
+    }
+    return out;
   };
 
   /** The request object itself. What was merely looked up with something from it is not what the sender wrote. */
@@ -156,18 +287,31 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
 
   /** `{ where: { id: { in: ids } } }` gives back as many as were asked for, `{ where: { userId } }` what one person has. */
   const byFilter = (call: AstNode, file: ModuleFacts, hops: number): { source: ListSource | null } | null => {
-    const first = resolveFilter((call.arguments as AstNode[])[0], file);
+    const args = call.arguments as AstNode[];
+    // `.where("user_id", id)`, `.where("user_id", "=", id)`, `.whereIn("id", ids)`, `.where("id", "in", ids)`, `.where(eq(rows.userId, id))`
+    if (/^(?:where|andWhere|whereIn|inArray)$/.test(getMethodName(call) ?? "") && args[0]) {
+      const column = typeof args[0].value === "string" ? args[0].value : "";
+      const among = getMethodName(call) === "whereIn" ? args[1] : /^in$/i.test(String(args[1]?.value)) ? args[2] : null;
+      if (among) return isOwnerKey(column) ? { source: look(among, file, hops) } : null;
+      if (isOwnerKey(column) && (args.length === 2 || args[1]?.value === "=")) return { source: null };
+      const isOwned = (n: AstNode): boolean => n.type === "CallExpression" && getCalleeName(n) === "eq" && n.arguments[0]?.type === "MemberExpression" && isOwnerKey(String(n.arguments[0].property?.name));
+      if (collectDescendants(args[0], isOwned, isFunctionLike, true).length > 0) return { source: null };
+    }
+    // `manager.find(ApiKey, { where: { userId } })` names the table first.
+    const first = resolveFilter(args[0]?.type === "Identifier" && /^[A-Z]/.test(args[0].name) ? args[1] : args[0], file);
     if (first?.type !== "ObjectExpression") return null;
     const raw = (getObjectProperty(first, "where")?.value as AstNode | undefined) ?? first;
     const model = getReceiverName(call) ?? "";
     const filter = resolveFilter(raw, file);
-    if (!isBoundedWhere(raw, call, model, file)) return null;
+    const isBounded = isBoundedWhere(raw, call, model, file);
     for (const p of filter?.type === "ObjectExpression" ? (filter.properties as AstNode[]) : []) {
+      // `{ user_id: { $in: ids } }`: what these few have, when they are a few.
+      if (!isBounded && !isOwnerKey(String(p.key?.name ?? p.key?.value ?? ""))) continue;
       const value = p.type === "Property" ? unwrapValue(p.value as AstNode) : null;
       const keys = value?.type === "ObjectExpression" ? ((getObjectProperty(value, "in") ?? getObjectProperty(value, "$in"))?.value as AstNode | undefined) : undefined;
       if (keys) return { source: look(keys, file, hops) };
     }
-    return { source: null };
+    return isBounded ? { source: null } : null;
   };
 
   /** The iterable of every loop, and the list of every callback, around this node up to where the list was made. */
@@ -195,25 +339,54 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     return false;
   };
 
-  /** What a function of the project returns, read at one key of an object or one place of an array. */
-  const takenFromResult = (binding: Binding, file: ModuleFacts, hops: number): ListSource | null => {
-    const slot = binding.declNode.parent?.type === "AssignmentPattern" ? binding.declNode.parent : binding.declNode;
-    const pattern = slot.parent?.type === "Property" ? slot.parent.parent : slot.parent;
-    const made = pattern?.parent?.type === "VariableDeclarator" ? unwrapChain(pattern.parent.init as AstNode | null) : null;
-    const call = made?.type === "AwaitExpression" ? unwrapChain(made.argument as AstNode) : made;
-    const target = call?.type === "CallExpression" && hops > 0 ? graph.resolveCall(call, file.filePath) : null;
-    if (!target || open.has(target.fn) || target.fn.body?.type !== "BlockStatement") return null;
-    const key = slot.parent!.type === "Property" ? String(slot.parent!.key?.name) : null;
-    const at = key === null ? (pattern!.elements as (AstNode | null)[]).indexOf(slot) : -1;
-    open.add(target.fn);
-    let source: ListSource | null = null;
-    for (const r of collectDescendants(target.fn.body, (n) => n.type === "ReturnStatement" && n.argument, isFunctionLike)) {
-      const value = unwrapChain(r.argument as AstNode);
-      const part = key !== null && value?.type === "ObjectExpression" ? (getObjectProperty(value, key)?.value as AstNode | undefined) : value?.type === "ArrayExpression" && at >= 0 ? (value.elements as (AstNode | null)[])[at] : null;
-      if (part && part.type !== "SpreadElement") source ??= look(part, target.module, hops - 1);
+  /**
+   * The list at this place of a value: `leaders` in `{ kind: "ok", ctx: { leaders } }`, through
+   * names and functions of the project. Null where the way is lost.
+   */
+  const lookInside = (raw: AstNode | null | undefined, path: (string | number)[], file: ModuleFacts, hops: number): ListSource | null => {
+    let node = unwrapChain(raw);
+    if (node?.type === "AwaitExpression") node = unwrapChain(node.argument as AstNode);
+    if (!node || node.type === "SpreadElement" || hops < 0) return null;
+    if (path.length === 0) return look(node, file, hops);
+    const [first, ...rest] = path;
+    switch (node.type) {
+      case "ObjectExpression":
+        return lookInside(getObjectProperty(node, String(first))?.value as AstNode | undefined, rest, file, hops);
+      case "ArrayExpression":
+        return typeof first === "number" ? lookInside((node.elements as (AstNode | null)[])[first], rest, file, hops) : null;
+      case "MemberExpression":
+        return node.computed ? null : lookInside(node.object as AstNode, [String(node.property?.name), ...path], file, hops);
+      case "Identifier": {
+        const held = constInitializer(file.scope.resolveIdentifier(node));
+        return held ? lookInside(held, path, file, hops - 1) : null;
+      }
+      case "CallExpression": {
+        // `findPage(filter, { page, limit })` gives back one page in whatever it is wrapped.
+        const target = hops > 0 && !limited(node, file) ? graph.resolveCall(node, file.filePath) : null;
+        if (!target || open.has(target.fn)) return null;
+        open.add(target.fn);
+        const body = target.fn.body as AstNode;
+        const returned = body.type === "BlockStatement" ? collectDescendants(body, (n) => n.type === "ReturnStatement" && n.argument, isFunctionLike).map((n) => n.argument as AstNode) : [body];
+        const source = returned.reduce<ListSource | null>((found, value) => found ?? lookInside(value, path, target.module, hops - 1), null);
+        open.delete(target.fn);
+        return source;
+      }
+      default:
+        return null;
     }
-    open.delete(target.fn);
-    return source;
+  };
+
+  /** `const { ctx: { leaders } } = await resolveScope()`, `const [rows] = …`: what this name was taken out of, and from where in it. */
+  const takenFrom = (binding: Binding, file: ModuleFacts, hops: number): ListSource | null => {
+    const path: (string | number)[] = [];
+    for (let n = binding.declNode; n.parent; n = n.parent) {
+      const up = n.parent;
+      if (up.type === "VariableDeclarator") return path.length > 0 ? lookInside(up.init as AstNode | null, path, file, hops) : null;
+      if (up.type === "Property") path.unshift(String(up.key?.name ?? up.key?.value));
+      else if (up.type === "ArrayPattern") path.unshift((up.elements as (AstNode | null)[]).indexOf(n));
+      else if (up.type !== "ObjectPattern" && up.type !== "AssignmentPattern") return null;
+    }
+    return null;
   };
 
   /** `request.input("ids")`, `req.body.split(",")`: read off the request. */
@@ -235,6 +408,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     // The element of an outer list: `teams.map((team) => …)` has one team here.
     if (call?.type === "CallExpression" && (call.arguments as AstNode[]).includes(fn)) return null;
     if (REQUEST_NAME.test(typeNameOf(plain)) || REQUEST_NAME.test(binding.name) || (plain.type === "Identifier" && REQUEST_NAME.test(plain.name))) return { kind: "request" };
+    if (plain.type === "ObjectPattern" && isTypedAsInput(plain, binding.name, file)) return { kind: "request" };
     const name = nameOfFunction(fn);
     if (name) {
       for (const { call: c, module: from } of callersIn(graph).of(fn, name)) {
@@ -247,7 +421,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
         if (source) return source;
       }
     }
-    return MANY_NAME.test(binding.name) ? { kind: "name" } : null;
+    return isManyName(binding.name) ? { kind: "name" } : null;
   };
 
   /** The initializer, or the one promise of `const [[rows], total] = await Promise.all([…])` that this name waits for. */
@@ -266,7 +440,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
 
   const fromBinding = (id: AstNode, file: ModuleFacts, hops: number): ListSource | null => {
     const binding = file.scope.resolveIdentifier(id);
-    if (!binding) return MANY_NAME.test(id.name) ? { kind: "name" } : null;
+    if (!binding) return isManyName(id.name) ? { kind: "name" } : null;
     if (open.has(binding)) return null;
     open.add(binding);
     try {
@@ -278,10 +452,12 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
       }
       if (binding.kind === "function" || binding.kind === "class") return null;
       const made = madeFrom(binding);
+      // `const countryIds = [...new Set(rows.map(countryOf))]`: as many as there are countries.
+      if (made && CATEGORY_KEY_RE.test(binding.name.replace(/s$/, "")) && collectDescendants(made, (n) => n.type === "NewExpression" && getCalleeName(n) === "Set", isFunctionLike, true).length > 0) return null;
       const first = made && look(made, file, hops - 1);
       if (first) return first;
       if (binding.declNode.parent?.type !== "VariableDeclarator") {
-        const taken = takenFromResult(binding, file, hops);
+        const taken = takenFrom(binding, file, hops);
         if (taken) return taken;
       }
       for (const { value, at, spread } of additionsTo(binding, file)) {
@@ -290,15 +466,28 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
           if (source) return source;
         }
         if (readsEveryPage(at, spread && at.type === "CallExpression", binding)) return { kind: "query" };
+        const group = at.type === "CallExpression" ? groupKeyOf(at, binding, file) : null;
+        if (group !== null && CATEGORY_KEY_RE.test(group)) continue;
+        // Who owns the rows, asked by one of them, is one or a few; in a whole table it is everybody.
+        const needsQuery = (group !== null && isOwnerKey(group)) || isCutIntoChunks(at, binding);
         for (const list of repeatedBy(at, binding)) {
           const source = look(list, file, hops - 1);
-          if (source) return source;
+          if (source && (source.kind === "query" || (!needsQuery && (group === null || source.kind !== "name")))) return source;
         }
       }
       return null;
     } finally {
       open.delete(binding);
     }
+  };
+
+  /** `const query = buildQuery(userId, search); await fetchProjects(query);`, where `buildQuery` writes `{ user_id: userId, … }`. */
+  const isFilterOfOneOwner = (raw: AstNode, file: ModuleFacts): boolean => {
+    const arg = unwrapChain(raw);
+    if (arg?.type !== "Identifier" || !/query|filter|where|match/i.test(arg.name)) return false;
+    const made = unwrapChain(constInitializer(file.scope.resolveIdentifier(arg)));
+    const target = made?.type === "CallExpression" ? graph.resolveCall(made, file.filePath) : null;
+    return !!target?.fn.body && collectDescendants(target.fn.body as AstNode, (n) => n.type === "ObjectExpression", undefined, true).some((n) => isBoundedWhere(n, made!, "", target.module));
   };
 
   const fromCall = (call: AstNode, file: ModuleFacts, hops: number): ListSource | null => {
@@ -327,6 +516,7 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
     // `projects.findAll({ user_id })` on the project's own class: what it runs is given the filter, and cannot tell what is in it.
     const own = /^find/.test(method) && unwrapChain(args[0])?.type === "ObjectExpression" ? byFilter(call, file, hops) : null;
     if (own) return own.source;
+    if (args.some((a) => isFilterOfOneOwner(a, file))) return null;
     const target = hops > 0 ? graph.resolveCall(call, file.filePath) : null;
     if (target && !open.has(target.fn)) {
       open.add(target.fn);
@@ -337,26 +527,48 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
       open.delete(target.fn);
       return source;
     }
-    if (on && isRequestRead(on, file)) return { kind: "request" };
+    // `request.files("images")`: what fits into one upload.
+    if (on && isRequestRead(on, file)) return /^(?:files|allFiles)$/.test(method) ? null : { kind: "request" };
     if (READS_REQUEST.test(full)) {
       for (const a of args) {
         const source = look(a, file, hops);
         if (source) return source;
       }
     }
-    if (READS_MANY.test(method)) {
-      const filtered = byFilter(call, file, hops);
-      if (filtered) return filtered.source;
-      // A chain may be limited further in: `Model.find().limit(5).lean()`.
-      for (let n = on && unwrapChain(on); n?.type === "CallExpression"; n = unwrapChain(unwrapChain(n.callee as AstNode)?.object as AstNode | undefined)) {
-        if (limited(n, file)) return null;
-        // `.select({ id: 1 })` names columns.
-        const inner = READS_MANY.test(getMethodName(n) ?? "") && getMethodName(n) !== "select" ? byFilter(n, file, hops) : null;
-        if (inner) return inner.source;
+    const steps = READS_MANY.test(method) || REFINES_QUERY.test(method) ? stepsOf(call, file) : [];
+    // `.select({ id: 1 })` names columns.
+    if (READS_MANY.test(method) || steps.some((n) => READS_MANY.test(getMethodName(n) ?? ""))) {
+      for (const n of steps) {
+        const name = getMethodName(n) ?? "";
+        if (limited(n, file) || READS_ONE.test(name)) return null;
+        const filtered = name !== "select" && (READS_MANY.test(name) || /^(?:andW|w)here/.test(name)) ? byFilter(n, file, hops) : null;
+        if (filtered) return filtered.source;
       }
       return limitedText(args, file) ? null : { kind: "query" };
     }
+    if (BY_KEYS.test(method)) {
+      for (const a of args) {
+        const given = unwrapChain(a);
+        for (const keys of given?.type === "ObjectExpression" ? (given.properties as AstNode[]).map((p) => p.value as AstNode | undefined) : [given]) {
+          const source = keys && look(keys, file, hops);
+          if (source) return source;
+        }
+      }
+    }
     return SAYS_ALL.test(method) && !OF_ONE.test(method) ? { kind: "query" } : null;
+  };
+
+  const unlessComposed = (name: string, source: ListSource | null): ListSource | null => (source?.kind === "request" && (COMPOSED_BY_HAND.test(name) || FEW_NAME.test(name)) ? null : source);
+
+  const fromMember = (node: AstNode, file: ModuleFacts, hops: number): ListSource | null => {
+    const name = node.computed ? "" : String(node.property?.name);
+    const on = unwrapChain(node.object as AstNode)!;
+    const source = SERVER_PART.test(name) ? null : unlessComposed(name, look(on, file, hops) ?? (name ? lookInside(on, [name], file, hops) : null));
+    if (source || !isManyName(name)) return source;
+    // `(await db.query(sql)).rows`: every answer has `rows`, and the query was asked already.
+    const held = on.type === "Identifier" ? unwrapChain(constInitializer(file.scope.resolveIdentifier(on))) : on;
+    if (/^(?:rows|records)$/.test(name) && /^(?:Await|Call)Expression$/.test(held?.type ?? "")) return null;
+    return SETTINGS.test(on.type === "Identifier" ? on.name : String(on.property?.name ?? "")) ? null : { kind: "name" };
   };
 
   const look = (value: AstNode, file: ModuleFacts, hops: number): ListSource | null => {
@@ -377,10 +589,9 @@ export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: Proje
         if (isSetOfKinds(node)) return null;
         return /^(?:Set|Map)$/.test(getCalleeName(node) ?? "") && node.arguments[0] ? look(node.arguments[0] as AstNode, file, hops) : null;
       case "Identifier":
-        return isRequest(node, file) ? { kind: "request" } : fromBinding(node, file, hops);
+        return unlessComposed(node.name, isRequest(node, file) ? { kind: "request" } : fromBinding(node, file, hops));
       case "MemberExpression":
-        if (!node.computed && MANY_NAME.test(String(node.property?.name))) return { kind: "name" };
-        return SERVER_PART.test(String(node.property?.name)) ? null : look(node.object as AstNode, file, hops);
+        return fromMember(node, file, hops);
       case "ObjectExpression": {
         // `Array.from({ length: rows.length })`
         const length = getObjectProperty(node, "length")?.value as AstNode | undefined;

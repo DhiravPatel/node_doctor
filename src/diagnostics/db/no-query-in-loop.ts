@@ -113,6 +113,10 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  * 14. A DATABASE PER ELEMENT — `const db = await tenantDb(tenant)` in the loop: each pass
  *     asks another database, and no single query reaches them all.
  *
+ * 15. AFTER A FAILURE — a `catch` that sends the statement of its `try` once more: that one is
+ *     reported already. And a loop that takes back what earlier passes wrote and gives up,
+ *     `for (const c of claimed) await undo(c); return failed;`: it runs once, for a few rows.
+ *
  * A `for…of`/`for…in` loop iterates a collection by construction, so shapes
  * 2, 3 and 4 do not apply to it.
  *
@@ -840,6 +844,26 @@ const expectsDuplicate = (node: AstNode, loop: AstNode): boolean => {
   return false;
 };
 
+/** Shape 15: does this repeat what its `try` sent, or take back what earlier passes wrote before giving up? */
+const answersFailure = (node: AstNode, loop: AstNode, ctx: DiagnosticContext): boolean => {
+  const textOf = (n: AstNode): string => ctx.sourceText.slice(n.start, n.end).replace(/\s+/g, " ");
+  for (let n = node.parent as AstNode; n !== loop; n = n.parent as AstNode) {
+    if (n.type !== "CatchClause") continue;
+    if (findDescendant(n.parent!.block as AstNode, (c) => c.type === node.type && textOf(c) === textOf(node))) return true;
+  }
+  const done = loop.type === "ForOfStatement" ? unwrapType(loop.right as AstNode) : null;
+  const block = loop.parent as AstNode;
+  if (done?.type !== "Identifier" || block.type !== "BlockStatement") return false;
+  if (!/^(?:Return|Throw)Statement$/.test((block.body as AstNode[]).at(-1)?.type ?? "")) return false;
+  const passes = enclosingLoopInSameFunction(loop);
+  const list = ctx.scope.resolveIdentifier(done);
+  if (!passes || !list || within(list.declNode, passes)) return false;
+  const calls = collectDescendants(passes, (c) => c.type === "CallExpression", isFunctionLike);
+  const isListed = (c: AstNode): boolean => getMethodName(c) === "push" && receiverOf(c)?.type === "Identifier" && ctx.scope.resolveIdentifier(receiverOf(c)!) === list;
+  // Without a write before it, this loop saves what the passes read: an N+1 as any other.
+  return calls.some(isListed) && calls.some((c) => c.end <= loop.start && (QUERY_METHODS.has(getMethodName(c) ?? "") || SINGLE_WRITES.has(getMethodName(c) ?? "")) && isWriteQuery(c, ctx));
+};
+
 /**
  * Is this an awaited method of something this code constructed, imported or holds in a field?
  * Whether that is a wrapper around the database only its class can tell.
@@ -945,7 +969,7 @@ export const noQueryInLoop = defineDiagnostic({
       CallExpression: (node) => {
         const kind = isQuery(node, ctx) ? "query" : isTransactionQuery(node, ctx) ? "transaction" : isModelInsert(node, ctx) ? "insert" : mayBeWrapper(node, ctx) ? "wrapper" : null;
         const loop = kind && enclosingLoopInSameFunction(node);
-        if (!loop || expectsDuplicate(node, loop)) return;
+        if (!loop || expectsDuplicate(node, loop) || answersFailure(node, loop, ctx)) return;
         if (kind === "query") {
           if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) ctx.report(node, perQuery);
         } else if (kind === "transaction") {

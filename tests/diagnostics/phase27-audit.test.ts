@@ -153,8 +153,7 @@ describe("small synchronous calls", () => {
   it("in a helper are weighed the same way", async () => {
     const heavy = await scan(reached("if (fs.existsSync(p)) return fs.readFileSync(p); return null;"), REACH);
     assert.deepEqual(heavy.map((f) => [f.severity, /`(\w+)`/.exec(f.message)![1]]), [["error", "readFileSync"]]);
-    const small = await scan(reached("if (fs.existsSync(p)) return fs.statSync(p); return null;"), REACH);
-    assert.deepEqual(small.map((f) => [f.severity, /`(\w+)`/.exec(f.message)![1]]), [["warn", "existsSync"]]);
+    assert.equal((await scan(reached("if (fs.existsSync(p)) return fs.statSync(p); return null;"), REACH)).length, 0);
     const loop = await scan(reached("const out = []; for (const x of p) out.push(fs.statSync(x)); return out;"), REACH);
     assert.deepEqual(loop.map((f) => f.severity), ["error"]);
   });
@@ -186,11 +185,12 @@ describe("a loop with a known number of passes", () => {
 });
 
 describe("a rule that calls one finding a warning", () => {
-  const files = { "src/app.js": 'import fs from "node:fs"; import express from "express"; const app = express(); app.get("/x", (req, res) => { res.json(fs.existsSync("a")); });' };
+  const RULE = "no-async-executor";
+  const files = { "src/app.js": "export const f = () => new Promise((resolve, reject) => { s.once('x', async (d) => { const a = await g(d); if (!a) reject(new Error('no')); resolve(a); }); });" };
   it("is heard in a project scan, unless the config sets the severity", async () => {
-    assert.deepEqual((await scan(files, SYNC)).map((f) => f.severity), ["warn"]);
-    const config = { "node-doctor.config.json": `{ "diagnostics": { "${SYNC}": "error" } }` };
-    assert.deepEqual((await scan({ ...files, ...config }, SYNC)).map((f) => f.severity), ["error"]);
+    assert.deepEqual((await scan(files, RULE)).map((f) => f.severity), ["warn"]);
+    const config = { "node-doctor.config.json": `{ "diagnostics": { "${RULE}": "error" } }` };
+    assert.deepEqual((await scan({ ...files, ...config }, RULE)).map((f) => f.severity), ["error"]);
   });
 });
 

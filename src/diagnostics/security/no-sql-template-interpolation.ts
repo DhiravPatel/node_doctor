@@ -57,6 +57,9 @@ import {
  *  - a parameter, when the call being followed passes inert text for it, or when the
  *    function is private to the file and every caller does.
  *
+ * Doubling the quotes protects a value that stands between quotes, and no other:
+ * ❌ db.run("DELETE FROM t WHERE id = " + req.body.id.replace(/'/g, "''"));
+ *
  * Also silent in a MIGRATION file unless request data reaches the query: a
  * migration interpolates table prefixes and column constants into DDL, and is
  * run by the developer, not by a caller. (n8n's migrations alone were several
@@ -130,7 +133,9 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
     const parts = interpolatedParts(built ?? passed);
     const call = passed.parent?.type === "CallExpression" ? passed.parent : null;
     const ctx = call ? inDialectOf(call, contextOf(module)) : contextOf(module);
-    return parts.length > 0 && parts.every((p) => isInert(p, ctx, PROJECT_HOPS));
+    if (parts.length === 0 || !parts.every((p) => isInert(p, ctx, PROJECT_HOPS))) return false;
+    // Escaped, and used where an escape does nothing.
+    return !call || injectedPart(call, getMethodName(call) ?? "", ctx)?.weak !== "unquoted";
   },
   create: (ctx) => {
     /** One tainted `where` can feed thirty queries. The fix is where the text is joined, so it is reported once. */
@@ -202,7 +207,14 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         const part = found.node;
         if (!isSilenced((node.arguments as AstNode[])[0]!)) reported.add(part);
         const text = ctx.sourceText.slice(part.start, part.end).replace(/\s+/g, " ");
-        if (found.halfEscaped) {
+        if (found.weak === "unquoted") {
+          ctx.report(
+            (node.arguments as AstNode[])[0]!,
+            `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes from the request with its quotes doubled, but it stands outside of quotes in the SQL that \`${name}\` runs, where \`0 OR 1=1\` needs none: this is SQL injection. Pass it as a parameter, or make it a number first.`,
+          );
+          return;
+        }
+        if (found.weak) {
           // The same escaped name in four places of one query is one mistake.
           const binding = part.type === "Identifier" ? ctx.scope.resolveIdentifier(part) : null;
           if (binding && halfEscaped.has(binding)) return;

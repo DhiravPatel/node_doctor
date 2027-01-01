@@ -3,8 +3,6 @@ import type { AstNode } from "../../core/types.ts";
 import { importUses } from "../../core/import-use.ts";
 import type { ImportKnot, ProjectGraph } from "../../core/graph.ts";
 
-/** Two files that import each other: both imports are shown, since either may be the one to drop. */
-const PAIR = 2;
 const NAMED_FILES = 3;
 
 /** ` of 12 files (…). Without this import, 4 of them are still in one.` */
@@ -25,9 +23,9 @@ const knotText = ({ files, weakest }: ImportKnot, from: string, graph: ProjectGr
  * two load orders. Read only inside functions, it loads fine today and breaks the
  * day someone adds a top-level use. An import used only as a type is erased.
  *
- * Anchored at the exact `import` statement that closes the cycle. When three files or
- * more are tied together, every import among them is part of some cycle, but it is one
- * problem: it is reported once, at the import whose removal frees the most files. An
+ * Anchored at the exact `import` statement that closes the cycle. Every
+ * import among files that are tied together is part of some cycle, but it is one problem:
+ * it is reported once, at the import whose removal frees the most files. An
  * import that is read while its module loads is always reported on its own.
  *
  * ❌ a.ts: import { b } from "./b";   b.ts: import { a } from "./a";
@@ -71,12 +69,11 @@ export const noCircularImports = defineDiagnostic({
         // finding: in an app where every import is an alias, the rest are its layout.
         if (atLoad === undefined && !source.startsWith(".")) continue;
         const knot = ctx.graph.knotOf(ctx.filePath);
-        const isKnot = knot !== null && knot.files.length > PAIR;
-        if (atLoad === undefined && isKnot && (knot.weakest?.from !== ctx.filePath || knot.weakest.to !== target)) continue;
+        if (atLoad === undefined && knot && (knot.weakest?.from !== ctx.filePath || knot.weakest.to !== target)) continue;
         ctx.report(
           stmt.source ?? stmt,
           atLoad === undefined
-            ? `Importing "${source}" closes an import cycle${isKnot ? knotText(knot, ctx.filePath, ctx.graph) : "."} It loads today because nothing it brings in is needed until later; the first base class or top-level constant built from it can fail, depending on which file loads first.`
+            ? `Importing "${source}" closes an import cycle${knot ? knotText(knot, ctx.filePath, ctx.graph) : "."} It loads today because nothing it brings in is needed until later; the first base class or top-level constant built from it can fail, depending on which file loads first.`
             : `Importing "${source}" closes an import cycle, and \`${atLoad}\` is read while this module loads — if the other file is loaded first, \`${atLoad}\` does not exist yet and startup fails.`,
         );
       }

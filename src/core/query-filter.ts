@@ -4,9 +4,11 @@
  */
 
 import type { AstNode, DiagnosticContext } from "./types.ts";
-import { getObjectProperty, unwrapChain } from "./ast.ts";
-import { constInitializer } from "./scope.ts";
-import { findDescendant } from "./walk.ts";
+import { getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "./ast.ts";
+import { constInitializer, destructuredMember } from "./scope.ts";
+import { collectDescendants, findDescendant } from "./walk.ts";
+
+type Scoped = Pick<DiagnosticContext, "scope">;
 
 export const keyName = (p: AstNode): string | null =>
   p.type !== "Property" || p.computed ? null : (p.key?.name ?? (typeof p.key?.value === "string" ? p.key.value : null));
@@ -20,6 +22,20 @@ const PERSON_KEYS = new Set(["email", "username"]);
 const GROUP_MODEL_RE = /(?:team|organi[sz]ation|org|workspace|tenant|company)s?$/i;
 const PERSON_MODEL_RE = /(?:user|account|customer|admin|employee)s?$/i;
 
+/** `hashedLink` by `link`, `verificationToken` by `token`: a secret or a code is issued once. */
+const SECRET_KEYS = new Set(["token", "code", "key", "link", "hash"]);
+const isOwnSecret = (model: string, key: string): boolean => {
+  const last = model.split(".").pop() ?? "";
+  return SECRET_KEYS.has(key) && last.length > key.length && last.endsWith(key[0]!.toUpperCase() + key.slice(1));
+};
+
+/**
+ * A row that says where one person belongs, or how they set things up. A person has a few,
+ * so a list of people bounds them, where a list of people does not bound their bookings.
+ */
+const FEW_PER_PERSON_RE = /(?:membership|member|profile|setting|preference)s?$/i;
+const PERSON_ID_RE = /^user_?(?:id|uid|uuid)$/i;
+
 /** The operators of `{ in: ids }`; a relation filter (`{ teamId }`) has none of them. */
 const hasOperator = (value: AstNode, names: string[]): boolean =>
   value.type === "ObjectExpression" && (value.properties as AstNode[]).some((op) => names.includes(keyName(op) ?? ""));
@@ -31,8 +47,12 @@ const hasOperator = (value: AstNode, names: string[]): boolean =>
 export const selectsByUniqueKey = (where: AstNode, model: string): boolean =>
   (where.properties as AstNode[]).some((p) => {
     const name = keyName(p);
-    if (name === null || !(UNIQUE_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(model)))) return false;
+    if (name === null) return false;
     const value = unwrapValue(p.value as AstNode);
+    // A list of names finds one profile each, or one in each of a few organizations.
+    if (FEW_PER_PERSON_RE.test(model) && (PERSON_ID_RE.test(name) || PERSON_KEYS.has(name))) return hasOperator(value, ["in"]);
+    if (isOwnSecret(model, name)) return hasOperator(value, ["in", "equals"]) || isScalarValue(value);
+    if (!(UNIQUE_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(model)))) return false;
     // An operator object bounds the rows only when it is a list of keys.
     return value.type === "ObjectExpression" ? hasOperator(value, ["in", "$in", "equals", "$eq"]) : PRIMARY_KEYS.has(name) || (name === "slug" && GROUP_MODEL_RE.test(model) && isScalarValue(value));
   });
@@ -90,6 +110,8 @@ const scopedToOneOwner = (where: AstNode, model: string): boolean =>
     if (value.type !== "ObjectExpression" || /^(?:AND|OR|NOT)$/.test(name)) return false;
     // `every` and `none` also match rows with no relation at all.
     if (hasOperator(value, ["every", "none", "isNot", "not"])) return false;
+    // `attributeOption` by `attribute: { teamId }`: the parts of what one owner has.
+    if (!GROUP_MODEL_RE.test(name) && !PERSON_MODEL_RE.test(name) && isPartOf(model, `${name}Id`) && hasOwnerKey(value)) return true;
     const some = getObjectProperty(value, "some")?.value as AstNode | undefined;
     if (some?.type === "ObjectExpression") return selectsOneRow(some) || hasOwnerKey(some) || namesOneMember(some);
     if (GROUP_MODEL_RE.test(name) && isOwnGroup(value)) return true;
@@ -152,23 +174,152 @@ const selectsOneRow = (relation: AstNode, relationName = ""): boolean =>
     return (PRIMARY_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(relationName))) && isScalarValue(p.value as AstNode);
   });
 
-/** Is this filter limited by its own terms? An `OR` is when every branch is, an `AND` when any is. */
-const isBoundedFilter = (filter: AstNode | null | undefined, model: string): boolean => {
-  if (filter?.type !== "ObjectExpression") return false;
-  if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter, model)) return true;
-  // `...(id ? { id } : { userId })`: whichever is spread in, it limits the rows.
-  const spreads = (filter.properties as AstNode[]).filter((p) => p.type === "SpreadElement").map((p) => unwrapValue(p.argument as AstNode));
-  if (spreads.some((s) => s.type === "ConditionalExpression" && isBoundedFilter(unwrapValue(s.consequent), model) && isBoundedFilter(unwrapValue(s.alternate), model))) return true;
-  const branches = (key: string): AstNode[] => {
-    const value = getObjectProperty(filter, key)?.value as AstNode | undefined;
-    return value?.type === "ArrayExpression" ? (value.elements as AstNode[]) : value?.type === "ObjectExpression" ? [value] : [];
-  };
-  const either = branches("OR");
-  return (either.length > 0 && either.every((f) => isBoundedFilter(f, model))) || branches("AND").some((f) => isBoundedFilter(f, model));
+/** `teamId`, `organizationId`: the key of a group of people. */
+const GROUP_ID_RE = /^(?:team|org|organi[sz]ation|workspace|tenant|company)_?(?:id|uid|uuid)$/i;
+/** `getUserAdminTeams`, `getTeamIdsWithPermission`, `findUserMemberships`. */
+const GROUPS_OF_RE = /(?:[Tt]eam|[Oo]rgani[sz]ation|[Ww]orkspace|[Mm]embership)s?(?![a-z])/;
+const READS = new Set(["findMany", "findFirst", "findUnique", "findUniqueOrThrow", "findFirstOrThrow"]);
+/** What gives back the same rows, fewer of them, or one value for each. */
+const KEEPS_ROWS = new Set(["map", "filter", "then", "slice", "sort", "flat"]);
+
+/** `userId`, `user.id`, `ctx.user.id`: who is asking. */
+const isPerson = (raw: AstNode | null | undefined): boolean => {
+  const v = raw && unwrapValue(raw);
+  if (v?.type === "Identifier") return PERSON_ID_RE.test(v.name);
+  if (v?.type !== "MemberExpression" || v.computed) return false;
+  const on = unwrapValue(v.object as AstNode);
+  return PERSON_ID_RE.test(v.property.name) || (v.property.name === "id" && /^user$/i.test(on.type === "MemberExpression" ? (on.property?.name ?? "") : (on.name ?? "")));
 };
 
+/**
+ * Are these the groups one person is in? Nobody is in many, where the teams of an
+ * organization, or the ones a caller lists, can be any number.
+ */
+const isOwnGroups = (raw: AstNode | null | undefined, ctx: Scoped, hops = 12): boolean => {
+  const v = raw && unwrapValue(raw);
+  if (!v || hops === 0) return false;
+  const own = (n: AstNode | null | undefined): boolean => isOwnGroups(n, ctx, hops - 1);
+  if (v.type === "AwaitExpression") return own(v.argument);
+  // `user?.teams?.map(…) ?? []`
+  if (v.type === "LogicalExpression" && v.operator !== "&&") return own(v.left) && ((unwrapValue(v.right).type === "ArrayExpression" && unwrapValue(v.right).elements.length === 0) || own(v.right));
+  if (v.type === "MemberExpression") return !v.computed && own(v.object);
+  if (v.type === "Identifier") {
+    const binding = ctx.scope.resolveIdentifier(v);
+    return own(constInitializer(binding) ?? destructuredMember(binding)?.object ?? lastGiven(v, ctx));
+  }
+  if (v.type !== "CallExpression") return false;
+  const method = getMethodName(v) ?? (v.callee.type === "Identifier" ? (v.callee.name as string) : "");
+  const first = (v.arguments as AstNode[])[0];
+  const on = unwrapValue(v.callee as AstNode).object as AstNode | undefined;
+  if (on && KEEPS_ROWS.has(method)) return own(on);
+  if (on?.type === "Identifier" && ((on.name === "Promise" && method === "all") || (on.name === "Array" && method === "from"))) return own(first);
+  if (READS.has(method)) {
+    const where = first?.type === "ObjectExpression" ? resolveFilter(getObjectProperty(first, "where")?.value as AstNode | undefined, ctx) : null;
+    const model = getReceiverName(v) ?? "";
+    if (where?.type !== "ObjectExpression") return false;
+    if (/(?:^|\.)user$/i.test(model)) return isPerson(getObjectProperty(where, "id")?.value as AstNode | undefined);
+    return /member(?:ship)?s?$/i.test(model) ? isScalarKey(where, "userId") : GROUP_MODEL_RE.test(model) && isOwnGroup(where);
+  }
+  const given = (v.arguments as AstNode[]).flatMap((a) => (a.type === "ObjectExpression" ? (a.properties as AstNode[]).map((p) => p.value as AstNode) : [a]));
+  return GROUPS_OF_RE.test(method) && given.some(isPerson);
+};
+
+const isScalarKey = (filter: AstNode, key: string): boolean => {
+  const value = getObjectProperty(filter, key)?.value as AstNode | undefined;
+  return !!value && isScalarValue(value);
+};
+
+/** `{ teamId: { in: myTeamIds } }`: as `{ teamId }`, for the few teams of one person. Not the people in them. */
+const isOfOwnGroups = (filter: AstNode, model: string, ctx: Scoped): boolean =>
+  !PERSON_MODEL_RE.test(model) &&
+  !FEW_PER_PERSON_RE.test(model) &&
+  (filter.properties as AstNode[]).some((p) => {
+    const value = GROUP_ID_RE.test(keyName(p) ?? "") ? unwrapValue(p.value as AstNode) : null;
+    return value?.type === "ObjectExpression" && isOwnGroups(getObjectProperty(value, "in")?.value as AstNode | undefined, ctx);
+  });
+
+/** `{ teamId: null, type: "SYSTEM" }`: the rows that come with the product, next to an owner's. */
+const comesWithProduct = (filter: AstNode): boolean => {
+  const props = filter.type === "ObjectExpression" ? (filter.properties as AstNode[]).filter((p) => p.type === "Property") : [];
+  const literal = (test: (value: unknown) => boolean): boolean => props.some((p) => p.value.type === "Literal" && test(p.value.value));
+  return props.some((p) => FOREIGN_KEY_RE.test(keyName(p) ?? "") && p.value.type === "Literal" && p.value.value === null) && literal((v) => typeof v === "string" && /^(?:system|default|built_?in)$/i.test(v));
+};
+
+/**
+ * `OR: slots.map((slot) => ({ start: slot.start, eventTypeId }))`: every filter it makes, as
+ * one. What the callback takes from the element differs each time, so it is left out.
+ */
+const mappedFilter = (call: AstNode): AstNode | null => {
+  const fn = getMethodName(call) === "map" ? (call.arguments as AstNode[])[0] : null;
+  const made = fn && isFunctionLike(fn) ? unwrapValue(fn.body as AstNode) : null;
+  if (made?.type !== "ObjectExpression") return null;
+  const identifiers = (n: AstNode): AstNode[] => (n.type === "Identifier" ? [n] : collectDescendants(n, (x) => x.type === "Identifier"));
+  const names = new Set((fn!.params as AstNode[]).flatMap(identifiers).map((n) => n.name));
+  const fixed = (made.properties as AstNode[]).filter((p) => p.type === "Property" && !identifiers(p.value as AstNode).some((n) => names.has(n.name)));
+  return { ...made, properties: fixed };
+};
+
+/** The filters in an `OR` or `AND`. Null stands for one that cannot be read. */
+const filtersIn = (raw: AstNode | null | undefined, ctx: Scoped): (AstNode | null)[] => {
+  const v = raw && unwrapValue(raw);
+  if (v?.type === "ObjectExpression") return [v];
+  if (v?.type === "CallExpression") return [mappedFilter(v)];
+  if (v?.type === "ConditionalExpression") return [...filtersIn(v.consequent, ctx), ...filtersIn(v.alternate, ctx)];
+  if (v?.type !== "ArrayExpression") return [null];
+  return (v.elements as (AstNode | null)[]).flatMap((e) => (e?.type === "SpreadElement" ? filtersIn(e.argument, ctx) : [e]));
+};
+
+/** `const or = [{ userId }]; if (x) or.push({ … });`: the list, and where it is added to. */
+const builtList = (raw: AstNode | null | undefined, ctx: Scoped): { initial: AstNode; name: string; home: AstNode } | null => {
+  const id = raw && unwrapValue(raw);
+  const binding = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id) : null;
+  const initial = constInitializer(binding);
+  const home = binding?.declNode.parent?.parent?.parent;
+  return initial && unwrapValue(initial).type === "ArrayExpression" && home?.type === "BlockStatement" ? { initial: unwrapValue(initial), name: binding!.name, home } : null;
+};
+
+const pushedOnto = (n: AstNode, name: string): AstNode[] | null => {
+  const call = n.type === "ExpressionStatement" ? unwrapValue(n.expression as AstNode) : n;
+  const on = call.type === "CallExpression" && getMethodName(call) === "push" ? unwrapValue(unwrapValue(call.callee as AstNode).object as AstNode) : null;
+  return on?.type === "Identifier" && on.name === name ? (call.arguments as AstNode[]) : null;
+};
+
+/** Is this filter limited by its own terms? An `OR` is when every branch is, an `AND` when any is. */
+const isBoundedFilter = (filter: AstNode | null | undefined, model: string, ctx: Scoped): boolean => {
+  if (filter?.type !== "ObjectExpression") return false;
+  if (selectsByUniqueKey(filter, model) || scopedToOneOwner(filter, model) || isOfOwnGroups(filter, model, ctx)) return true;
+  // `...(id ? { id } : { userId })`: whichever is spread in, it limits the rows.
+  const spreads = (filter.properties as AstNode[]).filter((p) => p.type === "SpreadElement").map((p) => unwrapValue(p.argument as AstNode));
+  if (spreads.some((s) => s.type === "ConditionalExpression" && isBoundedFilter(unwrapValue(s.consequent), model, ctx) && isBoundedFilter(unwrapValue(s.alternate), model, ctx))) return true;
+  const or = getObjectProperty(filter, "OR")?.value as AstNode | undefined;
+  const and = getObjectProperty(filter, "AND")?.value as AstNode | undefined;
+  const bounded = (f: AstNode | null): boolean => isBoundedFilter(f, model, ctx);
+  return (!!or && isBoundedOr(or, bounded, ctx)) || (!!and && isBoundedAnd(and, bounded, ctx));
+};
+
+const isBoundedOr = (or: AstNode, bounded: (f: AstNode | null) => boolean, ctx: Scoped): boolean => {
+  const built = builtList(or, ctx);
+  // An `OR` with nothing in it finds nothing, so only what may be in it counts.
+  const pushed = built ? collectDescendants(built.home, (n) => n.type === "CallExpression" && pushedOnto(n, built.name) !== null).flatMap((n) => n.arguments as AstNode[]) : [];
+  const either = [...filtersIn(built?.initial ?? or, ctx), ...pushed.map(unwrapValue)];
+  return either.some(bounded) && either.every((f) => bounded(f) || (f !== null && comesWithProduct(f)));
+};
+
+const isBoundedAnd = (and: AstNode, bounded: (f: AstNode | null) => boolean, ctx: Scoped): boolean => {
+  const built = builtList(and, ctx);
+  // A condition that is there only sometimes, `...(teamId ? [{ teamId }] : [])`, limits nothing.
+  const all = built?.initial ?? unwrapValue(and);
+  if (all.type === "ArrayExpression" ? (all.elements as (AstNode | null)[]).some(bounded) : bounded(all)) return true;
+  if (!built) return false;
+  const adds = (statements: AstNode[]): boolean =>
+    statements.some((s) => pushedOnto(s, built.name)?.some(bounded) || (s.type === "IfStatement" && !!s.alternate && adds(inside(s.consequent)) && adds(inside(s.alternate))));
+  return adds((built.home.body as AstNode[]).filter((s) => s.end < and.start));
+};
+
+const inside = (s: AstNode): AstNode[] => (s.type === "BlockStatement" ? (s.body as AstNode[]) : [s]);
+
 /** The filter itself, or the object a `const where = { … }` holds. */
-export const resolveFilter = (raw: AstNode | null | undefined, ctx: Pick<DiagnosticContext, "scope">): AstNode | null => {
+export const resolveFilter = (raw: AstNode | null | undefined, ctx: Scoped): AstNode | null => {
   if (!raw) return null;
   const node = unwrapValue(raw);
   const init = node.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(node)) : null;
@@ -183,41 +334,123 @@ const addedProperty = (statement: AstNode, name: string): AstNode | null => {
   return on.type === "Identifier" && on.name === name ? { type: "Property", computed: false, key: set.left.property, value: set.right, start: set.start, end: set.end } : null;
 };
 
+/** `teamId`, `eventType?.owner`: written the same way, so the same value. */
+const isSameName = (a: AstNode, b: AstNode): boolean => {
+  const [x, y] = [unwrapValue(a), unwrapValue(b)];
+  if (x.type === "Identifier") return y.type === "Identifier" && x.name === y.name;
+  return x.type === "MemberExpression" && y.type === "MemberExpression" && !x.computed && !y.computed && x.property.name === y.property.name && isSameName(x.object as AstNode, y.object as AstNode);
+};
+
+/** `if (!a && !b) return;`: after it, one of these holds. */
+const oneOfThese = (s: AstNode): AstNode[] => {
+  if (s.type !== "IfStatement" || s.alternate || !/^(?:Return|Throw)Statement$/.test(inside(s.consequent).at(-1)?.type ?? "")) return [];
+  const parts = (t: AstNode): AstNode[] => (t.type === "LogicalExpression" && t.operator === "&&" ? [...parts(t.left), ...parts(t.right)] : [t]);
+  const tests = parts(s.test as AstNode);
+  return tests.every((t) => t.type === "UnaryExpression" && t.operator === "!") ? tests.map((t) => t.argument as AstNode) : [];
+};
+
 /**
  * `const where = {}; if (id) where.id = id; else where.slug = slug;`: bounded when what is
- * always added bounds it, counting an `if` only when each of its branches does.
+ * always added bounds it, counting an `if` only when each of its branches does. `else if`
+ * is the last branch when the function has returned already if neither holds.
  */
-const isBoundedByAdding = (statements: AstNode[], name: string, model: string): boolean => {
+const isBoundedByAdding = (statements: AstNode[], name: string, model: string, ctx: Scoped, before: AstNode[] = []): boolean => {
   const added = statements.map((s) => addedProperty(s, name)).filter((p): p is AstNode => p !== null);
-  if (added.length > 0 && isBoundedFilter({ type: "ObjectExpression", properties: added, start: 0, end: 0 }, model)) return true;
-  const inside = (s: AstNode): AstNode[] => (s.type === "BlockStatement" ? (s.body as AstNode[]) : [s]);
-  return statements.some((s) => s.type === "IfStatement" && !!s.alternate && isBoundedByAdding(inside(s.consequent), name, model) && isBoundedByAdding(inside(s.alternate), name, model));
+  if (added.length > 0 && isBoundedFilter({ type: "ObjectExpression", properties: added, start: 0, end: 0 }, model, ctx)) return true;
+  const eachWay = (s: AstNode, tested: AstNode[]): boolean => {
+    if (!isBoundedByAdding(inside(s.consequent), name, model, ctx, before)) return false;
+    const tests = [...tested, s.test as AstNode];
+    if (!s.alternate) return before.map(oneOfThese).some((one) => one.length > 0 && one.every((o) => tests.some((t) => isSameName(t, o))));
+    return s.alternate.type === "IfStatement" ? eachWay(s.alternate, tests) : isBoundedByAdding(inside(s.alternate), name, model, ctx, before);
+  };
+  return statements.some((s) => s.type === "IfStatement" && eachWay(s, []));
+};
+
+/** The last of these statements that writes the variable anywhere inside. */
+const lastToSet = (statements: AstNode[], name: string): AstNode | undefined =>
+  statements.filter((s) => findDescendant(s, (n) => n.type === "AssignmentExpression" && n.left.type === "Identifier" && n.left.name === name) !== null).at(-1);
+
+/** `where = { id };` as the value it gives. */
+const givenValue = (s: AstNode, name: string): AstNode | null => {
+  const set = s.type === "ExpressionStatement" ? unwrapValue(s.expression as AstNode) : null;
+  return set?.type === "AssignmentExpression" && set.operator === "=" && set.left.name === name ? (set.right as AstNode) : null;
+};
+
+/** The value a `let` has where it is read: `ids = own;`, or `if (ids.length > 0) { …; ids = own; }`, after which it is that or empty. */
+const lastGiven = (id: AstNode, ctx: Scoped): AstNode | null => {
+  const declared = ctx.scope.resolveIdentifier(id)?.declNode.parent?.parent;
+  if (declared?.type !== "VariableDeclaration" || declared.parent?.type !== "BlockStatement") return null;
+  const steps = (declared.parent.body as AstNode[]).filter((s) => s.start > declared.start && s.end < id.start);
+  const last = lastToSet(steps, id.name as string);
+  if (last?.type !== "IfStatement") return last ? givenValue(last, id.name as string) : null;
+  const { test } = last;
+  const isNotEmpty = test.type === "BinaryExpression" && test.operator === ">" && test.right.value === 0 && test.left.type === "MemberExpression" && test.left.property.name === "length" && isSameName(test.left.object as AstNode, id);
+  const step = isNotEmpty && !last.alternate ? lastToSet(inside(last.consequent), id.name as string) : null;
+  return step ? givenValue(step, id.name as string) : null;
 };
 
 /**
  * `let where; if (byId) where = { id }; else where = { userId };`: bounded when the last step
  * to set it, before the query, sets a bounded filter whichever way it goes.
  */
-const isBoundedByAssigning = (statements: AstNode[], name: string, model: string): boolean => {
-  const sets = (s: AstNode): boolean =>
-    findDescendant(s, (n) => n.type === "AssignmentExpression" && n.left.type === "Identifier" && n.left.name === name) !== null;
-  const last = statements.filter(sets).at(-1);
+const isBoundedByAssigning = (statements: AstNode[], name: string, model: string, ctx: Scoped): boolean => {
+  const last = lastToSet(statements, name);
   if (!last) return false;
-  const inside = (s: AstNode): AstNode[] => (s.type === "BlockStatement" ? (s.body as AstNode[]) : [s]);
-  if (last.type === "IfStatement") return !!last.alternate && isBoundedByAssigning(inside(last.consequent), name, model) && isBoundedByAssigning(inside(last.alternate), name, model);
-  const set = last.type === "ExpressionStatement" ? unwrapValue(last.expression as AstNode) : null;
-  return set?.type === "AssignmentExpression" && set.operator === "=" && set.left.name === name && isBoundedFilter(unwrapValue(set.right as AstNode), model);
+  if (last.type === "IfStatement") return !!last.alternate && isBoundedByAssigning(inside(last.consequent), name, model, ctx) && isBoundedByAssigning(inside(last.alternate), name, model, ctx);
+  const value = givenValue(last, name);
+  return value !== null && isBoundedFilter(unwrapValue(value), model, ctx);
 };
 
 /** Is the filter bounded, written out or put together in steps before the query? */
-export const isBoundedWhere = (raw: AstNode | null | undefined, query: AstNode, model: string, ctx: Pick<DiagnosticContext, "scope">): boolean => {
+export const isBoundedWhere = (raw: AstNode | null | undefined, query: AstNode, model: string, ctx: Scoped): boolean => {
   const filter = resolveFilter(raw, ctx);
-  if (isBoundedFilter(filter, model)) return true;
+  if (isBoundedFilter(filter, model, ctx)) return true;
   // `byProfile ? { id: { in: ids } } : { username: { in: names } }`
   if (filter?.type === "ConditionalExpression") return isBoundedWhere(filter.consequent, query, model, ctx) && isBoundedWhere(filter.alternate, query, model, ctx);
   const id = raw && unwrapValue(raw);
   const declared = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id)?.declNode.parent?.parent : null;
   if (declared?.type !== "VariableDeclaration" || declared.parent?.type !== "BlockStatement") return false;
-  const steps = (declared.parent.body as AstNode[]).filter((s) => s.start > declared.start && s.end < query.start);
-  return isBoundedByAdding(steps, id!.name, model) || isBoundedByAssigning(steps, id!.name, model);
+  const before = (declared.parent.body as AstNode[]).filter((s) => s.end < query.start);
+  const steps = before.filter((s) => s.start > declared.start);
+  return isBoundedByAdding(steps, id!.name, model, ctx, before) || isBoundedByAssigning(steps, id!.name, model, ctx);
+};
+
+const DATE_COLUMN_RE = /(?:(?:^|_)(?:date|time|start|end|from|to|until|at)|[a-z](?:Date|Time|At|Start|End))$/;
+const STARTS_RE = /^(?:start|from|begin)/i;
+const ENDS_RE = /^(?:end|to$|until)/i;
+
+/** What must hold for a row: the filter's own properties, those spread in, and those in its `AND`. */
+const mustHold = (filter: AstNode | null, ctx: Scoped, hops = 4): AstNode[] => {
+  if (filter?.type !== "ObjectExpression" || hops === 0) return [];
+  return (filter.properties as AstNode[]).flatMap((p) => {
+    if (p.type === "SpreadElement") return mustHold(resolveFilter(p.argument as AstNode, ctx), ctx, hops - 1);
+    if (keyName(p) !== "AND") return [p];
+    return filtersIn(p.value as AstNode, ctx).flatMap((f) => mustHold(f, ctx, hops - 1));
+  });
+};
+
+/** `userId`, `{ in: userIds }`, `attendees: { some: { email } }`, `eventType: { teamId }`: somebody's rows. */
+const isSomebodys = (props: AstNode[], depth = 3): boolean =>
+  props.some((p) => {
+    const name = keyName(p) ?? "";
+    const value = p.type === "Property" ? unwrapValue(p.value as AstNode) : null;
+    if (!value || /^(?:OR|NOT|none|every|not|isNot)$/.test(name)) return false;
+    if ((FOREIGN_KEY_RE.test(name) && !CATEGORY_KEY_RE.test(name)) || PERSON_KEYS.has(name)) return isScalarValue(value) || hasOperator(value, ["in"]);
+    return depth > 0 && value.type === "ObjectExpression" && !CATEGORY_RELATION_RE.test(name) && isSomebodys(value.properties as AstNode[], depth - 1);
+  });
+
+/**
+ * `{ userId: { in: hosts }, startTime: { lte: to }, endTime: { gte: from } }`: what the listed
+ * owners have between two dates. Bounded for a page, though it may still be a long list. A
+ * window with no owner is everybody's, and one with an open side grows.
+ */
+export const isOwnersWindow = (raw: AstNode | null | undefined, ctx: Scoped): boolean => {
+  const props = mustHold(resolveFilter(raw, ctx), ctx);
+  const withLimit = (ops: string[]): string[] =>
+    props.filter((p) => DATE_COLUMN_RE.test(keyName(p) ?? "") && hasOperator(unwrapValue(p.value as AstNode), ops)).map((p) => keyName(p)!);
+  const until = withLimit(["lt", "lte"]);
+  const from = withLimit(["gt", "gte"]);
+  // Two ranges that overlap: this one starts before the other ends, and ends after it starts.
+  const isClosed = until.some((u) => from.includes(u) || (STARTS_RE.test(u) && from.some((f) => ENDS_RE.test(f)))) || (until.some((u) => ENDS_RE.test(u)) && from.some((f) => STARTS_RE.test(f)));
+  return isClosed && isSomebodys(props);
 };

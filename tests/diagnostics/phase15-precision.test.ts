@@ -18,7 +18,8 @@ const cycles = async (files: Record<string, string>): Promise<Record<string, str
   }
 };
 
-const A = `import { b } from "./b"; export class A { run() { return b(); } } export const a = 1;`;
+// Two names from `b`, so that the import of one name in `b` is the one to remove, and the one shown.
+const A = `import { b, more } from "./b"; export class A { run() { return [b(), more()]; } } export const a = 1;`;
 
 describe("no-circular-imports: what TypeScript erases is not a cycle", () => {
   for (const [name, code] of Object.entries({
@@ -31,12 +32,12 @@ describe("no-circular-imports: what TypeScript erases is not a cycle", () => {
   }
 
   test("JavaScript erases nothing", async () => {
-    assert.deepEqual(Object.keys(await cycles({ "a.js": A, "b.js": `import { A } from "./a"; export const b = () => 1;` })).sort(), ["a.js", "b.js"]);
+    assert.deepEqual(Object.keys(await cycles({ "a.js": A, "b.js": `import { A } from "./a"; export const b = () => 1;` })).sort(), ["b.js"]);
   });
 
   test("an erased import beside a real one of the same file is not reported twice", async () => {
     const found = await cycles({ "a.ts": A, "b.ts": `import { a } from "./a"; export const b = () => a;` });
-    assert.deepEqual(Object.keys(found).sort(), ["a.ts", "b.ts"]);
+    assert.deepEqual(Object.keys(found).sort(), ["b.ts"]);
   });
 });
 
@@ -55,7 +56,7 @@ describe("no-circular-imports: the message says when the import is read", () => 
 
   test("call time: an exported function is hoisted, a constant holding one is not", async () => {
     const use = `import { a } from "./a"; export const c = a; export const b = () => 1;`;
-    const at = async (a: string): Promise<string> => (await cycles({ "a.ts": `import { b } from "./b"; ${a}`, "b.ts": use }))["b.ts"] ?? "";
+    const at = async (a: string): Promise<string> => (await cycles({ "a.ts": `import { b, more } from "./b"; export const c = () => more(); ${a}`, "b.ts": use }))["b.ts"] ?? "";
     assert.match(await at(`export function a() { return b(); }`), /It loads today/);
     assert.match(await at(`export const a = () => b();`), /is read while this module loads/);
   });

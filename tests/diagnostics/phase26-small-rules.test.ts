@@ -54,9 +54,8 @@ describe("no-unbounded-module-cache: what the key is", () => {
 describe("no-sync-io-in-request-path: one question to the file system", () => {
   const RULE = "no-sync-io-in-request-path";
   const handler = (body: string) => findingsFor(RULE, `app.get("/x", (req, res) => { ${body} });`);
-  it("is one warning per function", () => {
-    const found = handler("if (!fs.existsSync(dir)) fs.mkdirSync(dir); res.end();");
-    assert.deepEqual(found.map((f) => f.severity), ["warn"]);
+  it("is cheaper than awaiting the answer", () => {
+    expectSilent(RULE, 'app.get("/x", (req, res) => { if (!fs.existsSync(dir)) fs.mkdirSync(dir); res.end(); });');
   });
   it("adds nothing beside a heavier call", () => {
     const found = handler('if (fs.existsSync(file)) res.end(fs.readFileSync(file, "utf8"));');

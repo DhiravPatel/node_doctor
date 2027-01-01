@@ -11,6 +11,36 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: injections carried by helpers and schemas, and fewer things nobody would change
+
+200 findings drawn at random from the same 73 projects, after the main changes below: 178
+of them (89%) were right and worth acting on, 18 were true but useless and 4 were wrong. The
+sample before gave 83%. SQL injection was right in 90 of 92. Weakest is what is left of the
+synchronous I/O rules (1 of 8, the rest true but small). The causes that repeat were fixed
+after that count. In all, 3,395 findings became 3,332. Covered by
+`tests/diagnostics/phase29-*.test.ts`.
+
+- **SQL injection, 86 more found.** Request text is followed through short helpers
+  (`unhex(body.id)`), through local functions that gather conditions in a list, through a zod
+  schema that takes any text, and through `JSON.stringify`. A value with doubled quotes is
+  reported where ClickHouse reads it, and where it stands outside of quotes.
+- **SQL injection, false alarms gone**: an id that a lookup method has just found, a number
+  check carried by another argument, the other side of an `||` once one side is ruled out, and
+  `names.map(driver.escape)`. Of several callers the shortest way that gets there is named.
+- **A lone `existsSync`, `statSync` or `mkdirSync` is no longer reported.** It takes 3 to 5 µs,
+  and awaiting the async form costs the event loop more. In a loop it still is. What is read
+  once and kept is not reported either.
+- `no-unbounded-promise-all` reads limits set in a separate statement, in a pipeline or in
+  another file, and filters built by a helper; the parts of one record are a few. It now
+  follows lists inside returned objects and through nested loops.
+- `require-pagination-limit` knows the teams of one person, a closed date window with an
+  owner, filters put together with `push`, and tables that developers fill.
+- `no-query-in-loop` recognises a project's own method that writes one row on every path, and
+  leaves retries and undo loops alone.
+- `no-circular-imports`: two files that import each other are one finding, not two.
+- Code that nothing calls is also recognised when only its route's address, or an assistant's
+  notes under `.claude/`, carry the same name.
+
 ### Accuracy: a reason to believe the list is long, and code that nothing calls
 
 300 findings nobody had read were drawn from the same 73 projects, after the main changes

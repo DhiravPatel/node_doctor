@@ -18,8 +18,8 @@ import { weighSyncCalls } from "../../core/sync-io.ts";
  *    cache.js:  export function warm(res){ res.send(fs.readFileSync("x")); }
  * ✅ boot.js:   bootOnly();  // only called at module scope → its readFileSync is fine
  *
- * `existsSync` and its like are weighed as in that rule: a warning, once per function, and
- * nothing beside a heavier call.
+ * `existsSync` and its like are weighed as in that rule: only when asked in a loop. A helper that keeps what it read blocks one request, not each,
+ * and is silent.
  */
 export const noSyncIoReachableFromHandler = defineDiagnostic({
   id: "no-sync-io-reachable-from-handler",
@@ -34,17 +34,9 @@ export const noSyncIoReachableFromHandler = defineDiagnostic({
     Program: () => {
       if (!ctx.graph) return;
       const sites = ctx.graph.reachableSyncIoSites().filter((s) => s.filePath === ctx.filePath);
-      for (const { node, method, small } of weighSyncCalls(sites)) {
+      for (const { node, method } of weighSyncCalls(sites, ctx.scope)) {
         // Inside a handler it is `no-sync-io-in-request-path`'s finding; one line gets one.
         if (SYNC_IO_METHODS.has(method) && isOnRequestPath(node, ctx.requestHandlers)) continue;
-        if (small) {
-          ctx.report(
-            node,
-            `\`${method}\` runs synchronously in a helper reachable from a request handler. One call on a local disk is short, but every other request waits for it, and on a network or busy disk that wait is long. Only the first such call in a function is reported.`,
-            { severity: "warn" },
-          );
-          continue;
-        }
         ctx.report(
           node,
           `\`${method}\` runs synchronously in a helper reachable from a request handler — it blocks the event loop for every concurrent request, just as sync I/O written inside the handler would.`,

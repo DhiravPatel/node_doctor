@@ -40,10 +40,10 @@ const controller = (body: string): string => `
 describe("AdonisJS controller methods are request handlers", () => {
   test("sync IO inside an Adonis controller method is on the request path", () => {
     // The payoff: 8 genuine findings in one corpus backend that were invisible.
-    const found = findings(controller(`if (!fs.existsSync(uploadPath)) fs.mkdirSync(uploadPath)`), [
+    const found = findings(controller(`fs.writeFileSync(uploadPath, body)`), [
       noSyncIoInRequestPath,
     ]);
-    assert.ok(found.length > 0, "fs.existsSync/mkdirSync block the event loop per request");
+    assert.ok(found.length > 0, "fs.writeFileSync blocks the event loop per request");
   });
 
   test("the HttpContext ANNOTATION is what identifies it, not the parameter names", () => {
@@ -52,7 +52,7 @@ describe("AdonisJS controller methods are request handlers", () => {
     const withoutAnnotation = `
       export default class XController {
         public async handle({ request, response }) {
-          if (!fs.existsSync(p)) fs.mkdirSync(p)
+          fs.writeFileSync(p, body)
         }
       }
     `;
@@ -64,7 +64,7 @@ describe("AdonisJS controller methods are request handlers", () => {
       import type { HttpContext } from './my-own-types.js'
       export default class XController {
         public async handle({ request, response }: HttpContext) {
-          if (!fs.existsSync(p)) fs.mkdirSync(p)
+          fs.writeFileSync(p, body)
         }
       }
     `;
@@ -76,7 +76,7 @@ describe("AdonisJS controller methods are request handlers", () => {
       import type { HttpContextContract } from '@ioc:Adonis/Core/HttpContext'
       export default class XController {
         public async handle({ request, response }: HttpContextContract) {
-          if (!fs.existsSync(p)) fs.mkdirSync(p)
+          fs.writeFileSync(p, body)
         }
       }
     `;

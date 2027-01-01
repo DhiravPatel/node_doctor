@@ -21,8 +21,8 @@ import { weighSyncCalls, type SyncCall } from "../../core/sync-io.ts";
  * Stays silent when: the call is at module scope or in a non-handler function.
  *
  * `existsSync` and its like ask the file system one question, which a local disk answers
- * in microseconds. Outside a loop that is a warning, given once per function, and not
- * given at all where a heavier call in the same function is already reported.
+ * in microseconds, less than awaiting the async form costs. So it is reported only when it
+ * is repeated in a loop. What is read once and kept (`if (cached) return cached;`) is not reported (see `core/sync-io.ts`).
  */
 
 export const noSyncIoInRequestPath = defineDiagnostic({
@@ -42,16 +42,8 @@ export const noSyncIoInRequestPath = defineDiagnostic({
       },
 
       "Program:exit": () => {
-        for (const { node, method, small } of weighSyncCalls(calls)) {
-          if (!small) {
-            ctx.report(node, `\`${method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`);
-            continue;
-          }
-          ctx.report(
-            node,
-            `\`${method}\` runs synchronously on a request path. One call on a local disk is short, but every other request waits for it, and on a network or busy disk that wait is long. Only the first such call in a function is reported.`,
-            { severity: "warn" },
-          );
+        for (const { node, method } of weighSyncCalls(calls, ctx.scope)) {
+          ctx.report(node, `\`${method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`);
         }
       },
     };

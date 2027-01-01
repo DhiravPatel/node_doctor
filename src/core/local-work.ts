@@ -84,7 +84,7 @@ export const isLocalCall = (raw: AstNode | null | undefined): boolean => {
 const MAX_DEPTH = 6;
 
 /** `catch (e) { await logServiceError(e) }`: runs for what failed, and only notes it down. */
-const isNoteOfFailure = (n: AstNode): boolean =>
+export const isNoteOfFailure = (n: AstNode): boolean =>
   n.type === "CallExpression" && /^(?:log|report|capture|track)(?![a-z])|(?:log|logger|error|warn)$/i.test(getMethodName(n) ?? getCalleeName(n) ?? "") && findAncestor(n, (at) => at.type === "CatchClause") !== null;
 
 /** `settles(call, module)`: true when the call provably finishes inside this process. */

@@ -183,7 +183,7 @@ describe("file context", () => {
     assert.equal(classifyFileContext("apps/web/vite.config.ts", ""), "tooling");
     assert.equal(classifyFileContext("vitest.unit.config.mts", ""), "tooling");
     assert.equal(classifyFileContext("src/database.config.ts", ""), "source");
-    const middleware = `export default { configureServer(s) { s.middlewares.use((req, res) => { fs.existsSync("a"); }); } };`;
+    const middleware = `export default { configureServer(s) { s.middlewares.use((req, res) => { fs.readFileSync("a"); }); } };`;
     expectSilent("no-sync-io-in-request-path", middleware, { filePath: "vite.config.js" });
     expectFires("no-sync-io-in-request-path", middleware, { filePath: "src/server.js" });
   });

@@ -6,7 +6,7 @@ import { isTransactionHandle } from "../../core/db-receiver.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
 import { rootOf } from "../../core/query-calls.ts";
 import { sourceOfLongList } from "../../core/list-size.ts";
-import { isLocalCall } from "../../core/local-work.ts";
+import { isLocalCall, isNoteOfFailure } from "../../core/local-work.ts";
 import { constInitializer, fixedNumber } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -27,6 +27,8 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ await Promise.all(keys.map((key) => getSignedUrl(s3, get(key))));  // signing is local too
  * ✅ await Promise.all(keys.map((k) => (k ? cdnUrl(k) : Promise.resolve(null))));
  * ✅ await Promise.all(rows.map(async (r) => { out.push(await decrypt(r)); }));  // `out` is a plain array
+ *
+ * ✅ await Promise.all(keys.map(async (k) => { try { return await getSignedUrl(s3, k); } catch (e) { await logError(e); } }));
  *
  * The list may be stored first, and the mapper may have a name:
  *
@@ -464,6 +466,8 @@ interface PerElement {
 interface FanOut {
   collection: AstNode;
   each: PerElement;
+  /** The lists of the loops around: `for (const user of users) for (const team of teams)` starts one for each pair. */
+  around?: AstNode[];
 }
 
 /** What a loop goes through: `rows` in `for (const r of rows)` and in `for (let i = 0; i < rows.length; i++)`. */
@@ -500,7 +504,12 @@ const filledByLoop = (node: AstNode, ctx: FileView): FanOut | null => {
   if (!collection || init.start >= loop!.start || uses.some((n) => n.start >= loop!.start && n.end <= loop!.end && n.parent?.parent !== push)) return null;
   const given = (push.arguments as AstNode[])[0]!;
   const body = given.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(given)) : given;
-  return body && { collection, each: { body, async: false, fn: null } };
+  const around: AstNode[] = [];
+  for (let n = loop!.parent as AstNode | null | undefined; n && !isFunctionLike(n) && init.start < n.start; n = n.parent as AstNode | null | undefined) {
+    const list = loopedOver(n);
+    if (list) around.push(list);
+  }
+  return body && { collection, each: { body, async: false, fn: null }, around };
 };
 
 /** One operation per element of a list, all waited for together. */
@@ -519,7 +528,7 @@ const fanOutsOf = (node: AstNode, ctx: FileView): FanOut[] => {
           return spread?.type === "CallExpression" && /^(?:map|flatMap)$/.test(getMethodName(spread) ?? "") ? fanOutOfMap(spread, ctx) : null;
         })
       : [fanOutOf(node, ctx)];
-  return all.filter((fan) => fan !== null);
+  return all.flatMap((fan) => (fan ? [fan, ...(fan.around ?? []).map((collection) => ({ collection, each: fan.each }))] : []));
 };
 
 const fanOutOfMap = (map: AstNode, ctx: FileView): FanOut | null => {
@@ -585,7 +594,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const call = unwrapChain(raw);
       if (call?.type !== "CallExpression") return false;
       const fan = fanOutOf(call, view);
-      if (!fan) return settles(call, module) || onlyHoldsValues(call, isLocal, view);
+      if (!fan) return isNoteOfFailure(call) || settles(call, module) || onlyHoldsValues(call, isLocal, view);
       if (open.has(fan.each.body)) return false;
       open.add(fan.each.body);
       const local = !producesWork(fan.each, isLocal, view);

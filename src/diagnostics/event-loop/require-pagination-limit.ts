@@ -2,7 +2,7 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { constInitializer, destructuredMember } from "../../core/scope.ts";
-import { isBoundedWhere, keyName, resolveFilter, unwrapValue } from "../../core/query-filter.ts";
+import { isBoundedWhere, isOwnersWindow, keyName, resolveFilter, unwrapValue } from "../../core/query-filter.ts";
 import { DB_RECEIVER_HINTS } from "../../core/signals.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
@@ -69,6 +69,19 @@ const isOwnStaticMethod = (call: AstNode, ctx: DiagnosticContext): boolean => {
   return kind === "class" || (kind === "import" && /^[A-Z]\w*(?:Repository|Repo|Service|Dao|DAO)$/.test(object.name));
 };
 
+/** Tables whose rows are written by the developers, or come from a standard: as long as the code says. */
+const DEVELOPERS_TABLE_RE = /(?:^|\.)(?:feature|featureFlag|permission|country|countrie|currency|currencie|language|locale|timezone)s?$/i;
+
+/** `distinct: ["email"]` with `email: { in: emails }`: one row at most for each that was listed. */
+const isOnePerListed = (options: AstNode, where: AstNode | undefined, ctx: DiagnosticContext): boolean => {
+  const distinct = getObjectProperty(options, "distinct")?.value as AstNode | undefined;
+  const columns = distinct?.type === "ArrayExpression" ? (distinct.elements as AstNode[]) : distinct ? [distinct] : [];
+  const filter = resolveFilter(where, ctx);
+  if (columns.length !== 1 || typeof columns[0]?.value !== "string" || filter?.type !== "ObjectExpression") return false;
+  const listed = getObjectProperty(filter, columns[0].value)?.value as AstNode | undefined;
+  return listed?.type === "ObjectExpression" && getObjectProperty(listed, "in") !== null;
+};
+
 /** What each `return` of a function gives back, or null when one gives nothing. */
 const returnedBy = (fn: AstNode): AstNode[] | null => {
   if (fn.body?.type !== "BlockStatement") return fn.body ? [fn.body as AstNode] : null;
@@ -101,7 +114,7 @@ export const requirePaginationLimit = defineDiagnostic({
       if (unwrapValue(result).type === "ArrayExpression") return returned.length > 1 && (unwrapValue(result).elements as unknown[]).length === 0;
       const whole = resolveFilter(result, found.module);
       const part = taken && whole ? (whole.type === "ObjectExpression" ? (getObjectProperty(whole, taken.key)?.value as AstNode | undefined) : null) : result;
-      return isBoundedWhere(part, result, getReceiverName(node) ?? "", found.module);
+      return isBoundedWhere(part, result, getReceiverName(node) ?? "", found.module) || isOwnersWindow(part, found.module);
     });
   },
   create: (ctx) => ({
@@ -118,7 +131,9 @@ export const requirePaginationLimit = defineDiagnostic({
       // A `take`/`limit` anywhere in the options means it is already bounded.
       if (findDescendant(arg0, isBoundProp) !== null) return;
       if (isOwnMethod(arg0) || isOwnStaticMethod(node, ctx)) return;
-      if (isBoundedWhere(getObjectProperty(arg0, "where")?.value as AstNode | undefined, node, receiver, ctx)) return;
+      const where = getObjectProperty(arg0, "where")?.value as AstNode | undefined;
+      if (DEVELOPERS_TABLE_RE.test(receiver) || isOnePerListed(arg0, where, ctx)) return;
+      if (isBoundedWhere(where, node, receiver, ctx) || isOwnersWindow(where, ctx)) return;
 
       ctx.report(
         node,

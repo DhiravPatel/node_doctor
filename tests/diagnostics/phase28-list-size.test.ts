@@ -12,7 +12,7 @@ describe("a list that can be long", () => {
     expectFires(RULE, over("names", "const names = ctx.request.input('names');"));
     expectFires(RULE, over("parts", "const parts = String(req.query.names || '').split(',').map((s) => s.trim());", "req"));
     expectFires(RULE, over("input.names", "", "{ input }"));
-    expectFires(RULE, over("dto.steps", "", "dto: UpdateFlowDto"));
+    expectFires(RULE, over("dto.names", "", "dto: UpdateFlowDto"));
     expectFires(RULE, over("names", "const { names } = schema.parse(req.body);", "req"));
   });
   it("is what a query without a limit returned", () => {

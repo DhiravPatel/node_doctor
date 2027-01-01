@@ -143,7 +143,7 @@ describe("high-cyclomatic-complexity", () => {
 // ---------------------------------------------------------------------------
 
 describe("no-circular-imports", () => {
-  test("flags both files in a two-module import cycle, and leaves an acyclic import alone", async () => {
+  test("flags a two-module import cycle once, and leaves an acyclic import alone", async () => {
     const dir = await mkdtemp(join(tmpdir(), "nd-cycle-"));
     try {
       await writeFile(join(dir, "a.ts"), `import { b } from "./b.ts"; export const a = () => b();`);
@@ -152,7 +152,7 @@ describe("no-circular-imports", () => {
       const report = await scanProject({ rootDirectory: dir });
       const cyc = report.findings.filter((f) => f.diagnostic === "no-circular-imports");
       const files = new Set(cyc.map((f) => f.normalizedFilePath));
-      assert.deepEqual([...files].sort(), ["a.ts", "b.ts"], "only the two files in the cycle are flagged");
+      assert.deepEqual([...files].sort(), ["a.ts"], "one of the two files in the cycle is flagged");
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

@@ -716,7 +716,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     (
       await fg(["**/*.{json,yml,yaml,toml,html,ejs,hbs,pug,vue,svelte,astro,graphql,gql,sh,mdx}", "**/{Procfile,Makefile,Dockerfile}"], {
         cwd: rootDirectory,
-        ignore: [...BUILTIN_IGNORES, "**/package-lock.json", "**/pnpm-lock.yaml"],
+        // Notes an assistant keeps about the code name every function in it.
+        ignore: [...BUILTIN_IGNORES, "**/.claude/**", "**/package-lock.json", "**/pnpm-lock.yaml"],
         absolute: true,
         dot: true,
         followSymbolicLinks: false,
