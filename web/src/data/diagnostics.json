@@ -563,7 +563,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Use `CREATE INDEX CONCURRENTLY` for an index on a table that already holds data. A plain `CREATE INDEX` blocks every write to the table until the build finishes — measured at 3,093 ms against 21 ms on a 600,000-row table. `CONCURRENTLY` cannot run inside a transaction block, so with Prisma it needs its own migration file, and it can leave an INVALID index behind if it fails, which is dropped and retried."
+      "recommendation": "Use `CREATE INDEX CONCURRENTLY` for an index on a table that already holds data. A plain `CREATE INDEX` blocks every write to the table until the build finishes — measured at 3,093 ms against 21 ms on a 600,000-row table. `CONCURRENTLY` cannot run inside a transaction block, so with Prisma it needs its own migration file, and a migrator that always opens a transaction (Drizzle) has to be bypassed for it, and it can leave an INVALID index behind if it fails, which is dropped and retried."
     },
     {
       "id": "migration-missing-index-on-foreign-key",

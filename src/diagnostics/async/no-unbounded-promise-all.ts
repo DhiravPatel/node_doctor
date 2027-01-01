@@ -1,12 +1,12 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { findEnclosingFunction, getCalleeName, getMethodName, isFunctionLike, looksCallerControlled, unwrapChain } from "../../core/ast.ts";
 import { declarationOf, isClosedType } from "../../core/closed-type.ts";
 import { isTransactionHandle } from "../../core/db-receiver.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
 import { rootOf } from "../../core/query-calls.ts";
 import { isLocalCall } from "../../core/local-work.ts";
-import { constInitializer } from "../../core/scope.ts";
+import { constInitializer, fixedNumber } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -37,6 +37,15 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * function that only builds a string opens nothing (`refute`, `core/local-work.ts`). So
  * is a list imported from a constants file: five interval names are five, wherever they
  * are written down. A list typed `EventName[]`, a union or enum, holds each name once.
+ *
+ * Prisma gathers `findUnique` calls made at the same moment into one query, so a mapper
+ * that does only that opens one operation. The credentials, calendars or webhooks one
+ * person connected by hand are a few, unless the list came with the request or is
+ * everybody's (`findAll()`).
+ *
+ * A list checked first is as long as the check allows, up to a hundred:
+ *
+ * ✅ if (ids.length > 50) return res.status(400).end(); await Promise.all(ids.map(remove));
  *
  * Queries on the connection of one transaction run one after another, so a stored list of
  * them opens nothing at once and is not reported.
@@ -171,6 +180,113 @@ const madeWithLength = (node: AstNode): AstNode | null => {
   return (length?.value as AstNode | undefined) ?? null;
 };
 
+/** As many at once as a hand-written list would hold. */
+const MOST_AT_ONCE = 100;
+
+/** `ids`, `req.body.ids`: the same value wherever it is written, or null for anything computed. */
+const pathOf = (raw: AstNode | null | undefined, ctx: FileView): { root: ReturnType<FileView["scope"]["resolveIdentifier"]>; path: string } | null => {
+  const node = unwrapChain(raw);
+  if (node?.type === "Identifier") {
+    const root = ctx.scope.resolveIdentifier(node);
+    return root ? { root, path: "" } : null;
+  }
+  if (node?.type !== "MemberExpression" || node.computed) return null;
+  const on = pathOf(node.object as AstNode, ctx);
+  return on && { root: on.root, path: `${on.path}.${node.property.name}` };
+};
+
+/** Does this test, when it is `holds`, prove the list has at most a hundred elements? */
+const provesShort = (raw: AstNode, list: NonNullable<ReturnType<typeof pathOf>>, holds: boolean, ctx: FileView): boolean => {
+  const test = unwrapChain(raw)!;
+  if (test.type === "UnaryExpression" && test.operator === "!") return provesShort(test.argument as AstNode, list, !holds, ctx);
+  // `a || b` being false makes both false; `a && b` being true makes both true.
+  if (test.type === "LogicalExpression" && test.operator === (holds ? "&&" : "||")) return provesShort(test.left, list, holds, ctx) || provesShort(test.right, list, holds, ctx);
+  if (test.type !== "BinaryExpression") return false;
+  const isLength = (n: AstNode): boolean => {
+    const at = pathOf(n, ctx);
+    return at !== null && at.root === list.root && at.path === `${list.path}.length`;
+  };
+  const sides: [AstNode, AstNode, string][] = [
+    [test.left, test.right, test.operator],
+    [test.right, test.left, ({ "<": ">", "<=": ">=", ">": "<", ">=": "<=" } as Record<string, string>)[test.operator] ?? test.operator],
+  ];
+  return sides.some(([length, limit, operator]) => {
+    if (!isLength(length) || !(holds ? ["<", "<=", "===", "=="] : [">", ">=", "!==", "!="]).includes(operator)) return false;
+    const most = fixedNumber(limit, ctx.scope);
+    return most !== null && most <= MOST_AT_ONCE;
+  });
+};
+
+const alwaysLeaves = (branch: AstNode): boolean => {
+  const last = branch.type === "BlockStatement" ? (branch.body as AstNode[]).at(-1) : branch;
+  return last?.type === "ReturnStatement" || last?.type === "ThrowStatement" || last?.type === "ContinueStatement";
+};
+
+/** `if (ids.length > 50) return …;` above, or `if (ids.length <= 50) { … }` around: checked before it is used. */
+const isCheckedShort = (collection: AstNode, ctx: FileView): boolean => {
+  const list = pathOf(collection, ctx);
+  if (!list) return false;
+  const isChangedBetween = (from: number, to: number): boolean =>
+    findDescendant(ctx.program, (n) => {
+      if (n.start < from || n.end > to) return false;
+      if (n.type === "AssignmentExpression") {
+        const at = pathOf(n.left as AstNode, ctx);
+        return at !== null && at.root === list.root && (list.path === at.path || list.path.startsWith(`${at.path}.`));
+      }
+      if (n.type !== "CallExpression" || !GROWING_METHODS.has(getMethodName(n) ?? "")) return false;
+      const at = pathOf(unwrapChain(n.callee as AstNode)?.object as AstNode, ctx);
+      return at !== null && at.root === list.root && at.path === list.path;
+    }) !== null;
+  for (let n: AstNode = collection, up = n.parent as AstNode | null | undefined; up; n = up, up = up.parent as AstNode | null | undefined) {
+    if (up.type === "IfStatement" || up.type === "ConditionalExpression") {
+      const holds = up.consequent === n;
+      if ((holds || up.alternate === n) && provesShort(up.test as AstNode, list, holds, ctx) && !isChangedBetween(up.test.end, collection.start)) return true;
+    }
+    // A function run later may see another value, unless nothing can write one.
+    if (isFunctionLike(n) && list.root!.kind !== "const") return false;
+    if (up.type !== "BlockStatement" && up.type !== "Program") continue;
+    const checks = (up.body as AstNode[]).filter((s) => s.end <= n.start && s.type === "IfStatement" && alwaysLeaves(s.consequent as AstNode));
+    if (checks.some((s) => provesShort(s.test as AstNode, list, false, ctx) && !isChangedBetween(s.end, collection.start))) return true;
+  }
+  return false;
+};
+
+/** Things somebody connects or configures one at a time. */
+const SET_UP_BY_HAND_RE = /(?:^|[a-z_])(?:credential|calendar|web_?hook|provider|plugin|adapter|extension|mcp_?server)s$/i;
+
+/** `user.credentials`, `calendarCredentials.map(…)`: the few somebody set up, not a table of them. */
+const isSetUpByHand = (raw: AstNode, ctx: DiagnosticContext): boolean => {
+  const list = unwrapChain(raw);
+  const name = list?.type === "Identifier" ? list.name : list?.type === "MemberExpression" && !list.computed ? String(list.property.name) : "";
+  // `usersWithCredentials` are users.
+  if (!SET_UP_BY_HAND_RE.test(name) || /(?:With|By|For|Of)[A-Z]/.test(name) || looksCallerControlled(list!, ctx.taintedBindings)) return false;
+  const root = rootOf(list);
+  const made = root?.type === "Identifier" ? ctx.scope.resolveIdentifier(root)?.initNode : null;
+  // `const webhooks = await Webhook.findAll()`: everybody's.
+  const query = made && findDescendant(made, (n) => n.type === "CallExpression" && /^(?:find|findAll|findMany|all|select|query|execute|aggregate|scan)$/.test(getMethodName(n) ?? ""));
+  return !query;
+};
+
+/** `prisma.team.findUnique({ where: { id } })` as the first and only thing each element waits for. */
+const isGatheredByPrisma = (mapper: AstNode, isLocal: IsLocal): boolean => {
+  const started = startedWork(mapper.body as AstNode, isLocal);
+  return started.length === 1 && /^findUnique(?:OrThrow)?$/.test(getMethodName(started[0]!) ?? "") && /(?:^|\.)\w*prisma\w*\./i.test(getCalleeName(started[0]!) ?? "");
+};
+
+/** `removeQuietly([report, log])`: a private function's parameter that every caller writes out. */
+const isWrittenByCallers = (id: AstNode, ctx: FileView, hops: number): boolean => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  const fn = binding?.kind === "param" ? findEnclosingFunction(binding.declNode) : null;
+  const at = ((fn?.params as AstNode[] | undefined) ?? []).indexOf(binding?.declNode as AstNode);
+  const name = fn?.id ?? (fn?.parent?.type === "VariableDeclarator" ? fn.parent.id : null);
+  const own = name?.type === "Identifier" ? ctx.scope.resolveIdentifier(name) : null;
+  if (at === -1 || !own || own.kind === "param" || growsLater(id, ctx)) return false;
+  const uses = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === own.name && n !== name && ctx.scope.resolveIdentifier(n) === own);
+  // Exported, stored or handed on, it has callers nobody can see here.
+  if (/^Export/.test(((fn!.id ? fn!.parent : fn!.parent?.parent?.parent) as AstNode | undefined)?.type ?? "Export")) return false;
+  return uses.length > 0 && uses.every((n) => n.parent?.type === "CallExpression" && n.parent.callee === n && isBoundedCollection(n.parent.arguments[at], ctx, hops - 1));
+};
+
 /** Is the collection's size fixed by the code rather than by the data? */
 const isBoundedCollection = (raw: AstNode | null | undefined, ctx: FileView, hops: number): boolean => {
   const node = unwrapChain(raw);
@@ -185,7 +301,7 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: FileView, hop
   if (length) return isFixedCount(length, ctx, hops);
   if (node.type === "ArrayExpression") return !(node.elements as Array<AstNode | null>).some((e) => e?.type === "SpreadElement");
   if (node.type === "Identifier") {
-    if (BATCH_NAME_RE.test(node.name)) return true;
+    if (BATCH_NAME_RE.test(node.name) || (hops > 0 && isWrittenByCallers(node, ctx, hops))) return true;
     const init = hops > 0 ? heldValue(node, ctx) : null;
     return init !== null && isBoundedCollection(init, ctx, hops - 1) && !growsLater(node, ctx);
   }
@@ -403,7 +519,7 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       if (!mapCallee || mapCallee.type !== "MemberExpression") return;
       const collection = mapCallee.object as AstNode;
       // A literal array, a capped slice or one batch of a chunked list is known-small.
-      if (collection.type === "ArrayExpression" || isBoundedCollection(collection, ctx, 2)) return;
+      if (collection.type === "ArrayExpression" || isBoundedCollection(collection, ctx, 2) || isCheckedShort(collection, ctx) || isSetUpByHand(collection, ctx)) return;
 
       const mapper = mapperOf(arg0, ctx);
       if (!mapper) return;
@@ -411,9 +527,8 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       const isLocal: IsLocal = (call) => isLocalCall(call) || (unwrapChain(call)?.type === "CallExpression" && onlyHoldsValues(unwrapChain(call)!, isLocal, ctx));
       if (!producesWork(mapper, isLocal, ctx)) return;
 
-      if (usesConcurrencyLimiter(mapper)) return;
-      const isStored = unwrapChain((node.arguments as AstNode[])[0]) !== arg0;
-      if ((isStored || mapper !== arg0.arguments[0]) && runsInTransaction(mapper, isLocal, ctx)) return;
+      if (usesConcurrencyLimiter(mapper) || isGatheredByPrisma(mapper, isLocal)) return;
+      if (runsInTransaction(mapper, isLocal, ctx)) return;
 
       ctx.report(
         node,

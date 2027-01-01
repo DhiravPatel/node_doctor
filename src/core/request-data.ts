@@ -98,6 +98,15 @@ const touches = (a: Path, b: Path): boolean => {
   return true;
 };
 
+/** Are these the same variable or field, with nothing written to it after `since`? */
+export const isSameValue = (a: AstNode, b: AstNode, since: number, ctx: RequestDataContext, writesTo: WritesTo): boolean => {
+  const [x, y] = [memberPath(a), memberPath(b)];
+  const root = x.root.type === "Identifier" ? ctx.scope.resolveIdentifier(x.root) : null;
+  if (!root || y.root.type !== "Identifier" || ctx.scope.resolveIdentifier(y.root) !== root) return false;
+  if (x.path.length !== y.path.length || x.path.some((name, i) => name === null || name !== y.path[i])) return false;
+  return x.path.length === 0 || !writesTo(root, ctx).some((w) => w.start > since && touches(writePath(w), x.path));
+};
+
 /** `req`, `request`, `ctx`, or `ctx.request`. */
 const isRequestObject = (raw: AstNode | null | undefined, ctx: RequestDataContext): boolean => {
   const n = unwrapChain(raw);
@@ -561,6 +570,47 @@ const flagFacts = (flag: AstNode, wanted: AstNode | null, ctx: RequestDataContex
   return facts ?? NOTHING;
 };
 
+/** The variables whose fields a test has read by the time it came out this way, or either way for null. */
+const readBy = (raw: AstNode | null | undefined, holds: boolean | null): AstNode[] => {
+  const n = unwrap(raw);
+  if (!n) return [];
+  if (n.type === "UnaryExpression" && n.operator === "!") return readBy(n.argument, holds === null ? null : !holds);
+  if (n.type === "LogicalExpression") {
+    // Only `a && b` that held, or `a || b` that did not, is sure to have come to `b`.
+    const both = holds !== null && (n.operator === "&&" ? holds : n.operator === "||" && !holds);
+    return both ? [...readBy(n.left, holds), ...readBy(n.right, holds)] : readBy(n.left, null);
+  }
+  if (n.type === "BinaryExpression") return [...readBy(n.left, null), ...readBy(n.right, null)];
+  if (n.type !== "MemberExpression" || n.optional) return [];
+  const on = unwrap(n.object);
+  return on?.type === "Identifier" ? [on] : readBy(on, null);
+};
+
+/**
+ * `let order; if (data.id > 0) { order = find(data.id); } … if (order.rows.length > 0)`:
+ * reading `order.rows` throws unless the write ran, and with it the test around the write.
+ */
+const filledFacts = (id: AstNode, ctx: RequestDataContext, writesTo: WritesTo): Facts => {
+  const binding = ctx.scope.resolveIdentifier(id);
+  if (binding?.kind !== "let" && binding?.kind !== "var") return NOTHING;
+  const known = filled.get(binding);
+  if (known) return known;
+  filled.set(binding, NOTHING); // while judging it: `if (x.more) x = next(x);` leads back here
+  let facts: Facts | null = null;
+  for (const w of writesTo(binding, ctx)) {
+    if (w.type === "Literal" && w.value === null) continue;
+    if (writePath(w).length > 0) continue; // `order.x = 1` throws just the same
+    const here = new Map([...heldAt(w, ctx, writesTo)].filter(([text]) => {
+      const root = ctx.scope.getBinding(text.split(".")[0]!, w);
+      return root && !writesTo(root, ctx).some((later) => later.start > w.start);
+    }));
+    facts = facts ? both(facts, here) : here;
+  }
+  filled.set(binding, facts ?? NOTHING);
+  return facts ?? NOTHING;
+};
+const filled = new WeakMap<Binding, Facts>();
+
 const THROWS_RE = /^(?:assert|validate|ensure)/i;
 
 /** What a passed test settles. */
@@ -569,7 +619,8 @@ const factsBehind = (g: Guard, ctx: RequestDataContext, writesTo: WritesTo): Fac
     const fn = functionInFile(g.test, ctx);
     if (fn ? findDescendant(fn.body, (x) => x.type === "ThrowStatement", isFunctionLike) === null : !THROWS_RE.test(getMethodName(g.test) ?? "")) return NOTHING;
   }
-  const facts = factsOf(g.test, g.holds, ctx, writesTo);
+  let facts = factsOf(g.test, g.holds, ctx, writesTo);
+  if (!g.only && !g.bare) for (const id of readBy(g.test, g.holds)) facts = either(facts, filledFacts(id, ctx, writesTo));
   if (!g.only || facts.size === 0) return facts;
   const text = textOf(g.only, ctx);
   const covers = facts.get(text);

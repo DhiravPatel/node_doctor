@@ -53,6 +53,8 @@ const PRIMARY_KEYS = new Set(["id", "uuid", "uid"]);
 const UNIQUE_KEYS = new Set([...PRIMARY_KEYS, "slug"]);
 /** `user.email` names one account; `attendee.email` recurs in every booking that person made. */
 const PERSON_KEYS = new Set(["email", "username"]);
+/** `team` by `slug` names one team; `eventType` by `slug` is everybody's "30min". */
+const GROUP_MODEL_RE = /(?:team|organi[sz]ation|org|workspace|tenant|company)s?$/i;
 const PERSON_MODEL_RE = /(?:user|account|customer|admin|employee)s?$/i;
 
 /** The operators of `{ in: ids }`; a relation filter (`{ teamId }`) has none of them. */
@@ -69,7 +71,7 @@ const selectsByUniqueKey = (where: AstNode, model: string): boolean =>
     if (name === null || !(UNIQUE_KEYS.has(name) || (PERSON_KEYS.has(name) && PERSON_MODEL_RE.test(model)))) return false;
     const value = unwrap(p.value as AstNode);
     // An operator object bounds the rows only when it is a list of keys.
-    return value.type === "ObjectExpression" ? hasOperator(value, ["in", "equals"]) : PRIMARY_KEYS.has(name);
+    return value.type === "ObjectExpression" ? hasOperator(value, ["in", "equals"]) : PRIMARY_KEYS.has(name) || (name === "slug" && GROUP_MODEL_RE.test(model) && isScalarValue(value));
   });
 
 /** `userId`, `bookingUid`, `org_id` — a scalar foreign-key column name. */
@@ -126,10 +128,17 @@ const scopedToOneOwner = (where: AstNode, model: string): boolean =>
     // `every` and `none` also match rows with no relation at all.
     if (hasOperator(value, ["every", "none", "isNot", "not"])) return false;
     const some = getObjectProperty(value, "some")?.value as AstNode | undefined;
-    if (some?.type === "ObjectExpression") return selectsOneRow(some) || hasOwnerKey(some);
+    if (some?.type === "ObjectExpression") return selectsOneRow(some) || hasOwnerKey(some) || namesOneMember(some);
     const is = getObjectProperty(value, "is")?.value as AstNode | undefined;
     return selectsOneRow(is?.type === "ObjectExpression" ? is : value, name);
   });
+
+/** `assignedUsers: { some: { member: { userId } } }`: one membership of one person. */
+const namesOneMember = (some: AstNode): boolean => {
+  const member = getObjectProperty(some, "member")?.value as AstNode | undefined;
+  const userId = member?.type === "ObjectExpression" ? getObjectProperty(member, "userId") : null;
+  return !!userId && isScalarValue(userId.value as AstNode);
+};
 
 /** `[orgId, teamId]`, `[teamId, ...(orgId ? [orgId] : [])]`: a list whose longest form is written out. */
 const isWrittenOutList = (raw: AstNode | null | undefined): boolean => {
@@ -234,14 +243,32 @@ const isBoundedByAdding = (statements: AstNode[], name: string, model: string): 
   return statements.some((s) => s.type === "IfStatement" && !!s.alternate && isBoundedByAdding(inside(s.consequent), name, model) && isBoundedByAdding(inside(s.alternate), name, model));
 };
 
+/**
+ * `let where; if (byId) where = { id }; else where = { userId };`: bounded when the last step
+ * to set it, before the query, sets a bounded filter whichever way it goes.
+ */
+const isBoundedByAssigning = (statements: AstNode[], name: string, model: string): boolean => {
+  const sets = (s: AstNode): boolean =>
+    findDescendant(s, (n) => n.type === "AssignmentExpression" && n.left.type === "Identifier" && n.left.name === name) !== null;
+  const last = statements.filter(sets).at(-1);
+  if (!last) return false;
+  const inside = (s: AstNode): AstNode[] => (s.type === "BlockStatement" ? (s.body as AstNode[]) : [s]);
+  if (last.type === "IfStatement") return !!last.alternate && isBoundedByAssigning(inside(last.consequent), name, model) && isBoundedByAssigning(inside(last.alternate), name, model);
+  const set = last.type === "ExpressionStatement" ? unwrap(last.expression as AstNode) : null;
+  return set?.type === "AssignmentExpression" && set.operator === "=" && set.left.name === name && isBoundedFilter(unwrap(set.right as AstNode), model);
+};
+
 /** Is the filter bounded, written out or put together in steps before the query? */
 const isBoundedWhere = (raw: AstNode | null | undefined, query: AstNode, model: string, ctx: Pick<DiagnosticContext, "scope">): boolean => {
-  if (isBoundedFilter(resolveFilter(raw, ctx), model)) return true;
+  const filter = resolveFilter(raw, ctx);
+  if (isBoundedFilter(filter, model)) return true;
+  // `byProfile ? { id: { in: ids } } : { username: { in: names } }`
+  if (filter?.type === "ConditionalExpression") return isBoundedWhere(filter.consequent, query, model, ctx) && isBoundedWhere(filter.alternate, query, model, ctx);
   const id = raw && unwrap(raw);
   const declared = id?.type === "Identifier" ? ctx.scope.resolveIdentifier(id)?.declNode.parent?.parent : null;
   if (declared?.type !== "VariableDeclaration" || declared.parent?.type !== "BlockStatement") return false;
   const steps = (declared.parent.body as AstNode[]).filter((s) => s.start > declared.start && s.end < query.start);
-  return isBoundedByAdding(steps, id!.name, model);
+  return isBoundedByAdding(steps, id!.name, model) || isBoundedByAssigning(steps, id!.name, model);
 };
 
 /** What each `return` of a function gives back, or null when one gives nothing. */
@@ -272,6 +299,8 @@ export const requirePaginationLimit = defineDiagnostic({
     const returned = found && returnedBy(found.fn);
     if (!returned) return false;
     return returned.every((result) => {
+      // `return []` for "nobody": not a filter, so the caller has answered before it queries.
+      if (unwrap(result).type === "ArrayExpression") return returned.length > 1 && (unwrap(result).elements as unknown[]).length === 0;
       const whole = resolveFilter(result, found.module);
       const part = taken && whole ? (whole.type === "ObjectExpression" ? (getObjectProperty(whole, taken.key)?.value as AstNode | undefined) : null) : result;
       return isBoundedWhere(part, result, getReceiverName(node) ?? "", found.module);

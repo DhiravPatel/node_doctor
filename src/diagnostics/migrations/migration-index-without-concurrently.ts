@@ -47,6 +47,8 @@ import {
  *     the keyword itself used elsewhere. No evidence, no finding, which matches
  *     this module's stated bias toward silence.
  *
+ * One finding per table in a file: the edit is the same for each index on it.
+ *
  * And the usual one: a `down`/rollback region is excluded, because dropping and
  * rebuilding an index there is the point of a rollback.
  */
@@ -65,7 +67,7 @@ export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
   files: MIGRATION_FILE_GLOBS,
   maxBytes: 512 * 1024,
   recommendation:
-    "Use `CREATE INDEX CONCURRENTLY` for an index on a table that already holds data. A plain `CREATE INDEX` blocks every write to the table until the build finishes — measured at 3,093 ms against 21 ms on a 600,000-row table. `CONCURRENTLY` cannot run inside a transaction block, so with Prisma it needs its own migration file, and it can leave an INVALID index behind if it fails, which is dropped and retried.",
+    "Use `CREATE INDEX CONCURRENTLY` for an index on a table that already holds data. A plain `CREATE INDEX` blocks every write to the table until the build finishes — measured at 3,093 ms against 21 ms on a 600,000-row table. `CONCURRENTLY` cannot run inside a transaction block, so with Prisma it needs its own migration file, and a migrator that always opens a transaction (Drizzle) has to be bypassed for it, and it can leave an INVALID index behind if it fails, which is dropped and retried.",
   scan: (ctx) => {
     const file = analyzeMigration(ctx.normalizedFilePath, ctx.content);
     if (!file) return;
@@ -76,6 +78,9 @@ export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
 
     /** Tables this migration creates — their indexes lock nothing. */
     const createdTables = createdTablesIn(file);
+
+    /** One index holds the lock already: a second finding would ask for the same edit. */
+    const reported = new Set<string>();
 
     for (const unit of file.units) {
       for (const stmt of splitStatements(unit.text)) {
@@ -90,7 +95,8 @@ export const migrationIndexWithoutConcurrently = defineTextDiagnostic({
 
         const table = normalizeIdentifier(match[2] ?? "");
         // A table born in this migration has no rows and no readers.
-        if (table === "" || createdTables.has(table)) continue;
+        if (table === "" || createdTables.has(table) || reported.has(table)) continue;
+        reported.add(table);
 
         const at = positionOf(file.lineStarts, abs(match.index));
         ctx.report({

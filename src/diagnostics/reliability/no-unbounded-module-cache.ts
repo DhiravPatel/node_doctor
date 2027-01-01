@@ -116,7 +116,7 @@ const isSmallKey = (key: AstNode | null | undefined, scope: ScopeResolver, depth
 
 /** Things there are more of the longer an app is used. */
 const GROWS_WITH_USE_RE =
-  /(?:^|_)(?:users?|uid|customers?|sessions?|tokens?|emails?|phone|mobile|ip|orders?|req|request|sockets?|conn|connection|messages?|jobs?|url|uri|query|search|visitor|guest|accounts?|members?|contacts?|leads?|uuid|nonce|devices?|clients?|invoice|payment|transaction|cart|chat|thread|products?|items?|posts?|articles?|sku|hash)(?=_|$)/;
+  /(?:^|_)(?:users?|uid|customers?|sessions?|tokens?(?!_id)|emails?|phone|mobile|ip|orders?|req|request|sockets?|conn|connection|messages?|jobs?|url|uri|query|search|visitor|guest|accounts?|members?|contacts?|leads?|uuid|nonce|devices?|clients?|invoice|payment|transaction|cart|chat|thread|products?|items?|posts?|articles?|sku|hash)(?=_|$)/;
 /** Names that do not say what they hold. */
 const SAYS_NOTHING_RE = /^(?:\w|_?(?:key|id|name|value|text|str|input|data|slug|path)|(?:cache|map|lookup|unique)_?key)$/i;
 

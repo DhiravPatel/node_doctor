@@ -644,7 +644,9 @@ const selectDiagnostics = (
     if (tags.some((t) => allIgnoredTags.has(t))) continue;
 
     diagnostics.push(diagnostic);
-    effectiveSeverity.set(diagnostic.id, setting === "warn" ? "warn" : "error");
+    // Only what the project chose. A severity set for every rule would silence a rule's own
+    // say on one finding ("this one is only a warning"), which `report` lets it have.
+    if (explicitlyConfigured) effectiveSeverity.set(diagnostic.id, setting === "warn" ? "warn" : "error");
   }
   return { diagnostics, effectiveSeverity };
 };
@@ -660,6 +662,14 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     ? { diagnostics: [], effectiveSeverity: new Map<string, Severity>() }
     : selectDiagnostics(project.capabilities, config, ignoredTags, options.typeSource !== undefined);
   options.onDiagnosticsSelected?.(diagnostics.map((d) => d.id));
+
+  // A crashed rule reports nothing, which looks exactly like a clean file. Whoever runs the
+  // scan has to hear of it, asked for or not.
+  const crashed = new Set<string>();
+  const onRuleError = (ruleId: string, err: unknown): void => {
+    crashed.add(ruleId);
+    options.onRuleError?.(ruleId, err);
+  };
 
   const fileDiagnostics = diagnostics.filter((r) => (r.scope ?? "file") === "file");
   const projectDiagnostics = diagnostics.filter((r) => r.scope === "project");
@@ -800,6 +810,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       };
     }
 
+    let failed = false;
     const result = analyzeFile({
       filePath,
       normalizedFilePath,
@@ -810,7 +821,10 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       runScope: "file",
       context: module.context,
       typeSource: options.typeSource,
-      onRuleError: options.onRuleError,
+      onRuleError: (ruleId, err) => {
+        failed = true;
+        onRuleError(ruleId, err);
+      },
       respectInlineDisables: options.respectInlineDisables,
       // Cache hit but the project pass needs the AST: reuse diagnostic results, still parse.
       cachedPending: isHit ? (hit!.pending as PendingFinding[]) : undefined,
@@ -827,7 +841,8 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       totalLines: result.totalLines,
       parseFailureMessage: result.prepared.parseFailed ? (result.prepared.errors[0] ?? "parse error") : undefined,
       module,
-      cacheEntry: cacheEnabled
+      // Kept, the missing findings would stay missing without a word on the next run.
+      cacheEntry: cacheEnabled && !failed
         ? {
             hash,
             probe,
@@ -900,7 +915,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         runScope: "project",
         graph,
         typeSource: options.typeSource,
-        onRuleError: options.onRuleError,
+        onRuleError,
         respectInlineDisables: options.respectInlineDisables,
       });
       pending.push(...result.pending);
@@ -922,7 +937,7 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       );
       if (unchanged.size > 0) graph = graphOf([...unchanged].map(([filePath, text]) => prepareFile(filePath, normalizePath(rootDirectory, filePath), text).facts));
     }
-    const refuted = findRefuted(doubtful, refutable, graph ?? graphOf(), options.onRuleError);
+    const refuted = findRefuted(doubtful, refutable, graph ?? graphOf(), onRuleError);
     if (refuted.size > 0) {
       const kept = pending.filter((p) => !refuted.has(p));
       pending.length = 0;
@@ -1037,6 +1052,10 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
       `not scanning ${left.length} git worktree(s) inside ${rootDirectory}: ${left.slice(0, 3).join(", ")}${left.length > 3 ? ", …" : ""}. ` +
         "Each one is a second copy of this code. Scan it by path.",
     );
+  }
+
+  if (crashed.size > 0) {
+    noticeOnce(`${crashed.size} check(s) crashed on part of ${rootDirectory} and reported nothing there: ${[...crashed].sort().join(", ")}. This is a bug in node-doctor; --verbose shows the error.`);
   }
 
   // Provenance (§104): the inputs that determine this output. The ruleset is

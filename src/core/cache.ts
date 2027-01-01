@@ -59,7 +59,8 @@ export const computeProbe = (
   capabilities: Set<string>,
 ): string => {
   const ruleSig = diagnostics
-    .map((r) => `${r.id}:${effectiveSeverity.get(r.id) ?? r.severity}`)
+    // Written in the config, a severity holds for every finding; by default a rule may lower one.
+    .map((r) => `${r.id}:${effectiveSeverity.get(r.id) ?? r.severity}${effectiveSeverity.has(r.id) ? "!" : ""}`)
     .sort()
     .join(",");
   const capSig = [...capabilities].sort().join(",");

@@ -11,6 +11,34 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: a second, untouched sample, and a crash that looked like a clean file
+
+300 findings nobody had read were drawn from the same 73 projects: 234 of them (78%) were
+right and worth acting on. SQL injection, the largest group, was right in 82 of 86;
+`no-unbounded-promise-all` was the weakest, at 12 of 39. The causes that repeat were
+fixed, each with a silent and a firing test in `tests/diagnostics/phase27-audit.test.ts`. About 140 findings
+went away, every one of them checked, and 2 new ones appeared.
+
+- **A check that crashes is announced.** It used to report nothing and say so only with
+  `--verbose`, and with `--cache` the file was remembered as clean. Now one line on stderr
+  names it, in every kind of scan, and its files are checked again next time.
+- **A rule's own "only a warning" counts in project scans.** The default severity replaced
+  it there, so findings meant as warnings were shown as errors. A severity written in the
+  config still wins.
+- `no-sync-io-reachable-from-handler` weighs a single `existsSync`, `unlinkSync` and the
+  like as `no-sync-io-in-request-path` does: one warning per function, none beside a
+  heavier call, an error in a loop.
+- `no-unbounded-promise-all` reads the length check before the list is used
+  (`if (ids.length > 50) return …`), and knows Prisma's gathered `findUnique`, queries of
+  one transaction, translation catalogues, private helpers only given written-out lists,
+  and the credentials, calendars and webhooks one person set up.
+- `no-query-in-loop` recognises lists filled by hand or written out by a helper, and an
+  answer kept after the first pass. It now reports a `delete` per element of a transaction.
+- `require-pagination-limit` reads a filter chosen between two, and one member's rows.
+- SQL injection: `LIMIT start,size` with the size read from a field, and a check carried by
+  a variable that is only filled behind it.
+- `migration-index-without-concurrently` is one finding per table in a file.
+
 ### Accuracy: a random sample checked by hand, and what it got wrong fixed
 
 750 findings were drawn at random from the reports on 73 real projects and read against

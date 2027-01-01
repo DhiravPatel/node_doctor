@@ -9,7 +9,7 @@
 import type { AstNode } from "./types.ts";
 import type { Binding } from "./scope.ts";
 import { getCalleeName, getMethodName, getPropertyValue, getReceiverName, isFunctionLike, hasInterpolation, looksCallerControlled, unwrapChain } from "./ast.ts";
-import { enclosingFunction, functionInFile, isRawRequestData, isSettledHere, isValidator, isWholeRequest, requestText, sourceOf, unwrap, type PassedValue, type RequestDataContext } from "./request-data.ts";
+import { enclosingFunction, functionInFile, isRawRequestData, isSameValue, isSettledHere, isValidator, isWholeRequest, requestText, sourceOf, unwrap, type PassedValue, type RequestDataContext } from "./request-data.ts";
 import { calleeSource } from "./import-source.ts";
 import { constInitializer } from "./scope.ts";
 import { childNodes, collectDescendants, walk } from "./walk.ts";
@@ -737,14 +737,13 @@ const inOrder = (n: AstNode): (string | AstNode)[] => {
  * statement is refused as a whole. In `LIMIT ${size} OFFSET ${start}` the text comes first.
  */
 const isPagedBy = (part: AstNode, joined: AstNode, ctx: RequestDataContext): boolean => {
-  if (part.type !== "Identifier") return false;
+  if (part.type !== "Identifier" && part.type !== "MemberExpression") return false;
   const pieces = inOrder(joined);
   const at = pieces.indexOf(part);
   const [before, start, comma] = pieces.slice(Math.max(0, at - 3), at);
   if (at < 3 || typeof before !== "string" || !/\blimit\s*$/i.test(before) || typeof comma !== "string" || comma.trim() !== ",") return false;
-  const size = ctx.scope.resolveIdentifier(part);
   const multiplies = (n: AstNode): boolean =>
-    n.type === "BinaryExpression" && n.operator === "*" && [n.left, n.right].some((x: AstNode) => x.type === "Identifier" && ctx.scope.resolveIdentifier(x) === size);
+    n.type === "BinaryExpression" && n.operator === "*" && [n.left, n.right].some((x: AstNode) => isSameValue(x, part, n.start, ctx, writesTo));
   const from = typeof start === "object" && start.type === "Identifier" ? ctx.scope.resolveIdentifier(start) : null;
   if (!from) return typeof start === "object" && multiplies(start);
   const writes = writesTo(from, ctx);

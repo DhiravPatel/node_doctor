@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import type { ModuleFacts } from "../../core/graph.ts";
+import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
 import {
   getCalleeName,
   getMethodName,
@@ -395,7 +395,18 @@ const unwrapType = (n: AstNode | null | undefined): AstNode | null | undefined =
     ? unwrapType(n.expression as AstNode)
     : n;
 
-/** A literal array or object, or a \`const\` bound to one that nothing grows. */
+/** `if (name) changes.push({ name });` beside the array itself: one push, one element. */
+const pushesOnce = (call: AstNode, list: AstNode): boolean => {
+  if (getMethodName(call) !== "push" || (call.arguments as AstNode[]).some((a) => a.type === "SpreadElement")) return false;
+  const block = list.parent?.parent?.parent as AstNode | null | undefined; // declarator, declaration, block
+  for (let n = call.parent as AstNode | null | undefined; n; n = n.parent as AstNode | null | undefined) {
+    if (n === block) return true;
+    if (isFunctionLike(n) || /^(?:For|While|DoWhile)/.test(n.type)) return false;
+  }
+  return false;
+};
+
+/** A literal array or object, or a `const` bound to one that nothing grows out of sight. */
 const isFixedLiteral = (raw: AstNode | null | undefined, ctx: DiagnosticContext, objects: boolean): boolean => {
   const n = unwrapType(raw);
   if (n?.type === "ArrayExpression") return !(n.elements as (AstNode | null)[]).some((e) => !e || e.type === "SpreadElement");
@@ -410,8 +421,21 @@ const isFixedLiteral = (raw: AstNode | null | undefined, ctx: DiagnosticContext,
       c.type === "CallExpression" &&
       ARRAY_GROWERS.has(getMethodName(c) ?? "") &&
       c.callee?.object?.type === "Identifier" &&
-      ctx.scope.resolveIdentifier(c.callee.object) === binding,
+      ctx.scope.resolveIdentifier(c.callee.object) === binding &&
+      !pushesOnce(c, binding!.declNode),
   ).length;
+};
+
+/** `for (const f of filtersFor(value))`, where every `return` of `filtersFor` writes its list out. */
+const walksShortAnswer = (loop: AstNode, module: ModuleFacts, graph: ProjectGraph): boolean => {
+  if (loop.type !== "ForOfStatement") return false;
+  const list = unwrapType(loop.right as AstNode);
+  const call = list?.type === "Identifier" ? unwrapType(constInitializer(module.scope.resolveIdentifier(list))) : list;
+  const fn = call?.type === "CallExpression" ? graph.resolveCall(call, module.filePath)?.fn : null;
+  if (!fn?.body || fn.async || fn.generator) return false;
+  const returned =
+    fn.body.type === "BlockStatement" ? collectDescendants(fn.body as AstNode, (n) => n.type === "ReturnStatement", isFunctionLike).map((r) => unwrapType(r.argument as AstNode | null)) : [unwrapType(fn.body as AstNode)];
+  return returned.length > 0 && returned.every((r) => r?.type === "ArrayExpression" && !(r.elements as (AstNode | null)[]).some((e) => e?.type === "SpreadElement"));
 };
 
 /** Shape 6: does this loop walk a list whose length the code fixes? */
@@ -578,8 +602,12 @@ const testsUnset = (test: AstNode, name: string): boolean => {
 const loadsOnce = (node: AstNode, innermost: AstNode, ctx: DiagnosticContext): boolean => {
   const loop = outermostLoop(innermost);
   const carried = carriedFromQuery(node, loop, ctx);
-  if (carried.length === 0 || queryInputs(node).some((e) => variesInLoop(e, loop, ctx, 3))) return false;
+  if (carried.length === 0) return false;
+  const varies = queryInputs(node).some((e) => variesInLoop(e, loop, ctx, 3));
   return carried.some(({ name, write }) => {
+    // A different question each time may still find nothing and be asked again. Something
+    // that is never empty ends it: `if (!byId) byId = new Map(await find(…))`.
+    if (varies && !(write.operator === "=" && /^(?:New|Array|Object)Expression$/.test(unwrapType(write.right)?.type ?? ""))) return false;
     if (write.operator === "??=" || write.operator === "||=") return within(node, write);
     for (let n = node.parent as AstNode | null | undefined; n && n !== loop; n = n.parent as AstNode | null | undefined) {
       if (n.type !== "IfStatement" || !within(node, n.consequent) || !testsUnset(n.test, name)) continue;
@@ -778,7 +806,8 @@ const isAwaited = (node: AstNode): boolean => {
 
 /** `tx.user.update(…)` in `db.$transaction(async (tx) => …)`. */
 const isTransactionQuery = (node: AstNode, file: LoopFile): boolean =>
-  QUERY_METHODS.has(getMethodName(node) ?? "") && isAwaited(node) && isTransactionHandle(rootOf(node.callee as AstNode), file.scope);
+  // `delete` is also what a `Map` has, but never a transaction that is waited for.
+  (QUERY_METHODS.has(getMethodName(node) ?? "") || getMethodName(node) === "delete") && isAwaited(node) && isTransactionHandle(rootOf(node.callee as AstNode), file.scope);
 
 /** `Contact.create({ name })`, `new Contact({ name }).save()`: one row, saved the way that runs the model's hooks. */
 const isModelInsert = (node: AstNode, file: LoopFile): boolean => {
@@ -930,6 +959,7 @@ export const noQueryInLoop = defineDiagnostic({
   refute: (node, { module, graph, settles }) => {
     const loop = enclosingLoopInSameFunction(node);
     if (!loop) return false;
+    if (walksShortAnswer(loop, module, graph)) return true;
     const proof = queryProofOf(graph, settles);
     const named = node.type === "TaggedTemplateExpression" || isQuery(node, module) || isTransactionQuery(node, module);
     const inserts = !named && isModelInsert(node, module);

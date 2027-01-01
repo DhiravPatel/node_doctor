@@ -1,6 +1,7 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import { isOnRequestPath } from "../../core/request-path.ts";
 import { SYNC_IO_METHODS } from "../../core/signals.ts";
+import { weighSyncCalls } from "../../core/sync-io.ts";
 
 /**
  * A blocking synchronous call (`*Sync`) inside a **helper reachable from a
@@ -16,6 +17,9 @@ import { SYNC_IO_METHODS } from "../../core/signals.ts";
  * ❌ routes.js: app.get("/r", (req,res) => warm(res));   // warm() is in cache.js
  *    cache.js:  export function warm(res){ res.send(fs.readFileSync("x")); }
  * ✅ boot.js:   bootOnly();  // only called at module scope → its readFileSync is fine
+ *
+ * `existsSync` and its like are weighed as in that rule: a warning, once per function, and
+ * nothing beside a heavier call.
  */
 export const noSyncIoReachableFromHandler = defineDiagnostic({
   id: "no-sync-io-reachable-from-handler",
@@ -30,12 +34,20 @@ export const noSyncIoReachableFromHandler = defineDiagnostic({
     Program: () => {
       if (!ctx.graph) return;
       const sites = ctx.graph.reachableSyncIoSites().filter((s) => s.filePath === ctx.filePath);
-      for (const s of sites) {
+      for (const { node, method, small } of weighSyncCalls(sites)) {
         // Inside a handler it is `no-sync-io-in-request-path`'s finding; one line gets one.
-        if (SYNC_IO_METHODS.has(s.method) && isOnRequestPath(s.node, ctx.requestHandlers)) continue;
+        if (SYNC_IO_METHODS.has(method) && isOnRequestPath(node, ctx.requestHandlers)) continue;
+        if (small) {
+          ctx.report(
+            node,
+            `\`${method}\` runs synchronously in a helper reachable from a request handler. One call on a local disk is short, but every other request waits for it, and on a network or busy disk that wait is long. Only the first such call in a function is reported.`,
+            { severity: "warn" },
+          );
+          continue;
+        }
         ctx.report(
-          s.node,
-          `\`${s.method}\` runs synchronously in a helper reachable from a request handler — it blocks the event loop for every concurrent request, just as sync I/O written inside the handler would.`,
+          node,
+          `\`${method}\` runs synchronously in a helper reachable from a request handler — it blocks the event loop for every concurrent request, just as sync I/O written inside the handler would.`,
         );
       }
     },

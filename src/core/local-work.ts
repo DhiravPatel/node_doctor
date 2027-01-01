@@ -41,6 +41,12 @@ const PRESIGN_RE = /^(?:get|generate|create|build|make)[A-Za-z]*Presigned[A-Za-z
 const isLocalPresign = (call: AstNode): boolean =>
   (call.callee?.type === "Identifier" && call.callee.name === "getSignedUrl") || PRESIGN_RE.test(getMethodName(call) ?? getCalleeName(call) ?? "");
 
+/**
+ * `getTranslation(user.locale, "common")`: a lookup in a catalogue the program ships,
+ * loaded once per language. `translateText(text)` asks a service and does not count.
+ */
+const isCatalogueCall = (call: AstNode): boolean => call.callee?.type === "Identifier" && /^get(?:Translations?|FixedT)$/.test(call.callee.name);
+
 const GLOBAL_FUNCTIONS = new Set([
   "String", "Number", "Boolean", "BigInt", "Symbol", "parseInt", "parseFloat", "isNaN", "isFinite", "structuredClone",
   "encodeURIComponent", "decodeURIComponent", "encodeURI", "decodeURI",
@@ -72,7 +78,7 @@ const isBuiltinCall = (call: AstNode): boolean => {
 /** A call that is in-process by its own text, with no need to see the function's body. */
 export const isLocalCall = (raw: AstNode | null | undefined): boolean => {
   const call = unwrapChain(raw);
-  return call?.type === "CallExpression" && (isLocalCipherCall(call) || isLocalPresign(call) || isBuiltinCall(call));
+  return call?.type === "CallExpression" && (isLocalCipherCall(call) || isLocalPresign(call) || isCatalogueCall(call) || isBuiltinCall(call));
 };
 
 const MAX_DEPTH = 6;

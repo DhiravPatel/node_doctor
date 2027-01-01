@@ -1,8 +1,8 @@
 import { defineDiagnostic } from "../../core/types.ts";
-import type { AstNode } from "../../core/types.ts";
-import { findAncestor, findEnclosingFunction, getMethodName } from "../../core/ast.ts";
+import { getMethodName } from "../../core/ast.ts";
 import { isOnRequestPath } from "../../core/request-path.ts";
 import { SYNC_IO_METHODS } from "../../core/signals.ts";
+import { weighSyncCalls, type SyncCall } from "../../core/sync-io.ts";
 
 /**
  * A blocking synchronous call (`*Sync` fs/child_process/crypto/zlib) on a
@@ -25,15 +25,6 @@ import { SYNC_IO_METHODS } from "../../core/signals.ts";
  * given at all where a heavier call in the same function is already reported.
  */
 
-const ONE_QUESTION = new Set(["existsSync", "accessSync", "statSync", "lstatSync", "fstatSync", "mkdirSync", "unlinkSync", "rmdirSync", "renameSync", "chmodSync", "readlinkSync", "realpathSync"]);
-
-const LOOPS = new Set(["ForStatement", "ForOfStatement", "ForInStatement", "WhileStatement", "DoWhileStatement"]);
-const PER_ELEMENT = new Set(["map", "forEach", "filter", "some", "every", "find", "findIndex", "flatMap", "reduce"]);
-
-/** Is this asked once per element of something? */
-const isRepeated = (node: AstNode): boolean =>
-  findAncestor(node, (n) => LOOPS.has(n.type) || (n.type === "CallExpression" && PER_ELEMENT.has(getMethodName(n) ?? ""))) !== null;
-
 export const noSyncIoInRequestPath = defineDiagnostic({
   id: "no-sync-io-in-request-path",
   title: "Blocking synchronous I/O on a request path",
@@ -43,28 +34,19 @@ export const noSyncIoInRequestPath = defineDiagnostic({
   recommendation:
     "Use the async form (`await fs.promises.readFile(...)`, `await execFile(...)`). The synchronous call blocks the single event-loop thread, freezing every concurrent request, the timers, and the liveness probe.",
   create: (ctx) => {
-    const small = new Map<AstNode | null, { node: AstNode; method: string }>();
-    const reported = new Set<AstNode | null>();
+    const calls: SyncCall[] = [];
     return {
       CallExpression: (node) => {
         const method = getMethodName(node);
-        if (!method || !SYNC_IO_METHODS.has(method)) return;
-        if (!isOnRequestPath(node, ctx.requestHandlers)) return;
-        const fn = findEnclosingFunction(node);
-        if (ONE_QUESTION.has(method) && !isRepeated(node)) {
-          if (!small.has(fn)) small.set(fn, { node, method });
-          return;
-        }
-        reported.add(fn);
-        ctx.report(
-          node,
-          `\`${method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`,
-        );
+        if (method && SYNC_IO_METHODS.has(method) && isOnRequestPath(node, ctx.requestHandlers)) calls.push({ node, method });
       },
 
       "Program:exit": () => {
-        for (const [fn, { node, method }] of small) {
-          if (reported.has(fn)) continue;
+        for (const { node, method, small } of weighSyncCalls(calls)) {
+          if (!small) {
+            ctx.report(node, `\`${method}\` runs synchronously on a request path and blocks the entire event loop for all concurrent requests.`);
+            continue;
+          }
           ctx.report(
             node,
             `\`${method}\` runs synchronously on a request path. One call on a local disk is short, but every other request waits for it, and on a network or busy disk that wait is long. Only the first such call in a function is reported.`,
