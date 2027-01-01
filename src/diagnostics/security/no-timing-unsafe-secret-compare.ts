@@ -60,6 +60,18 @@ const operandName = (node: AstNode): string | null => {
   return null;
 };
 
+/** `String(token ?? "")`, `token.trim()`, `token.toString()`: the same text, compared the same way. */
+const textOf = (raw: AstNode): AstNode => {
+  const n = unwrapChain(raw) ?? raw;
+  if (n.type === "LogicalExpression" && n.operator !== "&&" && n.right.type === "Literal") return textOf(n.left as AstNode);
+  if (n.type !== "CallExpression") return n;
+  const callee = unwrapChain(n.callee as AstNode);
+  const args = n.arguments as AstNode[];
+  if (callee?.type === "Identifier" && callee.name === "String" && args.length === 1) return textOf(args[0]!);
+  if (callee?.type === "MemberExpression" && args.length === 0 && /^(?:toString|trim)$/.test(getMethodName(n) ?? "")) return textOf(callee.object as AstNode);
+  return n;
+};
+
 const isSecretShaped = (node: AstNode): boolean => {
   const name = operandName(node);
   if (!name || DESCRIBES_SECRET_RE.test(name)) return false;
@@ -203,6 +215,18 @@ const isDoubleSubmitCsrf = (left: AstNode, right: AstNode, ctx: DiagnosticContex
   return isCookie(left) !== isCookie(right) && (isCsrf(left) || isCsrf(right));
 };
 
+/**
+ * `request.input("hub.verify_token") === VERIFY_TOKEN`: the question Meta asks once, when a
+ * webhook is set up. Whoever knows the token gets their own `hub.challenge` read back to
+ * them and nothing else, so there is nothing to win by guessing it. What is posted to the
+ * webhook afterwards is signed, and that comparison still fires.
+ */
+const isWebhookHandshake = (sides: AstNode[], ctx: DiagnosticContext): boolean =>
+  sides.some((n) => {
+    const root = n.type === "Identifier" ? ctx.scope.resolveIdentifier(n)?.initNode : n;
+    return !!root && /hub[._]verify_token/.test(ctx.sourceText.slice(Number(root.start), Number(root.end)));
+  });
+
 /** `this.config.secret !== this.cached.secret` — the process diffing its own two copies. */
 const comparesOwnState = (left: AstNode, right: AstNode): boolean =>
   [left, right].every((n) => staticMemberPath(n)?.startsWith("this.") ?? false) &&
@@ -337,8 +361,8 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
   create: (ctx) => ({
     BinaryExpression: (node) => {
       if (!EQUALITY_OPS.has(node.operator)) return;
-      const l = node.left as AstNode;
-      const r = node.right as AstNode;
+      const l = textOf(node.left as AstNode);
+      const r = textOf(node.right as AstNode);
       if (l.type === "Literal" || r.type === "Literal") return; // sentinel check, not a secret compare
       if ([l, r].some((n) => PLACEHOLDER_NAME_RE.test(operandName(n) ?? ""))) return;
 
@@ -355,7 +379,7 @@ export const noTimingUnsafeSecretCompare = defineDiagnostic({
 
       // Two values the same submitter just supplied leak nothing to that submitter.
       if (isPasswordConfirmationPair(l, r) || comparesTokenHashes(l, r, ctx) || comparesOwnState(l, r)) return;
-      if (isDoubleSubmitCsrf(l, r, ctx) || comparesOwnMintedValue(node, l, r, ctx)) return;
+      if (isDoubleSubmitCsrf(l, r, ctx) || isWebhookHandshake([l, r], ctx) || comparesOwnMintedValue(node, l, r, ctx)) return;
       if (isFingerprintComparison(node, l, r, ctx.sourceText)) return;
 
       if (comparesStoredPlainText(l, r, ctx)) {

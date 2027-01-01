@@ -1,7 +1,11 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
+import type { ModuleFacts } from "../../core/graph.ts";
+import type { ScopeResolver } from "../../core/scope.ts";
+import { constInitializer } from "../../core/scope.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
 import { calleeSource } from "../../core/import-source.ts";
-import { getMethodName, getReceiverName, isFunctionLike, staticMemberPath, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
+import { findAncestor, getCalleeName, getMethodName, getReceiverName, isFunctionLike, staticMemberPath, unwrapChain, isSensitiveName, isShortLivedAceCommand } from "../../core/ast.ts";
 
 /**
  * A credential written to a log sink by value. Logs leave the process: they are
@@ -21,10 +25,18 @@ import { getMethodName, getReceiverName, isFunctionLike, staticMemberPath, unwra
  * ❌ console.log(adminId, otp);                          // before the code is checked
  * ❌ const token = await getToken(id); console.log("token", token);
  * ❌ logger.error("failed", JSON.stringify({ password }));
+ * ❌ const payload = { shopId, access_token: env.get("POS_TOKEN") }; console.log(payload);
+ * ❌ LogService.outbound({ url, requestBody: payload });  // which stores what it is given
  * ✅ console.log("password reset requested", userId);   // literal text, not a value
  * ✅ console.log("has token:", !!token);                 // presence, not the secret
  * ✅ logger.info({ password: redact(password) });        // redacted
  * ✅ console.log(token.length, typeof token);            // shape, not the secret
+ *
+ * An object is read through its name, and a secret is recognised by the key it is kept
+ * under as well as by the name of the value. A key written again later wins
+ * (`{ ...payload, apiKey: undefined }`), and an object that is changed afterwards is not
+ * judged. A project's own log function (`logJson`, `LogService.outbound`) counts once its
+ * body shows that it hands its parameter to the console, a logger or a log model (`refute`).
  */
 
 /** Receivers whose log methods are log sinks. `this.logger` matches on `logger`. */
@@ -84,6 +96,9 @@ const propertyName = (node: AstNode): string | null => {
  */
 const isLoggedSecretName = (name: string | null, withCodes: boolean): boolean => isSensitiveName(name) || (withCodes && name !== null && normalize(name) === "otp");
 
+/** Secrets by the name of their key or variable, on top of the shared list. */
+const EXTRA_SECRET_KEYS = new Set(["appsecret", "clientsecret", "temppassword", "newpassword"]);
+
 const STRINGIFIERS = new Set(["JSON.stringify", "safeStringify"]);
 
 /** `JSON.stringify(x)` writes `x` out in full. With a second argument something may be left out. */
@@ -102,20 +117,64 @@ const stringified = (call: AstNode): AstNode | null => {
  * (redact, mask, hash, Boolean), `!!token`, a comparison, a ternary, an index by a
  * variable — is treated as unknown and stays silent.
  */
-const loggedSecret = (node: AstNode | null | undefined, withCodes: boolean, depth = 0): string | null => {
+/** `access_token: env.get("POS_TOKEN")`, `password: generated`: kept under a secret's name, and not masked. */
+const isSecretUnderKey = (key: string | null, raw: AstNode, withCodes: boolean): boolean => {
+  const value = unwrap(raw);
+  if (!value || (!isLoggedSecretName(key, withCodes) && !EXTRA_SECRET_KEYS.has(normalize(key ?? "")))) return false;
+  if (value.type === "CallExpression") return /^(?:\w+\.)*env(?:\.get)?$/i.test(staticMemberPath(value.callee) ?? "");
+  const name = value.type === "Identifier" ? String(value.name) : value.type === "MemberExpression" ? propertyName(value) : null;
+  return name !== null && name !== "undefined" && !/mask|redact|hidden|hash|encrypt|^(?:has|is|needs|show)[A-Z_]/i.test(name);
+};
+
+/** The fields of an object literal as they end up: spreads opened, and the last one of a name wins. */
+const fieldsOf = (object: AstNode, scope: ScopeResolver, hops: number): Map<string, AstNode> => {
+  const fields = new Map<string, AstNode>();
+  for (const p of object.properties as AstNode[]) {
+    if (p.type === "SpreadElement") {
+      const from = literalHeld(p.argument as AstNode, scope, hops);
+      if (from) for (const [name, value] of fieldsOf(from, scope, hops - 1)) fields.set(name, value);
+    } else if (!p.computed) {
+      const name = String(p.key?.name ?? p.key?.value);
+      fields.delete(name);
+      fields.set(name, p.value as AstNode);
+    }
+  }
+  return fields;
+};
+
+/** The object literal this is, or the one a `const` holds as long as nothing in the file changes it. */
+const literalHeld = (raw: AstNode | null | undefined, scope: ScopeResolver, hops: number): AstNode | null => {
+  const n = unwrap(raw);
+  if (n?.type === "ObjectExpression") return n;
+  if (n?.type !== "Identifier" || hops <= 0) return null;
+  const binding = scope.resolveIdentifier(n);
+  const held = unwrap(constInitializer(binding));
+  if (held?.type !== "ObjectExpression") return null;
+  const block = findAncestor(binding!.declNode, (a) => a.type === "BlockStatement" || a.type === "Program");
+  const isChange = (x: AstNode): boolean => {
+    const target = x.type === "AssignmentExpression" ? x.left : x.type === "UnaryExpression" && x.operator === "delete" ? x.argument : null;
+    return target?.type === "MemberExpression" && target.object?.type === "Identifier" && target.object.name === n.name && scope.resolveIdentifier(target.object) === binding;
+  };
+  return block && findDescendant(block, isChange) ? null : held;
+};
+
+const loggedSecret = (node: AstNode | null | undefined, withCodes: boolean, scope: ScopeResolver, depth = 0): string | null => {
   const n = unwrap(node);
-  if (!n || depth > 4) return null;
+  if (!n || depth > 6) return null;
   const first = (nodes: AstNode[]): string | null => {
     for (const each of nodes) {
-      const found = loggedSecret(each, withCodes, depth + 1);
+      const found = loggedSecret(each, withCodes, scope, depth + 1);
       if (found) return found;
     }
     return null;
   };
 
   switch (n.type) {
-    case "Identifier":
-      return isLoggedSecretName(n.name, withCodes) ? n.name : null;
+    case "Identifier": {
+      if (isLoggedSecretName(n.name, withCodes) || EXTRA_SECRET_KEYS.has(normalize(n.name))) return n.name;
+      const held = literalHeld(n, scope, 2);
+      return held && loggedSecret(held, withCodes, scope, depth + 1);
+    }
     // Only the LAST segment counts: `user.password` leaks, `token.length` does not.
     case "MemberExpression": {
       const name = propertyName(n);
@@ -129,10 +188,14 @@ const loggedSecret = (node: AstNode | null | undefined, withCodes: boolean, dept
       return first(n.expressions as AstNode[]);
     // The pino/winston shape: `logger.info({ userId, token }, "issued")`.
     case "ObjectExpression":
-      return first((n.properties as AstNode[]).filter((p) => p.type === "Property").map((p) => p.value as AstNode));
+      for (const [key, value] of fieldsOf(n, scope, 3)) {
+        const found = isSecretUnderKey(key, value, withCodes) ? key : loggedSecret(value, withCodes, scope, depth + 1);
+        if (found) return found;
+      }
+      return null;
     case "CallExpression": {
       const whole = stringified(n);
-      return whole && loggedSecret(whole, withCodes, depth + 1);
+      return whole && loggedSecret(whole, withCodes, scope, depth + 1);
     }
     default:
       return null;
@@ -182,6 +245,50 @@ const isDevelopmentOnly = (node: AstNode, sourceText: string): boolean => {
   return false;
 };
 
+/** `logJson(…)`, `LogService.outbound(…)`, `this.writeLog(…)`: named like a log of the project's own. */
+const OWN_LOG_RE = /^log(?=[A-Z_]|$)|(?:^|[a-z_])log(?:ger|s)?(?:Service|Helper|Util)?$/;
+
+const isOwnLog = (call: AstNode): boolean => {
+  const receiver = getReceiverName(call)?.split(".").at(-1) ?? "";
+  const name = getCalleeName(call)?.split(".").at(-1) ?? "";
+  // `Math.log`, `login()`, `blog.create()`.
+  return receiver !== "Math" && (OWN_LOG_RE.test(name) || /Log$/.test(name) || /^(?:app|audit|api)?Log(?:ger|ging|s)?(?:Service|Helper|Util)?$/i.test(receiver));
+};
+
+/** Is this `console.info(…)`, `this.logger.warn(…)`? */
+const isLogCall = (call: AstNode): boolean => {
+  const own = getReceiverName(call)?.split(".").at(-1);
+  return LOG_METHODS.has(getMethodName(call) ?? "") && !!own && LOG_RECEIVERS.has(normalize(own));
+};
+
+/** Words of a function that takes secrets out before it writes. */
+const LEAVES_OUT_RE = /redact|mask|sanitiz|sanitis|scrub|omit|strip|password|secret|token/i;
+
+/** Does this function write out what its parameter holds: to a logger, or into `RequestLog.create(…)`? */
+const writesItsParameter = (fn: AstNode, module: ModuleFacts): boolean => {
+  const params = new Set((fn.params as AstNode[]).map((p) => module.scope.resolveIdentifier(p.type === "AssignmentPattern" ? p.left : p)).filter((b) => b !== null));
+  // `line = JSON.stringify(data, replacer); console.log(line);`
+  const text = (n: AstNode): string => module.sourceText.slice(n.start, n.end);
+  if (LEAVES_OUT_RE.test(text(fn))) return false;
+  const isParam = (n: AstNode | null | undefined): boolean => n?.type === "Identifier" && params.has(module.scope.resolveIdentifier(n)!);
+  for (const n of collectDescendants(fn.body, (x) => x.type === "AssignmentExpression" || x.type === "VariableDeclarator", isFunctionLike)) {
+    const made = unwrap((n.type === "AssignmentExpression" ? n.right : n.init) as AstNode | null);
+    const [given, replacer] = made?.type === "CallExpression" && getCalleeName(made) === "JSON.stringify" ? (made.arguments as AstNode[]) : [];
+    const replaces = replacer?.type === "Identifier" ? module.scope.resolveIdentifier(replacer)?.initNode : replacer;
+    const target = module.scope.resolveIdentifier((n.type === "AssignmentExpression" ? n.left : n.id) as AstNode);
+    if (isParam(given) && target && !(replaces && LEAVES_OUT_RE.test(text(replaces)))) params.add(target);
+  }
+  const handsOn = (raw: AstNode | null | undefined): boolean => {
+    const n = unwrap(raw);
+    if (!n) return false;
+    if (n.type === "ObjectExpression") return (n.properties as AstNode[]).some((p) => (p.type === "SpreadElement" ? isParam(p.argument) : false));
+    if (n.type === "TemplateLiteral") return (n.expressions as AstNode[]).some(handsOn);
+    return isParam(n) || (n.type === "CallExpression" && handsOn(stringified(n)));
+  };
+  const isSink = (call: AstNode): boolean => isLogCall(call) || (/^(?:create|insert|insertOne|insertMany|save|add)$/.test(getMethodName(call) ?? "") && /logs?$/i.test(getReceiverName(call) ?? ""));
+  return findDescendant(fn.body, (n) => n.type === "CallExpression" && isSink(n) && (n.arguments as AstNode[]).some(handsOn), isFunctionLike) !== null;
+};
+
 export const noSensitiveDataInLogs = defineDiagnostic({
   id: "no-sensitive-data-in-logs",
   title: "Secret or credential written to a log",
@@ -191,25 +298,25 @@ export const noSensitiveDataInLogs = defineDiagnostic({
   confidence: "high",
   recommendation:
     "Never log the credential itself. Log a presence check or a fingerprint instead (`{ hasToken: Boolean(token) }`, `token.slice(-4)`), or run the payload through a redaction step — pino's `redact` option, or an explicit `redact()`/`mask()` helper.",
+  refute: (arg, { module, graph }) => {
+    const call = arg.parent as AstNode;
+    if (isLogCall(call)) return false;
+    const called = graph.resolveCall(call, module.filePath);
+    return !called || !writesItsParameter(called.fn, called.module);
+  },
   create: (ctx) => ({
     CallExpression: (node) => {
-      const method = getMethodName(node);
-      if (!method || !LOG_METHODS.has(method)) return;
-
       // `console.error`, `logger.warn`, `this.logger.info` — the last receiver
       // segment is what identifies the sink.
+      if (!isLogCall(node) && !isOwnLog(node)) return;
       const receiver = getReceiverName(node);
-      if (!receiver) return;
-      const segments = receiver.split(".");
-      const own = segments[segments.length - 1];
-      if (!own || !LOG_RECEIVERS.has(normalize(own))) return;
       // In an Ace command `this.logger` is the terminal: "save this key now".
       if (receiver === "this.logger" && isShortLivedAceCommand(ctx.program, ctx.sourceText)) return;
 
       // A developer reading a one-time code off the terminal is what a dev-only line is for.
       const withCodes = !isDevelopmentOnly(node, ctx.sourceText);
       for (const arg of (node.arguments as AstNode[] | undefined) ?? []) {
-        const name = loggedSecret(arg, withCodes) ?? (isFetchedToken(arg, ctx) ? "token" : null);
+        const name = loggedSecret(arg, withCodes, ctx.scope) ?? (isFetchedToken(arg, ctx) ? "token" : null);
         if (name === null) continue;
         ctx.report(
           arg,

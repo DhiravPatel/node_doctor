@@ -14,7 +14,7 @@
 
 import type { AstNode } from "./types.ts";
 import type { ModuleFacts, ProjectGraph } from "./graph.ts";
-import { getCalleeName, getMethodName, getReceiverName, isFunctionLike, unwrapChain } from "./ast.ts";
+import { findAncestor, getCalleeName, getMethodName, getReceiverName, isFunctionLike, unwrapChain } from "./ast.ts";
 import { findDescendant } from "./walk.ts";
 
 /**
@@ -83,6 +83,10 @@ export const isLocalCall = (raw: AstNode | null | undefined): boolean => {
 
 const MAX_DEPTH = 6;
 
+/** `catch (e) { await logServiceError(e) }`: runs for what failed, and only notes it down. */
+const isNoteOfFailure = (n: AstNode): boolean =>
+  n.type === "CallExpression" && /^(?:log|report|capture|track)(?![a-z])|(?:log|logger|error|warn)$/i.test(getMethodName(n) ?? getCalleeName(n) ?? "") && findAncestor(n, (at) => at.type === "CatchClause") !== null;
+
 /** `settles(call, module)`: true when the call provably finishes inside this process. */
 export type SettlesInProcess = (call: AstNode, module: ModuleFacts) => boolean;
 
@@ -97,7 +101,7 @@ export const createSettlesInProcess = (graph: Pick<ProjectGraph, "resolveCall">)
     const leaves = (n: AstNode): boolean => {
       switch (n.type) {
         case "CallExpression":
-          return !callSettles(n, module, depth - 1);
+          return !isNoteOfFailure(n) && !callSettles(n, module, depth - 1);
         case "NewExpression":
           return n.callee?.type !== "Identifier" || !LOCAL_CLASSES.test(n.callee.name);
         case "AwaitExpression":

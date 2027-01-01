@@ -30,6 +30,9 @@ const MESSAGE = {
   url: "chooses the host this request goes to — it can reach internal services and cloud metadata (SSRF)",
 } as const;
 
+const HALF_ESCAPED =
+  "is joined into SQL that runs on ClickHouse with only its quotes doubled. ClickHouse also reads `\\'` as a quote, so `\\' OR 1=1 --` gets out of the string — this is SQL injection";
+
 export const noTaintedSinkViaHelper = defineDiagnostic({
   id: "no-tainted-sink-via-helper",
   title: "Caller-controlled data reaches an injection sink in a helper",
@@ -49,7 +52,7 @@ export const noTaintedSinkViaHelper = defineDiagnostic({
       for (const site of sites) {
         const via = site.via.length > 1 ? ` (${site.via.join(" → ")})` : "";
         const value = site.value.length > 60 ? `${site.value.slice(0, 57)}…` : site.value;
-        ctx.report(site.node, `\`${value}\` is request text passed in by a caller, and ${MESSAGE[site.kind]}${via}.`);
+        ctx.report(site.node, `\`${value}\` is request text passed in by a caller, and ${site.halfEscaped ? HALF_ESCAPED : MESSAGE[site.kind]}${via}.`);
       }
     },
   }),

@@ -114,7 +114,7 @@ describe("require-pagination-limit: one owner, and methods that are not Prisma's
 
 describe("no-unbounded-promise-all: signing a URL opens nothing", () => {
   const R = "no-unbounded-promise-all";
-  const all = (body: string) => `export const f = async (keys) => Promise.all(keys.map(async (key) => ${body}));`;
+  const all = (body: string) => `export const f = async (rows) => Promise.all(rows.map(async (key) => ${body}));`;
 
   test("silent on the AWS presigner", () => {
     expectSilent(R, all("getSignedUrl(client, new GetObjectCommand({ Key: key }))"));

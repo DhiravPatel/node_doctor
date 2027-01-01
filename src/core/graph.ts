@@ -167,8 +167,18 @@ export interface ProjectGraph {
   isCycleEdge(fromFile: string, toFile: string): boolean;
   /** Does the project contain any import cycle? */
   hasCycles(): boolean;
+  /** The files that all import each other, this one among them, or null. */
+  knotOf(file: string): ImportKnot | null;
   /** Injection sinks that request text reaches through calls (§56). */
   taintedSinkSites(): TaintedSinkSite[];
+}
+
+/** Files that can all reach each other through imports. */
+export interface ImportKnot {
+  /** Sorted by path. */
+  files: readonly string[];
+  /** The import to remove first: the one without which the fewest of these files are still in a cycle. Null when no relative import closes it. */
+  weakest: { from: string; to: string; stillIn: number } | null;
 }
 
 /**
@@ -264,6 +274,31 @@ const importGroups = (edges: ReadonlyMap<string, ReadonlySet<string>>): Map<stri
     }
   }
   return group;
+};
+
+/** Edges looked at while trying each import of a knot. Past it, only the imports that bring in the fewest names are tried. */
+const MOST_KNOT_WORK = 3_000_000;
+
+/** How many files are in a cycle. */
+const filesInCycles = (edges: ReadonlyMap<string, ReadonlySet<string>>): number => {
+  const sizes = new Map<number, number>();
+  for (const group of importGroups(edges).values()) sizes.set(group, (sizes.get(group) ?? 0) + 1);
+  return [...sizes.values()].reduce((sum, size) => sum + (size > 1 ? size : 0), 0);
+};
+
+/** Of these imports, the one that undoes most of the knot. `names` counts what an import brings in. */
+const weakestImport = (edges: Map<string, Set<string>>, imports: { from: string; to: string; names: number }[]): ImportKnot["weakest"] => {
+  const size = edges.size + [...edges.values()].reduce((sum, targets) => sum + targets.size, 0);
+  const inOrder = [...imports].sort((a, b) => a.names - b.names || (a.from + a.to < b.from + b.to ? -1 : 1));
+  let best: ImportKnot["weakest"] = null;
+  for (const { from, to } of inOrder.slice(0, Math.max(1, Math.floor(MOST_KNOT_WORK / size)))) {
+    edges.get(from)!.delete(to);
+    const stillIn = filesInCycles(edges);
+    edges.get(from)!.add(to);
+    if (!best || stillIn < best.stillIn) best = { from, to, stillIn };
+    if (stillIn === 0) break;
+  }
+  return best;
 };
 
 /** Build the project graph and compute reachability from handlers. */
@@ -454,6 +489,39 @@ export const buildProjectGraph = (
     cycleEdges().get(fromFile)?.has(toFile) ?? false;
   const hasCycles = (): boolean => cycleEdges().size > 0;
 
+  let knotsCache: Map<string, ImportKnot> | null = null;
+  const knots = (): Map<string, ImportKnot> => {
+    if (knotsCache) return knotsCache;
+    const inCycle = cycleEdges();
+    const members = new Map<number, string[]>();
+    for (const [file, group] of importGroups(inCycle)) {
+      const list = members.get(group);
+      if (list) list.push(file);
+      else members.set(group, [file]);
+    }
+    knotsCache = new Map();
+    for (const files of members.values()) {
+      if (files.length < 2) continue;
+      files.sort();
+      const imports = new Map<string, { from: string; to: string; names: number }>();
+      for (const from of files) {
+        const facts = modules.get(from)!;
+        for (const [name, { source }] of facts.imports) {
+          if (!source.startsWith(".") || facts.erasedImports.has(name)) continue;
+          const to = resolveModule(source, from)?.filePath;
+          if (!to || !inCycle.get(from)!.has(to)) continue;
+          const known = imports.get(`${from}\0${to}`);
+          if (known) known.names++;
+          else imports.set(`${from}\0${to}`, { from, to, names: 1 });
+        }
+      }
+      const edges = new Map(files.map((file) => [file, new Set(inCycle.get(file))] as const));
+      const knot: ImportKnot = { files, weakest: weakestImport(edges, [...imports.values()]) };
+      for (const file of files) knotsCache.set(file, knot);
+    }
+    return knotsCache;
+  };
+
   // Both site collections are whole-project walks, and Phase B calls them once
   // per file — memoizing turns an accidental O(files x project) into O(project).
   // On a 427-file package that is 17s → 1s.
@@ -475,6 +543,7 @@ export const buildProjectGraph = (
     dependencyEdges,
     isCycleEdge,
     hasCycles,
+    knotOf: (file) => knots().get(file) ?? null,
     taintedSinkSites: () => {
       taintedSites ??= Object.freeze(collectInjectionsThroughCalls(graph)) as TaintedSinkSite[];
       return taintedSites;

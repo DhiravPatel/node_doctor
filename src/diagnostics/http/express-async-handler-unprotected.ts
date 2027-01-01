@@ -2,9 +2,9 @@ import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
 import { importedName } from "../../core/import-source.ts";
-import { getCalleeName, getMethodName, isFunctionLike, containsOwnAwait, containsTryStatement } from "../../core/ast.ts";
-import { collectDescendants } from "../../core/walk.ts";
-import { rejectionsIn, throwsItself } from "../async/no-async-executor.ts";
+import { getCalleeName, getMethodName, findAncestor, isFunctionLike, containsOwnAwait, containsTryStatement, unwrapChain } from "../../core/ast.ts";
+import { collectDescendants, findDescendant } from "../../core/walk.ts";
+import { isCaught, rejectionsIn, throwsItself } from "../async/no-async-executor.ts";
 
 /**
  * An `async` Express route handler with no `try/catch` and no async wrapper.
@@ -31,6 +31,14 @@ import { rejectionsIn, throwsItself } from "../async/no-async-executor.ts";
  * very function with nothing around it, and something in the function can fail. A
  * function no route is seen to use, one that is wrapped (`asyncHandler(getMenu)`), and
  * one that only calls helpers which catch their own errors are not reported.
+ *
+ * ## A `try` that starts too late
+ *
+ * ❌ async (req, res) => { const user = await load(req); try { … } catch (e) { next(e); } }
+ *
+ * The same hang, for what is waited for outside the `try`. Reported only when that `await`
+ * can be seen to fail: a project function that lets an error out, or a library call. An
+ * `await` of a helper that catches its own errors, and one inside a `catch`, are left alone.
  */
 
 const REGISTER_METHODS = new Set([
@@ -107,6 +115,10 @@ const bareHandlersOf = (graph: ProjectGraph): Set<AstNode> => {
 const throwsOnBadInput = (call: AstNode): boolean =>
   getCalleeName(call) === "JSON.parse" || /^(?:read|open|stat|copyFile|unlink)\w*Sync$/.test(getMethodName(call) ?? "");
 
+/** The awaits of this handler that no `catch` of its own sees. What a `catch` itself waits for is a note about a failure already dealt with. */
+const openAwaits = (fn: AstNode): AstNode[] =>
+  collectDescendants(fn.body, (n) => n.type === "AwaitExpression", isFunctionLike, true).filter((n) => !isCaught(n, fn) && findAncestor(n, (a) => a.type === "CatchClause" || a === fn)?.type !== "CatchClause");
+
 export const expressAsyncHandlerUnprotected = defineDiagnostic({
   id: "express-async-handler-unprotected",
   title: "Async route handler with no error path",
@@ -127,12 +139,30 @@ export const expressAsyncHandlerUnprotected = defineDiagnostic({
       const called = rejections.calledBy(call, module);
       return called !== null && throwsItself(called.fn);
     };
+    /** `await currentUser(data)`, which does `JSON.parse(data.user)` with nothing around it. */
+    const parsesUnchecked = (awaited: AstNode): boolean => {
+      const call = unwrapChain(awaited);
+      const called = call?.type === "CallExpression" ? rejections.calledBy(call, module) : null;
+      return called !== null && (throwsItself(called.fn) || findDescendant(called.fn.body, (n) => n.type === "CallExpression" && throwsOnBadInput(n) && !isCaught(n, called.fn), isFunctionLike) !== null);
+    };
     const calls = collectDescendants(fn.body, (n) => n.type === "CallExpression", isFunctionLike, true);
+    if (containsTryStatement(fn)) return !openAwaits(fn).some((n) => !rejections.isHarmless(n.argument as AstNode, module) || parsesUnchecked(n.argument as AstNode));
     return rejections.handlesItsOwn(fn, module) && !calls.some(throws);
   },
   create: (ctx) => {
+    const checkLateTry = (fn: AstNode): void => {
+      const open = openAwaits(fn)[0];
+      if (!open) return;
+      const line = ctx.sourceText.slice(0, open.start).split("\n").length;
+      ctx.report(
+        fn,
+        `This async handler has a try/catch, but it waits outside it as well, first on line ${line}, and nothing wraps the handler. A rejection there escapes Express 4 error handling and the request hangs. Start the \`try\` before the first \`await\`.`,
+      );
+    };
+
     const checkNamed = (fn: AstNode): void => {
-      if (!fn.async || !hasName(fn) || !takesResponse(fn) || !containsOwnAwait(fn) || containsTryStatement(fn)) return;
+      if (!fn.async || !hasName(fn) || !takesResponse(fn) || !containsOwnAwait(fn)) return;
+      if (containsTryStatement(fn)) return checkLateTry(fn);
       ctx.report(
         fn,
         "This async handler has no try/catch, and a route uses it without a wrapper — a rejection after the first `await` escapes Express 4 error handling and the request hangs.",
@@ -152,7 +182,10 @@ export const expressAsyncHandlerUnprotected = defineDiagnostic({
           // (asyncHandler(fn)) makes `arg` a CallExpression, not a function.
           if (!isFunctionLike(arg) || !arg.async) continue;
           if (!containsOwnAwait(arg)) continue; // no post-await window
-          if (containsTryStatement(arg)) continue; // handled inline
+          if (containsTryStatement(arg)) {
+            checkLateTry(arg);
+            continue;
+          }
           ctx.report(
             arg,
             "This async handler has no try/catch and is not wrapped — a rejection after the first `await` escapes Express 4 error handling and the request hangs.",

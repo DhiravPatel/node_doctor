@@ -3,6 +3,7 @@ import type { AstNode, DiagnosticContext } from "../../core/types.ts";
 import { findEnclosingFunction, getCalleeName, getMethodName, getObjectProperty, getStaticStringValue, isFunctionLike } from "../../core/ast.ts";
 import { axiosCall, axiosLimitsOf, axiosUrl, isClientLimitedLater, isTimedByCaller } from "../../core/axios-calls.ts";
 import { constInitializer } from "../../core/scope.ts";
+import { requiredPath } from "../../core/value-resolver.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
 
 /**
@@ -162,6 +163,13 @@ const isAnotherFetch = (callee: AstNode, ctx: DiagnosticContext): boolean => {
   return isFunctionLike(own) && !passesArgumentsOn(own!);
 };
 
+/** `import fetch from "node-fetch"`, `const fetch = require("node-fetch")` */
+const isNodeFetch = (callee: AstNode, ctx: DiagnosticContext): boolean => {
+  const binding = ctx.scope.resolveIdentifier(callee);
+  const from = binding?.kind === "import" ? (binding.declNode.parent?.source?.value ?? binding.initNode?.source?.value) : requiredPath(binding?.initNode ?? null);
+  return from === "node-fetch";
+};
+
 /** Nobody waits on a script, and whoever started it can stop it. */
 const SCRIPT_PATH = /(?:^|\/)(?:scripts?|commands)\//i;
 
@@ -209,11 +217,16 @@ export const requireFetchTimeout = defineDiagnostic({
 
         if ((node.arguments as AstNode[])[0]?.type === "SpreadElement") return;
 
+        // node-fetch has no limit of its own, not even the one Node's own `fetch` has.
+        const waits = isNodeFetch(node.callee as AstNode, ctx)
+          ? "node-fetch sets no limit of its own, so a stalled upstream holds the request and its connection for as long as it likes."
+          : "Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.";
+
         const opts = (node.arguments as AstNode[])[1];
         if (!opts) {
           ctx.report(
             node,
-            "This `fetch` has no options and so no timeout. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+            `This \`fetch\` has no options and so no timeout. ${waits}`,
           );
           return;
         }
@@ -223,7 +236,7 @@ export const requireFetchTimeout = defineDiagnostic({
 
         ctx.report(
           node,
-          "This `fetch` passes options but no `signal`. Node waits five minutes for a stalled upstream before it gives up, holding the request and its connection the whole time.",
+          `This \`fetch\` passes options but no \`signal\`. ${waits}`,
         );
       },
 

@@ -10,13 +10,13 @@ describe("no-unbounded-promise-all: only elements that start async work", () => 
   const R = "no-unbounded-promise-all";
   test("silent when every element settles synchronously", () => {
     expectSilent(R, `async function f(rows, out) { await Promise.all(rows.map((r) => { if (out[r.id]) out[r.id].a = parse(r.a); })); }`);
-    expectSilent(R, `async function f(users) { return Promise.all(users.map(async (u) => ({ id: u.id, name: format(u.name) }))); }`);
+    expectSilent(R, `async function f(rows) { return Promise.all(rows.map(async (u) => ({ id: u.id, name: format(u.name) }))); }`);
     expectSilent(R, `async function f(ps) { return Promise.all(ps.map(async (p) => { const s = svc.migrate(p); return { id: p.id, s }; })); }`);
   });
   test("fires when an element awaits, returns a call, or starts one", () => {
     expectFires(R, `async function f(ids) { return Promise.all(ids.map((id) => fetch("/u/" + id))); }`);
     expectFires(R, `async function f(ids) { return Promise.all(ids.map(async (id) => { const u = await db.find(id); return u; })); }`);
-    expectFires(R, `async function f(subs) { await Promise.all(subs.map(async (s) => { sendWebhook(s.url); })); }`);
+    expectFires(R, `async function f(rows) { await Promise.all(rows.map(async (s) => { sendWebhook(s.url); })); }`);
     expectFires(R, `async function f(ids) { return Promise.all(ids.map((id) => (cached[id] ? cached[id] : load(id)))); }`);
   });
 });

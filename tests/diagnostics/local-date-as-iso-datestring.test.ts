@@ -119,7 +119,9 @@ describe("no-local-date-as-iso-datestring", () => {
     });
 
     test("a truncation that is not the date part", () => {
-      silent(`const s = new Date(y, m, 1).toISOString().slice(0, 7);`);
+      // Mid-month, one day earlier is still the same month. The first is another matter (phase28-audit).
+      silent(`const s = new Date(y, m, 15).toISOString().slice(0, 7);`);
+      silent(`const s = new Date(y, m, 1).toISOString().slice(0, 4);`);
     });
 
     test("a binding reassigned to something else is unknown", () => {

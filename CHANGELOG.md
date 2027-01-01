@@ -11,6 +11,42 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: a reason to believe the list is long, and code that nothing calls
+
+300 findings nobody had read were drawn from the same 73 projects, after the main changes
+below: 249 of them (83%) were right and worth acting on, against 78% in the sample before.
+SQL injection was right in 92 of 95. Weakest were `require-pagination-limit` (7 of 13),
+`no-unbounded-promise-all` (11 of 19) and `no-tainted-sink-via-helper` (13 of 18). The
+causes that repeat were fixed after that count. In all, 3,621 findings became 3,395.
+Covered by `tests/diagnostics/phase28-*.test.ts` and `tests/engine/phase28-uncalled.test.ts`.
+
+- **A finding in a function that nothing calls says so.** Its route is commented out, or
+  its only call sits under `if (false)`. It stays in the report as a warning, in every
+  format, with the name of the function. Nothing is claimed for what a framework or
+  another package of the workspace may call.
+- **`no-unbounded-promise-all` needs a reason to believe the list is long**: it came with
+  the request, from a query without a limit, or is named for a whole table. This removed
+  more than half of its findings. Of 70 that went, read one by one, 48 were harmless and 18
+  were real; 7 of those are reported again and 11 are not.
+- **`no-circular-imports` reports a knot of files once**, at the import whose removal frees
+  the most of them, and names the others. An import read while its module loads is still
+  reported on its own.
+- **SQL injection.** ClickHouse reads `\'` as a quote, so doubling the quotes alone is not
+  escaping there. Request text that is replaced only under a condition is followed. Through
+  helpers, a caller whose fixed arguments lead to another branch is no longer the one named,
+  and an id MongoDB has just found is not reported.
+- **Passwords and keys in logs**: inside an object that is logged, and through the project's
+  own log functions.
+- `no-error-response-with-success-status` finds the helper that answers 200 for every
+  failure, once, with the number of `catch` blocks that use it, and a failure written in the
+  `catch` and sent after it.
+- `express-async-handler-unprotected` finds a `try` that starts too late.
+- `no-local-date-as-iso-datestring` finds the month that comes out one too early.
+- `no-timing-unsafe-secret-compare` sees through `String(…)` and `.trim()`, and leaves the
+  webhook handshake alone. `no-error-leak-to-client` knows `NextResponse.json`.
+- Smaller fixes in `no-query-in-loop`, `no-throw-literal`, `no-hardcoded-secret-literal`,
+  `no-missing-stream-error-handler` and `require-fetch-timeout`.
+
 ### Accuracy: a second, untouched sample, and a crash that looked like a clean file
 
 300 findings nobody had read were drawn from the same 73 projects: 234 of them (78%) were

@@ -154,7 +154,7 @@ describe("require-fetch-timeout", () => {
 
 describe("no-unbounded-promise-all: a list filled a fixed number of times", () => {
   const code = (loop: string, push = "codes.push(code())") => `const COUNT = 10;
-async function backup(users) {
+async function backup(rows) {
   const codes = [];
   ${loop} { ${push}; }
   return Promise.all(codes.map((c) => bcrypt.hash(c, 10)));
@@ -163,10 +163,10 @@ async function backup(users) {
   it("is silent only when the code fixes the count", () => {
     const RULE = "no-unbounded-promise-all";
     expectSilent(RULE, code("for (let i = 0; i < COUNT; i++)"));
-    expectFires(RULE, code("for (let i = 0; i < users.length; i++)"));
-    expectFires(RULE, code("for (const user of users)"));
-    expectFires(RULE, code("for (let i = 0; i < COUNT; i++)", "codes.push(...users)"));
-    expectFires(RULE, code("for (const user of users) for (let i = 0; i < COUNT; i++)"));
+    expectFires(RULE, code("for (let i = 0; i < rows.length; i++)"));
+    expectFires(RULE, code("for (const user of rows)"));
+    expectFires(RULE, code("for (let i = 0; i < COUNT; i++)", "codes.push(...rows)"));
+    expectFires(RULE, code("for (const user of rows) for (let i = 0; i < COUNT; i++)"));
   });
 });
 

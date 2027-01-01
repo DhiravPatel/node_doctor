@@ -75,7 +75,7 @@ describe("no-unbounded-promise-all reads the helper before blaming it", () => {
 
   it("follows a helper through a second one, and stops at one that queries", async () => {
     const files = (last: string) => ({
-      "a.js": 'import { sign } from "./b.js"; export const run = (xs) => Promise.all(xs.map((x) => sign(x)));',
+      "a.js": 'import { sign } from "./b.js"; export const run = (rows) => Promise.all(rows.map((x) => sign(x)));',
       "b.js": 'import { path } from "./c.js"; export async function sign(x) { return await path(x.key); }',
       "c.js": last,
     });
@@ -86,19 +86,19 @@ describe("no-unbounded-promise-all reads the helper before blaming it", () => {
   it("judges a nested Promise.all by its own callback", async () => {
     const files = (inner: string) => ({
       "media.js": helper("return `/cdn/${key}`;"),
-      "ads.js": controller.replace("await this.imageUrl(row.key)", `await Promise.all(row.images.map(async (i) => ${inner}))`),
+      "ads.js": controller.replace("await this.imageUrl(row.key)", `await Promise.all(row.image_ids.map(async (i) => ${inner}))`),
     });
     assert.deepEqual(await linesOf(await project(files("({ url: await this.imageUrl(i) })")), FANOUT), []);
     assert.equal((await linesOf(await project(files("({ url: await axios.get(i) })")), FANOUT)).length, 2);
   });
 
   it("does not mistake recursion for proof", async () => {
-    const dir = await project({ "a.js": "async function walk(n) { return walk(n.next); }\nexport const run = (xs) => Promise.all(xs.map((x) => walk(x)));" });
+    const dir = await project({ "a.js": "async function walk(n) { return walk(n.next); }\nexport const run = (rows) => Promise.all(rows.map((x) => walk(x)));" });
     assert.deepEqual(await linesOf(dir, FANOUT), ["a.js:2"]);
   });
 
   it("treats a database `find` as work and an array `find` as not", async () => {
-    const file = (body: string) => ({ "a.js": `const pick = async (x) => { ${body} };\nexport const run = (xs) => Promise.all(xs.map((x) => pick(x)));` });
+    const file = (body: string) => ({ "a.js": `const pick = async (x) => { ${body} };\nexport const run = (rows) => Promise.all(rows.map((x) => pick(x)));` });
     assert.deepEqual(await linesOf(await project(file("return x.tags.find((t) => t.on);")), FANOUT), []);
     assert.deepEqual(await linesOf(await project(file("return Model.find({ x });")), FANOUT), ["a.js:2"]);
   });
@@ -114,7 +114,7 @@ describe("no-unbounded-promise-all reads the helper before blaming it", () => {
   });
 
   it("reads a helper in the same file when only one file is given", () => {
-    const code = (body: string) => `const url = async (k) => ${body};\nexport const run = (xs) => Promise.all(xs.map((x) => url(x)));`;
+    const code = (body: string) => `const url = async (k) => ${body};\nexport const run = (rows) => Promise.all(rows.map((x) => url(x)));`;
     expectSilent(FANOUT, code("`/x/${k}`"));
     expectFires(FANOUT, code("fetch(k)"));
   });

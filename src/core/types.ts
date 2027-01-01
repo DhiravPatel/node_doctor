@@ -90,6 +90,8 @@ export interface Finding {
   confidence: Confidence;
   /** A corrective hint when a nearby disable comment almost matched (near-miss). */
   suppressionHint?: string;
+  /** The function this is in, when nothing in the project calls it. The finding is then a warning at most. */
+  uncalled?: string;
   /**
    * Position-independent identity (diagnostic + message + triggering code),
    * used by the baseline delta so a line shift or file move doesn't read as a
@@ -97,6 +99,9 @@ export interface Finding {
    */
   evidenceKey?: string;
 }
+
+/** What to say beside a finding in code that nothing runs, or an empty string. */
+export const uncalledNote = (f: Pick<Finding, "uncalled">): string => (f.uncalled ? `nothing in this project calls ${f.uncalled}()` : "");
 
 /** Per-finding sharpening a diagnostic may apply at report time. */
 export interface ReportOverrides {

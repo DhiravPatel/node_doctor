@@ -157,8 +157,8 @@ describe("no-timing-unsafe-secret-compare and stored hashes", () => {
 
 describe("no-unbounded-promise-all", () => {
   it("does not count loading the program's own modules as fan-out", () => {
-    expectSilent("no-unbounded-promise-all", "const run = (files) => Promise.all(files.map(async (f) => await import(f)));");
-    expectFires("no-unbounded-promise-all", "const run = (files) => Promise.all(files.map(async (f) => { const m = await import(f); await m.start(); }));");
+    expectSilent("no-unbounded-promise-all", "const run = (rows) => Promise.all(rows.map(async (f) => await import(f)));");
+    expectFires("no-unbounded-promise-all", "const run = (rows) => Promise.all(rows.map(async (f) => { const m = await import(f); await m.start(); }));");
   });
 });
 

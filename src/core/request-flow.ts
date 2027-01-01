@@ -12,7 +12,7 @@
 import type { AstNode } from "./types.ts";
 import type { ModuleFacts, ProjectGraph } from "./graph.ts";
 import type { Binding } from "./scope.ts";
-import { getCalleeName, getMethodName, getPropertyValue } from "./ast.ts";
+import { getCalleeName, getMethodName, getPropertyValue, unwrapChain } from "./ast.ts";
 import { enclosingFunction, isRawRequestData, requestText, type RequestDataContext } from "./request-data.ts";
 import { ALWAYS_SHELL, enablesShell, isChildProcessCall, OPTIONAL_SHELL } from "./shell.ts";
 import { injectedPart, interpolatedParts, textPieces, writesTo } from "./sql-text.ts";
@@ -35,6 +35,8 @@ export interface TaintedSinkSite {
   /** The sink call, from the graph's AST: report it by offset. */
   node: AstNode;
   kind: "eval" | "shell" | "sql" | "path" | "url";
+  /** SQL for ClickHouse, with the quotes doubled and the backslashes left. */
+  halfEscaped?: boolean;
   /** Hop labels: handler → … → the function holding the sink. */
   via: string[];
   hops: TaintHop[];
@@ -102,6 +104,7 @@ const codePart = (call: AstNode, ctx: RequestDataContext): AstNode | null => {
 
 interface Sink {
   kind: TaintedSinkSite["kind"];
+  halfEscaped?: boolean;
   part: AstNode;
   /** Where to read the names in `part`. */
   ctx: RequestDataContext;
@@ -115,7 +118,7 @@ const sinkAt = (call: AstNode, ctx: RequestDataContext, seen?: ReadonlySet<AstNo
   const shell = shellPart(call, name, ctx);
   if (shell) return { kind: "shell", part: shell, ctx };
   const sql = injectedPart(call, name, ctx, seen);
-  if (sql) return { kind: "sql", part: sql.node, ctx: sql.ctx };
+  if (sql) return { kind: "sql", part: sql.node, ctx: sql.ctx, halfEscaped: sql.halfEscaped };
   const path = pathPart(call, ctx);
   if (path) return { kind: "path", part: path, ctx };
   const host = hostPart(call, ctx);
@@ -143,11 +146,56 @@ interface Step {
   facts: ModuleFacts;
 }
 
+/** One call that hands request text to a parameter: the functions it went through, and the call itself. */
+interface Way {
+  steps: Step[];
+  call: AstNode;
+}
+/** Callers remembered per parameter. Enough to find one that reaches the query. */
+const MAX_WAYS = 24;
+
+/**
+ * Can `test` come out as `wanted` when this call is what started the function?
+ * `save("9", id)` never reaches what stands under `if (type == 6)`.
+ */
+const canBe = (raw: AstNode, wanted: boolean, fn: AstNode, call: AstNode, facts: ModuleFacts): boolean => {
+  const test = unwrapChain(raw)!;
+  if (test.type === "UnaryExpression" && test.operator === "!") return canBe(test.argument, !wanted, fn, call, facts);
+  if (test.type === "LogicalExpression" && test.operator !== "??") {
+    const [l, r] = [canBe(test.left, wanted, fn, call, facts), canBe(test.right, wanted, fn, call, facts)];
+    return (test.operator === "&&") === wanted ? l && r : l || r;
+  }
+  if (test.type !== "BinaryExpression" || !/^[!=]==?$/.test(test.operator)) return true;
+  const [name, literal] = test.left.type === "Identifier" ? [test.left, test.right] : [test.right, test.left];
+  if (name.type !== "Identifier" || literal.type !== "Literal") return true;
+  const at = (fn.params as AstNode[]).findIndex((p) => p.type === "Identifier" && p.name === name.name);
+  const binding = facts.scope.resolveIdentifier(name);
+  if (at === -1 || binding?.kind !== "param" || binding.declNode.parent !== fn || writesTo(binding, facts).length > 0) return true;
+  const args = call.arguments as AstNode[];
+  if (args.slice(0, at + 1).some((a) => a.type === "SpreadElement")) return true;
+  const given = args[at];
+  if (given?.type !== "Literal") return true;
+  // eslint-disable-next-line eqeqeq -- the test in the code may be loose, so this must be too
+  const same = test.operator.length === 3 ? given.value === literal.value : given.value == literal.value;
+  return (test.operator.startsWith("=") === same) === wanted;
+};
+
+/** Do the branches around the query leave room for this call to get there? */
+const reaches = (sink: AstNode, { steps, call }: Way): boolean => {
+  const { fn, facts } = steps.at(-1)!;
+  for (let n = sink, by = n.parent; by && n !== fn; n = by, by = by.parent) {
+    if ((by.type === "IfStatement" || by.type === "ConditionalExpression") && n !== by.test && !canBe(by.test as AstNode, n === by.consequent, fn, call, facts)) return false;
+  }
+  return true;
+};
+
 export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkSite[] => {
   const files = [...graph.modules.keys()].sort();
   const raw = new Set<Binding>();
   /** Parameter → the functions its text went through to reach it, its own last. */
   const pathTo = new Map<Binding, Step[]>();
+  /** Every call found to fill a parameter, the first of them being `pathTo`. */
+  const waysTo = new Map<Binding, Way[]>();
   const calls = new Map<string, AstNode[]>();
   const created = new Map<string, AstNode[]>();
   const contexts = new Map<string, RequestDataContext>();
@@ -163,7 +211,7 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
   }
 
   /** Mark the names one parameter binds, given what is passed for it. True if any is new. */
-  const receive = (param: AstNode, arg: AstNode, callee: ModuleFacts, from: RequestDataContext, at: { caller: Step | null; callee: Step }): boolean => {
+  const receive = (param: AstNode, arg: AstNode, callee: ModuleFacts, from: RequestDataContext, at: { caller: Step | null; callee: Step; call: AstNode }): boolean => {
     if (param.type === "AssignmentPattern") return receive(param.left, arg, callee, from, at);
     if (param.type === "TSParameterProperty") return receive(param.parameter, arg, callee, from, at);
     if (param.type === "ObjectPattern") {
@@ -178,11 +226,17 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
     }
     if (param.type !== "Identifier") return false;
     const binding = callee.scope.resolveIdentifier(param);
-    const text = binding && !raw.has(binding) ? requestText(arg, from, writesTo) : null;
+    if (!binding) return false;
+    const ways = waysTo.get(binding) ?? [];
+    if (ways.length >= MAX_WAYS || ways.some((w) => w.call === at.call)) return false;
+    const text = requestText(arg, from, writesTo);
     if (!text) return false;
-    raw.add(binding!);
     // The way this very value came, which another argument of the same call may not share.
-    pathTo.set(binding!, [...((text.through && pathTo.get(text.through)) ?? (at.caller ? [at.caller] : [])), at.callee]);
+    const steps = [...((text.through && pathTo.get(text.through)) ?? (at.caller ? [at.caller] : [])), at.callee];
+    waysTo.set(binding, [...ways, { steps, call: at.call }]);
+    if (raw.has(binding)) return false;
+    raw.add(binding);
+    pathTo.set(binding, steps);
     return true;
   };
 
@@ -202,7 +256,7 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
         if (!target) continue;
         const { fn, module: callee } = target;
         const caller = enclosingFunction(call);
-        const at = { caller: caller && { fn: caller, facts }, callee: { fn, facts: callee } };
+        const at = { caller: caller && { fn: caller, facts }, callee: { fn, facts: callee }, call };
         let grew = false;
         for (const [i, param] of (fn.params as AstNode[]).entries()) {
           if (!args[i] || args[i]!.type === "SpreadElement") break;
@@ -232,14 +286,18 @@ export const collectInjectionsThroughCalls = (graph: ProjectGraph): TaintedSinkS
       const { kind, part } = sink;
       seen.add(part);
       const { through } = requestText(part, sink.ctx, writesTo) ?? { through: null };
-      const trail = (through && pathTo.get(through)) ?? [];
-      if (trail.some((t) => isGuarded(t.fn, kind, { ...contexts.get(t.facts.filePath)!, rawParams: raw }))) continue;
+      const isOpen = (steps: Step[]): boolean => !steps.some((t) => isGuarded(t.fn, kind, { ...contexts.get(t.facts.filePath)!, rawParams: raw }));
+      // Of all the callers, one that gets here: others may pass a type that leads elsewhere.
+      const way = through && waysTo.get(through)?.find((w) => reaches(call, w) && isOpen(w.steps));
+      if (through && !way) continue;
+      const trail = way ? way.steps : [];
       const hops = trail.map((t) => hopFor(t.fn, t.facts));
       sites.push({
         filePath: file,
         normalizedFilePath: facts.normalizedFilePath,
         node: call,
         kind,
+        ...(sink.halfEscaped && { halfEscaped: true }),
         via: hops.map((h) => h.label),
         hops,
         value: facts.sourceText.slice(part.start, part.end).replace(/\s+/g, " "),

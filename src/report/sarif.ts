@@ -7,6 +7,7 @@
  */
 
 import type { Finding } from "../core/types.ts";
+import { uncalledNote } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
 
 const sarifLevel = (severity: string): "error" | "warning" =>
@@ -48,7 +49,7 @@ export const toSarif = (report: ScanReport, options: SarifOptions = {}): string 
   const results = report.findings.map((d: Finding) => ({
     ruleId: d.diagnostic,
     level: sarifLevel(d.severity),
-    message: { text: d.message },
+    message: { text: d.uncalled ? `${d.message} (${uncalledNote(d)})` : d.message },
     locations: [
       {
         physicalLocation: {

@@ -1,4 +1,5 @@
 import { defineDiagnostic } from "../../core/types.ts";
+import { classifyFileContext } from "../../core/file-context.ts";
 import type { AstNode, Visitors, DiagnosticContext } from "../../core/types.ts";
 
 /**
@@ -97,6 +98,8 @@ export const noThrowLiteral = defineDiagnostic({
     "Throw an Error instance: `throw new Error(message)` (or a subclass). Only an Error carries a stack trace, satisfies `instanceof Error` handlers, and serializes to a readable message.",
   create: (ctx): Visitors => ({
     ThrowStatement: (node) => {
+      // A test throws the odd value on purpose, to see what the code under test makes of it.
+      if (classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test") return;
       const arg = node.argument as AstNode | null | undefined;
       if (!arg) return;
 

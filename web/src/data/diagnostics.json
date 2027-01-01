@@ -1948,7 +1948,7 @@
       "requiresAny": [],
       "disabledWhen": [],
       "optIn": false,
-      "recommendation": "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips for one request."
+      "recommendation": "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips, one after another."
     },
     {
       "id": "no-race-without-timeout",

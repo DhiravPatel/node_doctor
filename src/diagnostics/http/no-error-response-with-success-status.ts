@@ -62,6 +62,16 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * file: `buildContext(request)` returns `{ error }` to its caller, not to the client. A
  * method that takes `next` is middleware, whose return value Adonis drops.
  *
+ * **A variable the catch fills, sent after the `try`.** `catch (e) { result.error = e.message }
+ * res.json(result)` is the same answer one line further down. Only when the catch neither
+ * answers nor leaves, and nothing touches the variable or the status on the way.
+ *
+ * **A helper that always says 200.** `catch (e) { return this.errorResponse(response, "Failed") }`,
+ * with `response.status(200).json({ status: false, … })` in the helper of the same file. It
+ * is reported once, at the helper, with the number of catches that use it. A helper with a
+ * comment that gives the 200 as the contract is silent, and so is one that is never
+ * called from a catch: a validation message is another question.
+ *
  * **A status set further out counts.** After `res.status(500)` in a catch, a send in a
  * `try`/`catch` nested below it is a 500 too, when that call always runs first.
  *
@@ -193,6 +203,8 @@ const consequences =
   "Every layer that reads the status instead of the body then agrees nothing went wrong: `res.ok` is true and axios resolves, so the client's error branch never runs; APM, load balancers and uptime checks record a success, so the endpoint shows a 100% success rate while it is failing and no alert fires; retry and circuit-breaker middleware treat 200 as terminal. The `success: false` in the body is read by none of them. Return 500 for an unexpected failure, or a 4xx the caller can act on.";
 
 /** A comment that gives the 200 as a choice. `// TODO: this should not be 200` does not. */
+const SAYS_200_RE = /\b200\b/;
+const IS_COMPLAINT_RE = /\b(?:todo|fixme|hack|should|wrong|bug)\b/i;
 const CHOSEN_200_RE = /\b(?:returned? (?:as|with)|answer(?:ed)? with|always|keep|deliberately|intentionally)\s+(?:a |an |http |status )*200\b|\b200\b[^.\n]*\b(?:on purpose|by design|deliberate(?:ly)?|intentional(?:ly)?)\b/i;
 
 export const noErrorResponseWithSuccessStatus = defineDiagnostic({
@@ -275,8 +287,12 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
       for (let at = node, parent = node.parent; parent && at !== clause; at = parent, parent = parent.parent) {
         if (parent.type === "BlockStatement") before.unshift((parent.body as AstNode[]).slice(0, (parent.body as AstNode[]).indexOf(at)));
       }
+      return fieldsSetBy(before.flat(), isSent);
+    };
+
+    const fieldsSetBy = (statements: AstNode[], isSent: (n: AstNode | undefined) => boolean): Field[] => {
       const fields = new Map<string, AstNode | undefined>();
-      for (const statement of before.flat()) {
+      for (const statement of statements) {
         const set = statement.type === "ExpressionStatement" ? (statement.expression as AstNode) : null;
         if (set?.type !== "AssignmentExpression" || set.operator !== "=") continue;
         const left = set.left as AstNode;
@@ -331,8 +347,91 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
     /** Bodies filled in by assignment, reported together at the end of the file. */
     const filledIn: Array<{ node: AstNode; name: string; status: number }> = [];
 
+    /**
+     * `catch (e) { result.error = e.message } … res.json(result)`: the send that carries what
+     * this catch wrote, when it is the first thing done with the response after the `try`.
+     */
+    const sendAfter = (clause: AstNode): AstNode | null => {
+      const attempt = clause.parent as AstNode;
+      const block = attempt.parent?.type === "BlockStatement" ? (attempt.parent.body as AstNode[]) : [];
+      const next = [...((attempt.finalizer?.body as AstNode[] | undefined) ?? []), ...block.slice(block.indexOf(attempt) + 1)];
+      const leaves = (n: AstNode): boolean => /^(?:Return|Throw|Break|Continue)Statement$/.test(n.type) || (n.type === "CallExpression" && isOnResponse(n)) || assignedStatus(n) !== null;
+      if (next.length === 0 || findDescendant(clause.body, leaves, isFunctionLike)) return null;
+      // `res.status(400)` on its own in the `try`, and then it threw: nobody knows which status is left.
+      if (findDescendant(attempt.block as AstNode, (n) => assignedStatus(n) !== null || (n.type === "ExpressionStatement" && n.expression.type === "CallExpression" && isOnResponse(n.expression) && STATUS_SETTERS.has(getMethodName(n.expression) ?? "")), isFunctionLike)) return null;
+      const passed: AstNode[] = [];
+      for (const statement of next) {
+        const call = unwrapChain((statement.type === "ExpressionStatement" ? statement.expression : statement.type === "ReturnStatement" ? statement.argument : null) as AstNode | null);
+        const method = call?.type === "CallExpression" ? (getMethodName(call) ?? "") : "";
+        if (call && method && (isResponseCall(call, method, BODY_SINKS) || isNamedSuccess(call, method))) {
+          const sent = (call.arguments as AstNode[])[0];
+          if (sent?.type !== "Identifier") return null;
+          const variable = ctx.scope.resolveIdentifier(sent);
+          const isSent = (n: AstNode | undefined): boolean => n?.type === "Identifier" && n.name === sent.name && ctx.scope.resolveIdentifier(n) === variable;
+          const isWrite = (n: AstNode): boolean => n.type === "AssignmentExpression" && (isSent(n.left) || (n.left.type === "MemberExpression" && isSent(n.left.object)));
+          if (passed.some((s) => findDescendant(s, isWrite))) return null;
+          const fields = fieldsSetBy(clause.body.body as AstNode[], isSent);
+          const { failed, graphql } = fieldsDeclareFailure(fields);
+          return !graphql && (failed || fields.some(([, value]) => value !== undefined && carriesCaughtError(value))) ? call : null;
+        }
+        if (leaves(statement) || findDescendant(statement, leaves, isFunctionLike)) return null;
+        passed.push(statement);
+      }
+      return null;
+    };
+
+    /** The function of this file that `this.x(…)` or `x(…)` runs. */
+    const ownFunction = (call: AstNode): AstNode | null => {
+      const callee = unwrapChain(call.callee as AstNode);
+      if (callee?.type === "Identifier") {
+        const binding = ctx.scope.resolveIdentifier(callee);
+        const fn = binding?.kind === "function" ? binding.declNode : constInitializer(binding);
+        return isFunctionLike(fn) ? fn : null;
+      }
+      if (callee?.type !== "MemberExpression" || callee.computed || callee.object?.type !== "ThisExpression") return null;
+      const owner = findAncestor(call, (n) => n.type === "ClassBody");
+      const member = (owner?.body as AstNode[] | undefined)?.find((m) => !m.computed && m.key?.name === callee.property.name);
+      return isFunctionLike(member?.value as AstNode | undefined) ? (member!.value as AstNode) : null;
+    };
+
+    const fixedAnswers = new Map<AstNode, { call: AstNode; status: number } | null>();
+
+    /** Every answer this function gives is a failure with a 2xx written out: the first of them. */
+    const fixedFailure = (fn: AstNode): { call: AstNode; status: number } | null => {
+      const before = fixedAnswers.get(fn);
+      if (before !== undefined) return before;
+      const sends = collectDescendants(fn.body, (n) => {
+        const method = n.type === "CallExpression" ? getMethodName(n) : null;
+        return !!method && (isResponseCall(n, method, BODY_SINKS) || isNamedSuccess(n, method));
+      }, isFunctionLike, true);
+      const statuses = sends.map((n) => NAMED_SUCCESS.get(getMethodName(n) ?? "") ?? chainedStatus(n));
+      const says = sends.map((n) => {
+        const sent = (n.arguments as AstNode[])[0];
+        return sent?.type === "ObjectExpression" ? fieldsDeclareFailure(fieldsOf(sent)) : null;
+      });
+      const isFixed = statuses.every((s) => s !== null && isProvenSuccess(s)) && says.every((s) => s?.failed && !s.graphql);
+      const answer = sends[0] && isFixed && !isContract(fn) ? { call: sends[0], status: statuses[0] as number } : null;
+      fixedAnswers.set(fn, answer);
+      return answer;
+    };
+
+    /** A comment on or in the helper that mentions the 200 and does not complain about it. */
+    const isContract = (fn: AstNode): boolean => {
+      const owner = fn.parent?.type === "MethodDefinition" || fn.parent?.type === "PropertyDefinition" ? fn.parent : fn;
+      const above = /(?:\/\*(?:(?!\*\/)[\s\S])*\*\/|(?:\/\/[^\n]*\n\s*)+)\s*(?:(?:export|const|let|async|private|protected|public|static|\w+\s*=)\s*)*$/.exec(ctx.sourceText.slice(Math.max(0, owner.start - 1500), owner.start))?.[0] ?? "";
+      const inside = ctx.sourceText.slice(owner.start, owner.end).match(/\/\/.*|\/\*[\s\S]*?\*\//g) ?? [];
+      return [above, ...inside].some((c) => SAYS_200_RE.test(c) && !IS_COMPLAINT_RE.test(c));
+    };
+
+    /** Helpers that answer a catch with a fixed 2xx, and how many catches use each. */
+    const helpers = new Map<AstNode, { call: AstNode; status: number; catches: Set<AstNode> }>();
+
     /** `return { … }` in a catch, to the clause it is in. */
     const returnedInCatch = new Map<AstNode, AstNode>();
+    /** Sends after the `try` that carry what its catch wrote. */
+    const sentLater: Array<[call: AstNode, clause: AstNode]> = [];
+    /** Calls in a catch, one of which may be to a helper that answers. */
+    const answeringCalls: Array<[call: AstNode, clause: AstNode]> = [];
     /** Every `this.x` in the file. */
     let ownMembers: Set<string> | null = null;
     const actions = new Map<AstNode, boolean>();
@@ -388,6 +487,8 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
             // An inner clause comes later and takes over the returns that are its own.
             for (const statement of collectDescendants(body, (n) => n.type === "ReturnStatement", isFunctionLike)) returnedInCatch.set(statement, clause);
           }
+          const later = graphqlFile ? null : sendAfter(clause);
+          if (later) sentLater.push([later, clause]);
           for (const call of collectDescendants(body, (n) => n.type === "CallExpression" || n.type === "AssignmentExpression")) {
             if (call.type === "AssignmentExpression") {
               const status = assignedStatus(call);
@@ -396,6 +497,7 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
             }
             const method = getMethodName(call);
             if (method === null) continue;
+            if (!graphqlFile && call.arguments.length > 0) answeringCalls.push([call, clause]);
             // A status set as its own statement — `res.status(500); res.json(…)`.
             if (isResponseCall(call, method, STATUS_SETTERS)) {
               const arg = ((call.arguments as AstNode[] | undefined) ?? [])[0];
@@ -461,6 +563,27 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
       },
 
       "Program:exit": () => {
+        for (const [call, clause] of answeringCalls) {
+          // The status may be set before the helper is called, and then the helper sets it again: its own counts.
+          if (!(call.arguments as AstNode[]).some((a) => /^(?:res|response|reply|ctx)$/.test(String(a.name)))) continue;
+          const fn = ownFunction(call);
+          const fixed = fn && !isInside(call, fn) ? fixedFailure(fn) : null;
+          if (!fixed || isDeliberate(call)) continue;
+          const known = helpers.get(fn!) ?? { ...fixed, catches: new Set() };
+          known.catches.add(clause);
+          helpers.set(fn!, known);
+        }
+        for (const { call, status, catches } of helpers.values()) {
+          ctx.report(
+            call,
+            `This helper answers with HTTP ${status}, and ${catches.size === 1 ? "a `catch`" : `${catches.size} \`catch\` blocks`} in this file ${catches.size === 1 ? "uses" : "use"} it to report a failure. ${consequences}`,
+          );
+        }
+        for (const [call, clause] of sentLater) {
+          const status = NAMED_SUCCESS.get(getMethodName(call) ?? "") ?? chainedStatus(call) ?? statusInCatch(clause);
+          if (isProvenSuccess(status) && !isDeliberate(call)) filledIn.push({ node: call, name: String((call.arguments as AstNode[])[0]!.name), status });
+        }
+        filledIn.sort((a, b) => a.node.start - b.node.start);
         const first = filledIn[0];
         if (!first) return;
         const more = filledIn.length - 1;
@@ -470,6 +593,10 @@ export const noErrorResponseWithSuccessStatus = defineDiagnostic({
         );
       },
     };
+
+    function isInside(node: AstNode, fn: AstNode): boolean {
+      return findAncestor(node, (n) => n === fn) !== null;
+    }
 
     /** `result.error = err.message` before `res.send(result)`. */
     function fillsInFailure(sent: AstNode, node: AstNode, clause: AstNode): boolean {

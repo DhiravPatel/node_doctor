@@ -58,7 +58,8 @@ describe("no-error-response-with-success-status: a body filled in by the catch",
 
   it("reads a whole object put into the variable", () => {
     const code = (value: string) => `async function h(req, res) { let out; try { out = await load(); } catch (e) { out = ${value}; } res.send(out); }`;
-    expectSilent(RULE, code(`{ error: e.message }`)); // sent outside the catch, together with real data
+    expectFires(RULE, code(`{ error: e.message }`)); // one line further down, still a failure sent as a 200
+    expectSilent(RULE, code(`{ rows: [] }`));
     const inside = (value: string) => `async function h(req, res) { let out; try { res.send(await load()); } catch (e) { out = ${value}; res.send(out); } }`;
     expectFires(RULE, inside(`{ error: "failed" }`));
     expectSilent(RULE, inside(`{ data: [] }`));

@@ -134,6 +134,19 @@ const TEST_OR_FIXTURE =
 const literalNumber = (node: AstNode | null | undefined): number | null =>
   node?.type === "Literal" && typeof node.value === "number" ? node.value : null;
 
+/** `.slice(0, 10)` keeps the date, `.slice(0, 7)` the month. */
+const cutsTo = (call: AstNode, length: number): boolean => {
+  const args = (call.arguments as AstNode[] | undefined) ?? [];
+  return /^(?:slice|substring|substr)$/.test(getMethodName(call) ?? "") && args.length === 2 && literalNumber(args[0]) === 0 && literalNumber(args[1]) === length;
+};
+
+/** `new Date(y, m, 1)`, `new Date(y, m)`: one day earlier is another month. Any other day is still the same one. */
+const isFirstOfMonth = (raw: AstNode | null | undefined, scope: DiagnosticContext["scope"]): boolean => {
+  const made = raw?.type === "Identifier" ? constInitializer(scope.resolveIdentifier(raw)) : raw;
+  const args = made?.type === "NewExpression" ? (made.arguments as AstNode[]) : [];
+  return args.length === 2 || (args.length === 3 && literalNumber(args[2]) === 1);
+};
+
 /** `new Date(a, b)` / `new Date(a, b, c)` — local wall-clock midnight. */
 const isLocalMidnightConstruction = (node: AstNode | null | undefined): boolean => {
   if (!node || node.type !== "NewExpression") return false;
@@ -167,7 +180,9 @@ const receiverIdentifier = (call: AstNode): AstNode | null => {
  * Is this `toISOString()` call truncated to exactly the `YYYY-MM-DD` part?
  * That truncation is the proof the value is being used as a calendar date.
  */
-const truncatesToDatePart = (isoCall: AstNode): boolean => {
+const truncatesToDatePart = (isoCall: AstNode, scope: DiagnosticContext["scope"]): boolean => {
+  const end = isoCall.parent?.parent as AstNode | undefined;
+  if (end?.type === "CallExpression" && cutsTo(end, 7)) return isFirstOfMonth(isoCall.callee.object as AstNode | undefined, scope);
   const member = isoCall.parent as AstNode | undefined;
   if (member?.type !== "MemberExpression" || member.object !== isoCall) return false;
   const property = member.property as AstNode | undefined;
@@ -178,7 +193,7 @@ const truncatesToDatePart = (isoCall: AstNode): boolean => {
   const method = String(property.name);
 
   if (method === "slice" || method === "substring" || method === "substr") {
-    return args.length === 2 && literalNumber(args[0]) === 0 && literalNumber(args[1]) === 10;
+    return cutsTo(outerCall, 10);
   }
 
   if (method === "replace") {
@@ -396,6 +411,13 @@ export const noLocalDateAsIsoDatestring = defineDiagnostic({
 
     const reportMidnight = (node: AstNode, date: AstNode, method: string, what: string): void => {
       if (alreadyReported(date)) return;
+      if (cutsTo(node.parent?.parent as AstNode, 7)) {
+        ctx.report(
+          node,
+          `${what} is midnight **local** time on the first of a month, and \`.${method}()\` renders **UTC**, so east of Greenwich this is the PREVIOUS month: in India \`new Date(2026, 7, 1)\` gives \`2026-07\`. Everything keyed by it is one month off. It looks right on a UTC machine. Use \`Date.UTC(…)\`, or build the key from \`getFullYear()\` and \`getMonth() + 1\`.`,
+        );
+        return;
+      }
       ctx.report(
         node,
         `${what} is midnight **local** time, and \`.${method}()\` renders **UTC** — so east of Greenwich this truncates to the PREVIOUS day. Measured on the month-range idiom: \`Asia/Kolkata\`, \`Europe/Berlin\` and \`Australia/Sydney\` all produced \`2026-07-31 .. 2026-08-30\` where \`2026-08-01 .. 2026-08-31\` was meant. The \`new Date(y, m + 1, 0)\` form is the costly one — the bound silently excludes the last day of the month. Nothing throws, and it is correct on a UTC or US-hosted CI box, which is why it survives review. Use \`Date.UTC(…)\`, or format the local date without going through UTC.`,
@@ -414,7 +436,7 @@ export const noLocalDateAsIsoDatestring = defineDiagnostic({
         if (inert !== false) return;
         const method = getMethodName(node);
         if (method === null || !UTC_SERIALIZERS.has(method)) return;
-        if (!truncatesToDatePart(node)) return;
+        if (!truncatesToDatePart(node, ctx.scope)) return;
 
         const callee = node.callee as AstNode | undefined;
         if (callee?.type !== "MemberExpression") return;
@@ -426,7 +448,11 @@ export const noLocalDateAsIsoDatestring = defineDiagnostic({
             node,
             receiver,
             method,
-            receiver.type === "Identifier" ? `\`${receiver.name}\`` : "`new Date(…)` with 2–3 arguments",
+            receiver.type === "Identifier"
+              ? `\`${receiver.name}\``
+              : receiver.type === "NewExpression" && (receiver.arguments as AstNode[]).length < 2
+                ? "This date, copied from one at local midnight,"
+                : "`new Date(…)` with 2–3 arguments",
           );
           return;
         }

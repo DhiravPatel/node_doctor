@@ -1,6 +1,21 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode } from "../../core/types.ts";
 import { importUses } from "../../core/import-use.ts";
+import type { ImportKnot, ProjectGraph } from "../../core/graph.ts";
+
+/** Two files that import each other: both imports are shown, since either may be the one to drop. */
+const PAIR = 2;
+const NAMED_FILES = 3;
+
+/** ` of 12 files (…). Without this import, 4 of them are still in one.` */
+const knotText = ({ files, weakest }: ImportKnot, from: string, graph: ProjectGraph): string => {
+  const others = files.filter((f) => f !== from).map((f) => graph.modules.get(f)?.normalizedFilePath ?? f);
+  const shown = others.slice(0, NAMED_FILES).join(", ") + (others.length > NAMED_FILES ? ` and ${others.length - NAMED_FILES} more` : "");
+  const left = weakest?.stillIn ?? files.length;
+  const effect =
+    left === 0 ? "Remove this one import and the whole cycle is gone." : left < files.length ? `Start with this import: without it, ${left} of the ${files.length} are still in a cycle.` : "No single import undoes it.";
+  return ` of ${files.length} files (with ${shown}). ${effect}`;
+};
 
 /**
  * A circular import between modules (A imports B, and B imports A directly or
@@ -10,9 +25,10 @@ import { importUses } from "../../core/import-use.ts";
  * two load orders. Read only inside functions, it loads fine today and breaks the
  * day someone adds a top-level use. An import used only as a type is erased.
  *
- * Anchored at the exact `import` statement that closes the cycle, in each file
- * that participates, so the fix is obvious: break one edge (extract the shared
- * piece into a third module, or switch to a type-only / lazy import).
+ * Anchored at the exact `import` statement that closes the cycle. When three files or
+ * more are tied together, every import among them is part of some cycle, but it is one
+ * problem: it is reported once, at the import whose removal frees the most files. An
+ * import that is read while its module loads is always reported on its own.
  *
  * ❌ a.ts: import { b } from "./b";   b.ts: import { a } from "./a";
  * ✅ a.ts, b.ts both import shared symbols from "./shared".
@@ -54,10 +70,13 @@ export const noCircularImports = defineDiagnostic({
         // Through an alias (`@/x`, `#services/x`) only the ones that can fail are worth a
         // finding: in an app where every import is an alias, the rest are its layout.
         if (atLoad === undefined && !source.startsWith(".")) continue;
+        const knot = ctx.graph.knotOf(ctx.filePath);
+        const isKnot = knot !== null && knot.files.length > PAIR;
+        if (atLoad === undefined && isKnot && (knot.weakest?.from !== ctx.filePath || knot.weakest.to !== target)) continue;
         ctx.report(
           stmt.source ?? stmt,
           atLoad === undefined
-            ? `Importing "${source}" closes an import cycle. It loads today because nothing it brings in is needed until later; the first base class or top-level constant built from it can fail, depending on which file loads first.`
+            ? `Importing "${source}" closes an import cycle${isKnot ? knotText(knot, ctx.filePath, ctx.graph) : "."} It loads today because nothing it brings in is needed until later; the first base class or top-level constant built from it can fail, depending on which file loads first.`
             : `Importing "${source}" closes an import cycle, and \`${atLoad}\` is read while this module loads — if the other file is loaded first, \`${atLoad}\` does not exist yet and startup fails.`,
         );
       }

@@ -14,6 +14,7 @@
  * ever touches stdout — findings go to stderr.
  */
 
+import { uncalledNote } from "../core/types.ts";
 import { createInterface } from "node:readline";
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
@@ -234,7 +235,7 @@ const callTool = async (name: string, args: Record<string, unknown>): Promise<To
       const body = introduced
         .map(
           (f) =>
-            `${f.severity === "error" ? "✖" : "⚠"} [${f.confidence}] node-doctor/${f.diagnostic} ${printable(f.normalizedFilePath)}:${f.line}:${f.column}\n   ${printable(f.message)}\n   Fix: ${f.recommendation}`,
+            `${f.severity === "error" ? "✖" : "⚠"} [${f.confidence}] node-doctor/${f.diagnostic} ${printable(f.normalizedFilePath)}:${f.line}:${f.column}\n   ${printable(f.message)}${f.uncalled ? ` (${uncalledNote(f)})` : ""}\n   Fix: ${f.recommendation}`,
         )
         .join("\n\n");
       return text(

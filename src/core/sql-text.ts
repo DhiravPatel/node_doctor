@@ -90,18 +90,42 @@ const isEscapeCall = (n: AstNode): boolean => {
   if (n.type !== "CallExpression") return false;
   const method = getMethodName(n);
   if (method && ESCAPE_CALL_RE.test(method)) return true;
-  // `name.replace(/"/g, '""')` — doubling the quote character is identifier/literal escaping.
-  if (method === "replace" || method === "replaceAll") {
-    const [pattern, replacement] = (n.arguments as AstNode[]) ?? [];
-    const quote = pattern?.regex ? pattern.regex.pattern : typeof pattern?.value === "string" ? pattern.value : null;
-    return (
-      !!quote &&
-      /^(?:"|'|`|\\"|\\')$/.test(quote) &&
-      typeof replacement?.value === "string" &&
-      replacement.value.length === 2
-    );
+  return doublesQuotes(n);
+};
+
+/** `name.replace(/"/g, '""')` — doubling the quote character is identifier/literal escaping. */
+const doublesQuotes = (n: AstNode): boolean => {
+  if (n.type !== "CallExpression" || !/^replace(?:All)?$/.test(getMethodName(n) ?? "")) return false;
+  const [pattern, replacement] = (n.arguments as AstNode[]) ?? [];
+  const quote = pattern?.regex ? pattern.regex.pattern : typeof pattern?.value === "string" ? pattern.value : null;
+  return !!quote && /^(?:"|'|`|\\"|\\')$/.test(quote) && typeof replacement?.value === "string" && replacement.value.length === 2;
+};
+
+/** `.replace(/\\/g, …)` earlier in the same chain. */
+const escapesBackslashes = (n: AstNode): boolean => {
+  for (let at = calleeObject(n); at?.type === "CallExpression"; at = calleeObject(at)) {
+    const pattern = /^replace(?:All)?$/.test(getMethodName(at) ?? "") ? (at.arguments as AstNode[])[0] : null;
+    if (String(pattern?.regex?.pattern ?? pattern?.value ?? "").includes("\\")) return true;
   }
   return false;
+};
+
+/**
+ * `name.replace(/'/g, "''")` on its way to ClickHouse, where `\'` inside a string is a quote
+ * as well. The caller sends `\' OR 1=1 --`, it becomes `\'' OR 1=1 --`, and the second quote
+ * ends the string. Gives back what was escaped.
+ */
+const halfEscaped = ({ node, ctx }: Text, hops = 2): Text | null => {
+  const n = unwrap(node);
+  if (!n || !ctx.backslashEscapes) return null;
+  if (n.type === "Identifier") {
+    const init = hops > 0 ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+    return init && halfEscaped({ node: init, ctx }, hops - 1);
+  }
+  if (n.type !== "CallExpression") return null;
+  if (doublesQuotes(n)) return escapesBackslashes(n) || n.arguments[1].value !== "''" ? null : { node: calleeObject(n)!, ctx };
+  const called = hops > 0 ? alternatives({ node: n, ctx }, null, 1) : [];
+  return called.length === 1 && called[0]!.node !== n ? halfEscaped(called[0]!, hops - 1) : null;
 };
 
 /** `+` is absent: it concatenates strings. */
@@ -381,6 +405,8 @@ const inert = (n: AstNode | null | undefined, ctx: RequestDataContext, hops: num
       return found !== null && found.values.every((v) => inert(v, found.ctx, hops - 1, search));
     }
     case "CallExpression": {
+      // For ClickHouse, doubling the quotes only helps once the backslashes are dealt with.
+      if (ctx.backslashEscapes && doublesQuotes(n) && !escapesBackslashes(n)) return inert(calleeObject(n), ctx, hops, search);
       if (isPlaceholderList(n) || isEscapeCall(n) || isNumeric(n)) return true;
       if (getMethodName(n) === "join" && calleeObject(n)) return inert(calleeObject(n), ctx, hops, search) && all(n.arguments);
       // `cols.map((c) => `${quoteIdent(c.name)} ${quote(c.type)}`)`: the callback decides.
@@ -597,11 +623,28 @@ const sqlArguments = (call: AstNode, ctx: RequestDataContext): Text[] => {
 };
 
 /** The caller's text inside a call's SQL, and where to read it. */
-export type InjectedPart = Text;
+export interface InjectedPart extends Text {
+  /** Its quotes were doubled, which the database it goes to does not stop at. */
+  halfEscaped?: boolean;
+}
+
+const CLICKHOUSE_RE = /click_?house/i;
+const forClickHouse = new WeakMap<RequestDataContext, RequestDataContext>();
+
+/** The context to read this call's SQL in: another one when it runs on ClickHouse. */
+export const inDialectOf = (call: AstNode, ctx: RequestDataContext): RequestDataContext => {
+  const on = unwrap(calleeObject(call));
+  const made = on?.type === "Identifier" ? unwrap(constInitializer(ctx.scope.resolveIdentifier(on))) : null;
+  const isClickHouse = CLICKHOUSE_RE.test(getCalleeName(call) ?? "") || (made?.type === "CallExpression" && CLICKHOUSE_RE.test(calleeSource(made, ctx) ?? ""));
+  if (!isClickHouse) return ctx;
+  let own = forClickHouse.get(ctx);
+  if (!own) forClickHouse.set(ctx, (own = { ...ctx, backslashEscapes: true }));
+  return own;
+};
 
 /** The caller's own text, joined into a statement that this call runs. Parts in `seen` were reported already. */
 export const injectedPart = (call: AstNode, name: string, ctx: RequestDataContext, seen: ReadonlySet<AstNode> = NOTHING_SEEN): InjectedPart | null => {
-  const found = partJoinedInto(call, name, ctx, seen);
+  const found = partJoinedInto(call, name, inDialectOf(call, ctx), seen);
   return found && neverRuns(call) ? null : found;
 };
 
@@ -696,7 +739,7 @@ const isListJoin = (n: AstNode): boolean => n.type === "CallExpression" && getMe
  * into first: `where += " AND day = '" + req.body.day + "'"` is one mistake however many
  * queries `where` goes into, and that line is where to fix it.
  */
-const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fragments: number, isList = false, asked: Asked = new Map()): Text | null => {
+const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fragments: number, isList = false, asked: Asked = new Map()): InjectedPart | null => {
   for (const { node, ctx } of pieces) {
     // Every element of a list ends up in the text, joined to something or not.
     if (!isJoined(node) && !isList) continue;
@@ -715,10 +758,16 @@ const rawPartOf = (pieces: Text[], use: AstNode, seen: ReadonlySet<AstNode>, fra
         if (other) return other;
       } else if (!seen.has(part) && requestText(part, ctx, writesTo, use)) {
         return { node: part, ctx };
+      } else if (!seen.has(part) && isHalfEscaped({ node: part, ctx }, use)) {
+        return { node: part, ctx, halfEscaped: true };
       } else if (!seen.has(part)) clean.set(part, fragments);
     }
   }
   return null;
+};
+const isHalfEscaped = (text: Text, use: AstNode): boolean => {
+  const before = halfEscaped(text);
+  return before !== null && requestText(before.node, before.ctx, writesTo, use) !== null;
 };
 /** Parts already found to hold nothing of the caller's, with how deep the search went, for one query. */
 type Asked = Map<RequestDataContext, Map<AstNode, number>>;

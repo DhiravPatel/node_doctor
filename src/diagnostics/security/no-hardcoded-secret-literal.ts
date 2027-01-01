@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, getStaticStringValue, isFunctionLike, REQUEST_ROOTS, staticMemberPath, unwrapChain } from "../../core/ast.ts";
+import { findAncestor, getMethodName, getStaticStringValue, isFunctionLike, REQUEST_ROOTS, staticMemberPath, unwrapChain } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { fixedText } from "../../core/fixed-text.ts";
 import { constInitializer } from "../../core/scope.ts";
@@ -135,11 +135,24 @@ const isShownText = (node: AstNode): boolean => {
   return false;
 };
 
+/** The page of a docs site or a Storybook that shows a component: `demos/form-demo.tsx`, `button.stories.tsx`. */
+const SHOWN_PAGE_RE = /(?:^|\/)(?:demos?|stories)\/.*\.[jt]sx$|[.-](?:demos?|stories)\.[jt]sx?$/i;
+
+/** `expect(sign).toBe("eyJ…")`: a token this test made itself, written down as the expected answer. */
+const isExpectedJwt = (node: AstNode): boolean =>
+  /^eyJ[\w-]+\.[\w-]+\.[\w-]+$/.test(String(node.value)) &&
+  findAncestor(node, (n) => {
+    if (n.type !== "CallExpression" || n.callee?.type !== "MemberExpression") return false;
+    let root = n.callee as AstNode;
+    while (root.type === "MemberExpression" || root.type === "CallExpression") root = (root.type === "MemberExpression" ? root.object : root.callee) as AstNode;
+    return root.type === "Identifier" && root.name === "expect";
+  }) !== null;
+
 const CONNECTION_URL_MESSAGE =
   "The password in this connection URL is written in source. Whoever can read the repository, or an old copy of it, can log in to that server. Move the URL to the environment, and change the password: it stays in the git history.";
 
 /** What is wrong with this string literal, or null. */
-const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
+const literalProblem = (node: AstNode, isTestFile: boolean, isShownPage: boolean): string | null => {
   if (node.type !== "Literal" || typeof node.value !== "string") return null;
   const value = node.value;
   if (value.length < 8) return null;
@@ -165,7 +178,8 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   if (!looksSecretLike(value)) return null;
   if (looksLikeIdentifier(value) || looksLikeKeyPath(value)) return null;
 
-  const name = assignedName(node);
+  // From here on only the name speaks for a secret, and a demo form has to hold something.
+  const name = isShownPage ? null : assignedName(node);
   if (!name) return null;
   if (!SECRET_NAME_RE.test(name) && (isTestFile || !holdsGeneratedSecret(name, value))) return null;
   if (!/pass|pwd/i.test(name) && (BARE_PREFIX_RE.test(value) || NAMESPACED_LABEL_RE.test(value) || REGEX_SOURCE_RE.test(value))) return null;
@@ -173,7 +187,7 @@ const literalProblem = (node: AstNode, isTestFile: boolean): string | null => {
   // `AZURE_CREDENTIALS = 'azureAiSearchApi'`: a camelCase word names a
   // credential TYPE. Only a password binding holds a word as its value.
   if (/^[a-z]+(?:[A-Z][a-z]+)+$/.test(value) && !/pass|pwd/i.test(name)) return null;
-  if (isTestFile && !looksGeneratedCredential(value)) return null;
+  if (isTestFile && (!looksGeneratedCredential(value) || isExpectedJwt(node))) return null;
   return `A secret-shaped binding (\`${name}\`) is assigned a hardcoded string literal — load it from the environment or a secret manager instead.`;
 };
 
@@ -313,10 +327,11 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
     "Load secrets from the environment (`process.env.X`) or a secret manager (AWS Secrets Manager, Vault). Never commit a credential — it lives forever in git history and cannot be rotated without a code change.",
   create: (ctx) => {
     const isTestFile = classifyFileContext(ctx.normalizedFilePath, ctx.sourceText) === "test";
+    const isShownPage = SHOWN_PAGE_RE.test(ctx.normalizedFilePath);
     const judged = new Set<AstNode>();
     return {
       Literal: (node) => {
-        const message = literalProblem(node, isTestFile);
+        const message = literalProblem(node, isTestFile, isShownPage);
         if (message && !isApiDocExample(node)) ctx.report(node, message);
       },
 
@@ -359,7 +374,7 @@ export const noHardcodedSecretLiteral = defineDiagnostic({
         const text = fixedText(source, ctx.scope);
         // A public key or certificate is meant to be read.
         if (!text || PUBLIC_PEM_RE.test(text) || PROTOCOL_HMAC_KEYS.has(text)) return;
-        if (literalProblem(source, isTestFile)) return; // already reported where it is written
+        if (literalProblem(source, isTestFile, isShownPage)) return; // already reported where it is written
         ctx.report(use.key, `This ${use.does} with a key written in source. Whoever can read the repository can ${use.lets}, however weak or placeholder-like the key looks. Load it from the environment and fail at startup when it is missing.`);
       },
     };

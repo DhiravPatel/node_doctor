@@ -145,6 +145,20 @@ const usesOf = (binding: Binding, ctx: DiagnosticContext): AstNode[] =>
     (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding,
   );
 
+/**
+ * `const body = req.pipe(createGunzip()); await getRawBody(body)`: a request that breaks
+ * off does not crash the process when nobody listens, and the stream it goes into is in
+ * the hands of a function that reads it, which has to listen to know when it ends.
+ */
+const isReadElsewhere = (pipe: AstNode, source: AstNode | null, ctx: DiagnosticContext): boolean => {
+  const from = bare(source);
+  const name = from?.type === "Identifier" ? from.name : from?.type === "MemberExpression" ? getMethodName(from) : null;
+  if (name !== "req" && name !== "request") return false;
+  const holder = pipe.parent?.type === "VariableDeclarator" ? pipe.parent.id : pipe.parent?.type === "AssignmentExpression" && pipe.parent.right === pipe ? pipe.parent.left : null;
+  const binding = holder?.type === "Identifier" ? ctx.scope.resolveIdentifier(holder) : null;
+  return !!binding && usesOf(binding, ctx).some((use) => use.parent?.type === "CallExpression" && use.parent.callee !== use && !/^console\./.test(getCalleeName(use.parent) ?? ""));
+};
+
 /** What tells a program that a response broke off, or shows that it checks. */
 const NOTICES_END = /^(?:complete|aborted|destroyed|closed|errored|readableEnded|setTimeout|destroy)$/;
 
@@ -236,6 +250,7 @@ export const noMissingStreamErrorHandler = defineDiagnostic({
           );
           return;
         }
+        if (isReadElsewhere(node, source, ctx)) return;
 
         ctx.report(
           node,

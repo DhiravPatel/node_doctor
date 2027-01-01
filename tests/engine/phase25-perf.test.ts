@@ -170,7 +170,7 @@ export async function check(id: string) {
 }
 `;
     assert.deepEqual(await sites(RULE, { "src/units.ts": `export const UNITS = ["day", "week", "month"];\n`, "src/check.ts": check }), []);
-    assert.deepEqual(await sites(RULE, { "src/units.ts": "export const UNITS = loadUnits();\n", "src/check.ts": check }), ["src/check.ts:4"]);
+    assert.deepEqual(await sites(RULE, { "src/units.ts": "export const UNITS = await Unit.findAll();\n", "src/check.ts": check }), ["src/check.ts:4"]);
   });
 
   it("reads what a named mapper calls in another file", async () => {

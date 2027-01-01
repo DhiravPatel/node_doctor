@@ -5,6 +5,7 @@
  */
 
 import type { Finding } from "../core/types.ts";
+import { uncalledNote } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
 
 /** Escape a workflow-command message property value. */
@@ -17,7 +18,7 @@ const escapeProp = (s: string): string =>
 
 const annotationLine = (d: Finding): string => {
   const level = d.severity === "error" ? "error" : "warning";
-  const message = `${d.title}: ${d.message} (node-doctor/${d.diagnostic})`;
+  const message = `${d.title}: ${d.message}${d.uncalled ? ` (${uncalledNote(d)})` : ""} (node-doctor/${d.diagnostic})`;
   return `::${level} file=${escapeProp(d.normalizedFilePath)},line=${d.line},col=${d.column},title=${escapeProp(`node-doctor/${d.diagnostic}`)}::${escapeData(message)}`;
 };
 

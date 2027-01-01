@@ -41,7 +41,8 @@ import { isUnderEnvGuard } from "../api/context.ts";
  */
 
 const RESPONSE_SINKS = new Set(["send", "json", "jsonp", "end", "write"]);
-const RESPONSE_RECEIVERS = new Set(["res", "response", "reply"]);
+/** `NextResponse.json(…)` is how a Next.js route handler answers. */
+const RESPONSE_RECEIVERS = new Set(["res", "response", "reply", "nextresponse"]);
 
 /** AdonisJS names a method after each status that carries a body. */
 const ADONIS_SINKS = new Set([
@@ -312,7 +313,7 @@ export const noErrorLeakToClient = defineDiagnostic({
         const method = getMethodName(node);
         if (!method || !(RESPONSE_SINKS.has(method) || ADONIS_SINKS.has(method))) return;
         const receiver = replyObject(node);
-        if (receiver === null || (ADONIS_SINKS.has(method) && receiver !== "response")) return;
+        if (receiver === null || (receiver === "nextresponse" && method !== "json") || (ADONIS_SINKS.has(method) && receiver !== "response")) return;
 
         for (const arg of (node.arguments as AstNode[] | undefined) ?? []) {
           if (isErrorStack(arg) || findDescendant(arg, isErrorStack, isFunctionLike) !== null) {

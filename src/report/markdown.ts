@@ -4,6 +4,7 @@
  */
 
 import type { Finding } from "../core/types.ts";
+import { uncalledNote } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
 import { plainMarkdown } from "./printable.ts";
 
@@ -22,7 +23,7 @@ const findingRows = (findings: Finding[], limit = 50): string => {
     .slice(0, limit)
     .map(
       (f) =>
-        `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${f.diagnostic}\` | \`${escapeCode(f.normalizedFilePath)}:${f.line}\` | ${escapeCell(f.message)} |`,
+        `| ${SEVERITY_ICON[f.severity] ?? ""} ${f.severity} | \`${f.diagnostic}\` | \`${escapeCode(f.normalizedFilePath)}:${f.line}\` | ${escapeCell(f.message)}${f.uncalled ? ` (${escapeCell(uncalledNote(f))})` : ""} |`,
     )
     .join("\n");
   const more = findings.length > limit ? `\n\n…and ${findings.length - limit} more.` : "";

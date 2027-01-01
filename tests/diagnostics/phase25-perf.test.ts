@@ -331,19 +331,19 @@ export const load = (ids) => Promise.all(ids.map(loadOne));`;
   });
 
   it("does not take a value for work", () => {
-    const code = (body: string) => `export async function urls(keys) { const out = []; const queue = makeQueue(); await Promise.all(keys.map(async (k) => { ${body} })); }`;
-    expectSilent(RULE, "const url = (key) => HOST + key; export const urls = (keys) => Promise.all(keys.map((k) => (k ? url(k) : Promise.resolve(null))));");
+    const code = (body: string) => `export async function urls(rows) { const out = []; const queue = makeQueue(); await Promise.all(rows.map(async (k) => { ${body} })); }`;
+    expectSilent(RULE, "const url = (key) => HOST + key; export const urls = (rows) => Promise.all(rows.map((k) => (k ? url(k) : Promise.resolve(null))));");
     expectSilent(RULE, code("out.push(HOST + k);"));
     expectSilent(RULE, code("out.push({ k, at: new Date() });"));
     // The argument is work, and a queue may start it.
     expectFires(RULE, code("out.push(await axios.get(HOST + k));"));
     expectFires(RULE, code("await queue.push(k);"));
-    expectFires(RULE, "export const all = (keys) => Promise.all(keys.map((k) => Promise.resolve(axios.get(HOST + k))));");
+    expectFires(RULE, "export const all = (rows) => Promise.all(rows.map((k) => Promise.resolve(axios.get(HOST + k))));");
   });
 
   it("is silent on a list of a closed set of names", () => {
     const code = (type: string) => `type Interval = "day" | "week" | "month";
-export async function check(limits: ${type}) { await Promise.all(limits.map((unit) => axios.get(URL + unit))); }`;
+export async function check(rows: ${type}) { await Promise.all(rows.map((unit) => axios.get(URL + unit))); }`;
     expectSilent(RULE, code("Interval[]"));
     expectSilent(RULE, code("readonly Interval[]"));
     expectSilent(RULE, code("Array<Interval>"));
@@ -432,7 +432,7 @@ describe("workers, run-once functions and long loops", () => {
       expectSilent("no-unbounded-promise-all", pool(list));
     }
     expectFires("no-unbounded-promise-all", pool("Array.from({ length: rows.length })"));
-    expectFires("no-unbounded-promise-all", pool("Array.from({ length: totalPages })"));
+    expectFires("no-unbounded-promise-all", pool("Array.from({ length: Math.ceil(rows.length / 50) })"));
   });
 
   it("a client in a function that one line at the top calls is made once", () => {

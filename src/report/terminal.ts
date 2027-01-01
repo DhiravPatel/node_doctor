@@ -6,7 +6,7 @@
 
 import pc from "picocolors";
 import type { Category, Finding } from "../core/types.ts";
-import { CATEGORIES } from "../core/types.ts";
+import { CATEGORIES, uncalledNote } from "../core/types.ts";
 import { printable, printableReport } from "./printable.ts";
 import type { ScanReport } from "../core/scan.ts";
 import { ROOT_PROJECT } from "../core/workspaces.ts";
@@ -115,6 +115,7 @@ const findingGroups = (findings: Finding[], options: RenderOptions, p: Palette):
         const loc = `${d.normalizedFilePath}:${d.line}:${d.column}`;
         lines.push(p.cyan(`     ${hyperlink(`file://${printable(d.filePath)}`, loc, options.hyperlinks ?? false)}`));
         if (d.suppressionHint) lines.push(p.yellow(`       ↳ suppression near-miss: ${d.suppressionHint}`));
+        if (d.uncalled) lines.push(p.dim(`       ↳ ${uncalledNote(d)}`));
         if (verbose && options.sourceFor) {
           const src = options.sourceFor(d);
           if (src) {

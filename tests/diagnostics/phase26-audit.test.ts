@@ -91,14 +91,14 @@ describe("a write after the claim failed and left", () => {
 });
 
 describe("a bounded fan-out", () => {
-  const code = (options: string) => `export async function run(u) { const res = await axios.get(u, ${options}); const posts = res.data.data || []; return Promise.all(posts.map(async (p) => axios.get(p.url))); }`;
+  const code = (options: string) => `export async function run(u) { const res = await axios.get(u, ${options}); const rows = res.data.rows || []; return Promise.all(rows.map(async (p) => axios.get(p.url))); }`;
   it("by the page size asked of the other service", () => {
     expectSilent(FAN_OUT, code("{ params: { limit: 10 } }"));
     expectFires(FAN_OUT, code("{ params: { limit: size } }"));
     expectFires(FAN_OUT, code("{ params: { sort: 10 } }"));
   });
   it("in a script run by hand", () => {
-    const all = "export const run = (files) => Promise.all(files.map(async (f) => fetch(f)));";
+    const all = "export const run = (rows) => Promise.all(rows.map(async (f) => fetch(f)));";
     expectSilent(FAN_OUT, all, { filePath: "/app/scripts/build.mjs" });
     expectFires(FAN_OUT, all, { filePath: "/app/src/build.mjs" });
   });

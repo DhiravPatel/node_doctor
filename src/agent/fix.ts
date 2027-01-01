@@ -14,6 +14,7 @@ import { CATEGORY_WEIGHTS } from "../core/score.ts";
 import { computeDelta } from "../core/delta.ts";
 import type { ScanReport } from "../core/scan.ts";
 import type { Category, Finding } from "../core/types.ts";
+import { uncalledNote } from "../core/types.ts";
 import { findProgram } from "../core/programs.ts";
 import { printable } from "../report/printable.ts";
 
@@ -98,7 +99,7 @@ export const buildAgentPrompt = (report: ScanReport, opts: { reportPath?: string
       const badge = g.sites.length > 1 ? `one root cause · ${g.sites.length} sites` : `1 site`;
       const sites = g.sites
         .slice(0, MAX_SITES)
-        .map((f) => `   - ${printable(f.normalizedFilePath)}:${f.line}:${f.column}`)
+        .map((f) => `   - ${printable(f.normalizedFilePath)}:${f.line}:${f.column}${f.uncalled ? ` (${uncalledNote(f)})` : ""}`)
         .join("\n");
       const more = g.sites.length > MAX_SITES ? `\n   - +${g.sites.length - MAX_SITES} more sites` : "";
       return (

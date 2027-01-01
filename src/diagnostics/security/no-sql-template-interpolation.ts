@@ -1,4 +1,5 @@
 import { defineDiagnostic } from "../../core/types.ts";
+import type { Binding } from "../../core/scope.ts";
 import type { AstNode } from "../../core/types.ts";
 import type { ModuleFacts } from "../../core/graph.ts";
 import type { RequestDataContext } from "../../core/request-data.ts";
@@ -6,6 +7,7 @@ import { constInitializer } from "../../core/scope.ts";
 import { getMethodName, hasInterpolation, isStringConcatWithVariable, looksCallerControlled } from "../../core/ast.ts";
 import {
   AMBIGUOUS_SINKS,
+  inDialectOf,
   injectedPart,
   neverRuns,
   interpolatedParts,
@@ -94,6 +96,11 @@ import {
  *
  * ✅ db.query(`SELECT * FROM t WHERE id IN (${ids.map(() => "?").join(",")})`, ids);
  * ✅ db.query(`ALTER TABLE ${quoteIdent(name)} OWNER TO app`);
+ *
+ * ClickHouse reads `\\'` inside a string as a quote, so there `.replace(/'/g, "''")` is no
+ * escape on its own: `\\' OR 1=1 --` becomes `\\'' OR 1=1 --` and the string has ended.
+ * ❌ clickhouse.query({ query: `… name = '${req.body.name.replace(/'/g, "''")}'` });
+ * ✅ clickhouse.query({ query: "… name = {name: String}", query_params: { name } });
  */
 
 const MIGRATION_PATH_RE = /(^|\/)migrations?\//i;
@@ -121,12 +128,14 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
     });
     const built = passed.type === "Identifier" ? constInitializer(module.scope.resolveIdentifier(passed)) : null;
     const parts = interpolatedParts(built ?? passed);
-    const ctx = contextOf(module);
+    const call = passed.parent?.type === "CallExpression" ? passed.parent : null;
+    const ctx = call ? inDialectOf(call, contextOf(module)) : contextOf(module);
     return parts.length > 0 && parts.every((p) => isInert(p, ctx, PROJECT_HOPS));
   },
   create: (ctx) => {
     /** One tainted `where` can feed thirty queries. The fix is where the text is joined, so it is reported once. */
     const reported = new Set<AstNode>();
+    const halfEscaped = new Set<Binding>();
     /** Silenced by a comment here, the next query with the same text still has to be named. */
     const isSilenced = ({ start, end }: AstNode): boolean => {
       const lineStart = ctx.sourceText.lastIndexOf("\n", start - 1);
@@ -188,10 +197,22 @@ export const noSqlTemplateInterpolation = defineDiagnostic({
         const method = getMethodName(node);
         if (method && checkDriverCall(node, method)) return;
         const name = method ?? (node.callee?.type === "Identifier" ? String(node.callee.name) : null);
-        const part = name ? injectedPart(node, name, ctx, reported)?.node : null;
-        if (!part) return;
+        const found = name ? injectedPart(node, name, ctx, reported) : null;
+        if (!found) return;
+        const part = found.node;
         if (!isSilenced((node.arguments as AstNode[])[0]!)) reported.add(part);
         const text = ctx.sourceText.slice(part.start, part.end).replace(/\s+/g, " ");
+        if (found.halfEscaped) {
+          // The same escaped name in four places of one query is one mistake.
+          const binding = part.type === "Identifier" ? ctx.scope.resolveIdentifier(part) : null;
+          if (binding && halfEscaped.has(binding)) return;
+          if (binding) halfEscaped.add(binding);
+          ctx.report(
+            (node.arguments as AstNode[])[0]!,
+            `\`${text.length > 60 ? `${text.slice(0, 57)}…` : text}\` comes from the request with only its quotes doubled, and \`${name}\` runs the SQL on ClickHouse, which also reads \`\\'\` as a quote: the caller sends \`\\' OR 1=1 --\` and is out of the string. This is SQL injection. Pass it as a query parameter: \`{name: String}\` with \`query_params\`.`,
+          );
+          return;
+        }
         const isWhole = part === (node.arguments as AstNode[])[0];
         ctx.report(
           (node.arguments as AstNode[])[0]!,

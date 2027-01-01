@@ -86,7 +86,7 @@ describe("no-unbounded-promise-all: collections with a fixed size", () => {
     expectFires(R, `const jobs = []; for (const r of rows) jobs.push(r); await Promise.all(jobs.map((j) => send(j)));`);
     expectFires(R, `const all = [...rows]; await Promise.all(all.map((r) => save(r)));`);
     expectFires(R, `await Promise.all(rows.slice(1).map((r) => save(r)));`);
-    expectFires(R, `const batches = split(rows); await Promise.all(batches.map((b) => save(b)));`);
+    expectFires(R, `const batches = rows.filter(Boolean); await Promise.all(batches.map((b) => save(b)));`);
   });
 });
 

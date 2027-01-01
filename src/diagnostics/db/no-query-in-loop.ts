@@ -822,11 +822,19 @@ const isModelInsert = (node: AstNode, file: LoopFile): boolean => {
 
 const DUPLICATE_KEY = /^(?:11000|23505|1062|P2002|ER_DUP_ENTRY|.*(?:duplicate|unique).*)$/i;
 
-/** Is a duplicate row expected and caught here? The insert is then a claim, and one bulk insert would not say who won. */
+const ADDS_ROW = /^(?:create|insert|insertOne|save|upsert|add)$/;
+
+/**
+ * Is a duplicate row expected and caught here? The insert is then a claim, and one bulk
+ * insert would not say who won. What runs in that `catch` answers for the one row that lost.
+ */
 const expectsDuplicate = (node: AstNode, loop: AstNode): boolean => {
+  const adds = ADDS_ROW.test(getMethodName(node) ?? "");
   for (let n = node; n !== loop && n.parent; n = n.parent as AstNode) {
     const p = n.parent as AstNode;
-    if (p.type !== "TryStatement" || p.block !== n || !p.handler) continue;
+    if (p.type !== "TryStatement" || !p.handler) continue;
+    const answers = p.handler === n && findDescendant(p.block as AstNode, (c) => c.type === "CallExpression" && ADDS_ROW.test(getMethodName(c) ?? "")) !== null;
+    if (!answers && !(adds && p.block === n)) continue;
     if (findDescendant(p.handler, (c) => DUPLICATE_KEY.test(String(c.type === "Identifier" ? c.name : c.type === "Literal" ? c.value : "")))) return true;
   }
   return false;
@@ -925,25 +933,25 @@ export const noQueryInLoop = defineDiagnostic({
   category: "Performance",
   tags: ["db", "n+1", "performance"],
   recommendation:
-    "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips for one request.",
+    "Fetch the set in one round trip: a JOIN, a `WHERE id IN (...)`, or the ORM's eager-load (`include` / `with` / `populate`). For writes: `createMany` / `insertMany`, `bulkWrite`, or one `UPDATE … WHERE id IN (...)`. A query per iteration is N round trips, one after another.",
   create: (ctx) => {
     const isOverBatches = onceIn((loop) => walksBatches(loop, ctx));
     /** The queries only this code's own shape gives away: held to what a name-matched one is not. */
     const isListQuery = (node: AstNode, loop: AstNode): boolean =>
       loop.type.startsWith("For") &&
       !walksKeys(loop, ctx) && !isOverBatches(loop) && !bringsOwnFilter(node, loop, ctx) && !stopsAtAnswer(node, loop, ctx) && isPerElementQuery(node, loop, ctx);
-    const perQuery = `A database query runs once per loop iteration — N round trips for one request. ${BATCH_IT}`;
+    const perQuery = `A database query runs once per loop iteration — N round trips instead of one. ${BATCH_IT}`;
     return {
       CallExpression: (node) => {
         const kind = isQuery(node, ctx) ? "query" : isTransactionQuery(node, ctx) ? "transaction" : isModelInsert(node, ctx) ? "insert" : mayBeWrapper(node, ctx) ? "wrapper" : null;
         const loop = kind && enclosingLoopInSameFunction(node);
-        if (!loop) return;
+        if (!loop || expectsDuplicate(node, loop)) return;
         if (kind === "query") {
           if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) ctx.report(node, perQuery);
         } else if (kind === "transaction") {
           if (isListQuery(node, loop)) ctx.report(node, perQuery);
         } else if (kind === "insert") {
-          if (isListQuery(node, loop) && !expectsDuplicate(node, loop)) ctx.report(node, ONE_ROW_AT_A_TIME);
+          if (isListQuery(node, loop)) ctx.report(node, ONE_ROW_AT_A_TIME);
         } else if (isListQuery(node, loop)) {
           ctx.report(node, `\`${getMethodName(node)}()\` runs a database query, and this loop waits for it once per item — N round trips one after another. ${BATCH_IT}`);
         }

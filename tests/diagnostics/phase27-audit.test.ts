@@ -196,9 +196,9 @@ describe("a rule that calls one finding a warning", () => {
 
 describe("a fan-out that opens little", () => {
   it("translations come from a catalogue in the process", () => {
-    expectSilent(FAN_OUT, 'export const f = (people) => Promise.all(people.map(async (p) => ({ t: await getTranslation(p.locale, "common") })));');
-    expectFires(FAN_OUT, "export const f = (people) => Promise.all(people.map(async (p) => ({ t: await translateText(p.text, p.locale) })));");
-    expectFires(FAN_OUT, 'export const f = (people) => Promise.all(people.map(async (p) => { const t = await getTranslation(p.locale, "common"); await sendMail(p, t); }));');
+    expectSilent(FAN_OUT, 'export const f = (rows) => Promise.all(rows.map(async (p) => ({ t: await getTranslation(p.locale, "common") })));');
+    expectFires(FAN_OUT, "export const f = (rows) => Promise.all(rows.map(async (p) => ({ t: await translateText(p.text, p.locale) })));");
+    expectFires(FAN_OUT, 'export const f = (rows) => Promise.all(rows.map(async (p) => { const t = await getTranslation(p.locale, "common"); await sendMail(p, t); }));');
   });
   it("Prisma gathers findUnique into one query, and nothing else", () => {
     const code = (query: string) => `export const f = (ids) => Promise.all(ids.map(async (id) => { const t = await ${query}({ where: { id } }); return { id, t }; }));`;
@@ -214,7 +214,7 @@ describe("a fan-out that opens little", () => {
     expectFires(FAN_OUT, code("await fetch(r.url);"));
   });
   it("a private helper only ever given written-out lists", () => {
-    const code = (call: string, head = "") => `${head} async function removeAll(files) { await Promise.all(files.map((f) => fs.rm(f))); } export const f = async (a, b, rows) => { const both = [a, b]; await removeAll(both); await ${call}; };`;
+    const code = (call: string, head = "") => `${head} async function removeAll(rows) { await Promise.all(rows.map((f) => fs.rm(f))); } export const f = async (a, b, rows) => { const both = [a, b]; await removeAll(both); await ${call}; };`;
     expectSilent(FAN_OUT, code("removeAll([a])"));
     expectFires(FAN_OUT, code("removeAll(rows)"));
     expectFires(FAN_OUT, code("each(removeAll)"));
@@ -223,7 +223,7 @@ describe("a fan-out that opens little", () => {
   it("what one person connected by hand, not everybody's or the caller's", () => {
     expectSilent(FAN_OUT, "export const f = (user) => Promise.all(user.credentials.map((c) => refresh(c)));");
     expectSilent(FAN_OUT, "export const f = (calendarCredentials) => Promise.all(calendarCredentials.map((c) => refresh(c)));");
-    expectFires(FAN_OUT, "export const f = (usersWithCredentials) => Promise.all(usersWithCredentials.map((u) => refresh(u)));");
+    expectFires(FAN_OUT, "export const f = async () => { const usersWithCredentials = await User.findAll(); await Promise.all(usersWithCredentials.map((u) => refresh(u))); };");
     expectFires(FAN_OUT, "export const f = (user) => Promise.all(user.orders.map((c) => refresh(c)));");
     expectFires(FAN_OUT, "export const f = async () => { const webhooks = await Webhook.findAll(); await Promise.all(webhooks.map((w) => refresh(w))); };");
     expectFires(FAN_OUT, 'app.post("/x", async (req, res) => { await Promise.all(req.body.webhooks.map((w) => refresh(w))); res.end(); });');

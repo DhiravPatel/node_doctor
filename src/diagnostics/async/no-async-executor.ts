@@ -72,7 +72,7 @@ const rejectsEveryFailure = (executor: AstNode): boolean => {
 // ---------------------------------------------------------------------------
 
 /** Is `node` in a `try` block, inside `fn`, with a `catch` that takes what it throws? */
-const isCaught = (node: AstNode, fn: AstNode): boolean => {
+export const isCaught = (node: AstNode, fn: AstNode): boolean => {
   for (let at = node, parent = node.parent; parent && at !== fn; at = parent, parent = parent.parent) {
     if (parent.type === "TryStatement" && parent.block === at && parent.handler) return true;
   }

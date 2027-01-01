@@ -35,6 +35,7 @@ import { ALL_TEXT_DIAGNOSTICS } from "../diagnostics/text-diagnostics.ts";
 import { parseDirectives, applySuppressions, suppressionNearMiss } from "./suppress.ts";
 import { calculateScore, type ScoreResult } from "./score.ts";
 import { collectModuleFacts, buildProjectGraph, type ModuleFacts, type ProjectGraph, type WorkspacePackages } from "./graph.ts";
+import { findUncalled, isPartOfWorkspace, type SourceTree } from "./uncalled.ts";
 import { findRefuted, importClosure, type ReportedNode } from "./refute.ts";
 import type { TypeSource } from "./type-source.ts";
 import { summarizeEffects } from "./effects.ts";
@@ -164,6 +165,8 @@ interface PendingFinding {
   message: string;
   confidence: Confidence;
   suppressionHint?: string;
+  /** The enclosing function that nothing calls (uncalled.ts). */
+  uncalled?: string;
   /** Normalized source text of the triggering node — the delta evidence. */
   evidenceText?: string;
   /** The triggering node, for rules that take a second look once the project is known. */
@@ -175,6 +178,16 @@ const SEVERITY_RANK: Record<Severity, number> = { error: 0, warn: 1 };
 const normalizePath = (rootDirectory: string, filePath: string): string => {
   const rel = relative(rootDirectory, filePath) || filePath;
   return rel.split(sep).join("/");
+};
+
+/** Bigger than this, a JSON or HTML file is data. */
+const LARGEST_OTHER_FILE = 1_000_000;
+
+/** The offset at which each line starts. */
+const lineStarts = (text: string): number[] => {
+  const starts = [0];
+  for (let i = text.indexOf("\n"); i !== -1; i = text.indexOf("\n", i + 1)) starts.push(i + 1);
+  return starts;
 };
 
 const countLines = (text: string): number => (text.length === 0 ? 0 : text.split("\n").length);
@@ -221,6 +234,7 @@ const finalize = (p: PendingFinding): Finding => ({
   confidence: p.confidence,
   evidenceKey: makeEvidenceKey(p.ruleId, p.message, p.evidenceText ?? ""),
   ...(p.suppressionHint ? { suppressionHint: p.suppressionHint } : {}),
+  ...(p.uncalled ? { uncalled: p.uncalled } : {}),
 });
 
 /** The stable sort that makes output byte-identical across runs. */
@@ -697,6 +711,22 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
     )
       .filter(checkouts.keep)
       .sort();
+  /** What may name a function without being source code: a template, a workflow, a manifest. */
+  const globOtherFiles = async (): Promise<string[]> =>
+    (
+      await fg(["**/*.{json,yml,yaml,toml,html,ejs,hbs,pug,vue,svelte,astro,graphql,gql,sh,mdx}", "**/{Procfile,Makefile,Dockerfile}"], {
+        cwd: rootDirectory,
+        ignore: [...BUILTIN_IGNORES, "**/package-lock.json", "**/pnpm-lock.yaml"],
+        absolute: true,
+        dot: true,
+        followSymbolicLinks: false,
+        suppressErrors: true,
+        stats: true,
+      })
+    )
+      .filter((f) => (f.stats?.size ?? 0) <= LARGEST_OTHER_FILE)
+      .map((f) => f.path)
+      .sort();
   const files: string[] = options.textOnly
     ? []
     : options.only !== undefined
@@ -983,6 +1013,46 @@ export const scanProject = async (options: ScanProjectOptions): Promise<ScanRepo
         pending.length = 0;
         pending.push(...kept);
       }
+    }
+  }
+
+  // Real, and harmful the day somebody calls it: kept, but never as urgent as what runs now.
+  // A secret is out whether or not the code around it runs.
+  const inFunctions = pending.filter((p) => (!p.tags.includes("secrets") || p.tags.includes("crypto")) && SOURCE_FILE.test(p.filePath));
+  if (inFunctions.length > 0) {
+    const trees = new Map<string, SourceTree>([...moduleFactsList, ...(options.alreadyChecked ?? []).map((p) => p.facts)].map((f) => [f.filePath, f]));
+    const offsets = new Map<string, number[]>();
+    const offsetOf = (p: PendingFinding): number => {
+      let starts = offsets.get(p.filePath);
+      if (!starts) offsets.set(p.filePath, (starts = lineStarts(trees.get(p.filePath)?.sourceText ?? "")));
+      return (starts[p.line - 1] ?? 0) + p.column - 1;
+    };
+    const placed = inFunctions.map((pendingFinding) => ({ pendingFinding, filePath: pendingFinding.filePath, offset: offsetOf(pendingFinding) }));
+    const textsOf = async function* (paths: readonly string[]): AsyncGenerator<{ filePath: string; text: string }> {
+      for (const filePath of paths) {
+        const text = trees.get(filePath)?.sourceText ?? (await readText(filePath).catch(() => null));
+        if (text !== null) yield { filePath, text };
+      }
+    };
+    const uncalled = await findUncalled(placed, {
+      trees,
+      sources: async function* () {
+        yield* textsOf(options.only !== undefined ? await globSourceFiles() : files);
+      },
+      parse: (filePath, text) => {
+        const { program } = parseSource(filePath, text);
+        attachParents(program);
+        return program;
+      },
+      others: async function* () {
+        for await (const { text } of textsOf(await globOtherFiles())) yield text;
+      },
+      isShared: (options.workspacePackages?.size ?? 0) > 1 || (await isPartOfWorkspace(rootDirectory)),
+    });
+    for (const [{ pendingFinding }, name] of uncalled) {
+      pendingFinding.uncalled = name;
+      pendingFinding.confidence = "low";
+      if (!effectiveSeverity.has(pendingFinding.ruleId)) pendingFinding.severity = "warn";
     }
   }
 

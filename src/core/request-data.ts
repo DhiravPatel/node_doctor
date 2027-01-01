@@ -37,6 +37,8 @@ export interface RequestDataContext extends Pick<DiagnosticContext, "program" | 
   args?: ReadonlyMap<Binding, readonly PassedValue[]>;
   /** The function behind a call, in any file. Present once the project graph is built. */
   resolveCall?: (call: AstNode, ctx: RequestDataContext) => { fn: AstNode; ctx: RequestDataContext } | null;
+  /** The text goes to a database that reads `\\'` as a quote inside a string, as ClickHouse does. */
+  backslashEscapes?: boolean;
 }
 
 export interface PassedValue {
@@ -430,6 +432,7 @@ const readTest = (n: AstNode, holds: boolean, ctx: RequestDataContext, writesTo:
       return either(holds && n.computed && isFixedMap(unwrap(n.object)!, ctx, writesTo) ? about(spelled(n.property)) : NOTHING, readAnswer(n, ctx, writesTo));
     case "Identifier": {
       const init = constInitializer(ctx.scope.resolveIdentifier(n));
+      if (init && holds && unwrapChain(init)?.type === "AwaitExpression") return either(either(next(init), foundById(init, ctx)), readAnswer(n, ctx, writesTo));
       return either(init ? next(init) : holds ? flagFacts(n, null, ctx, writesTo) : NOTHING, readAnswer(n, ctx, writesTo));
     }
     case "CallExpression":
@@ -437,6 +440,33 @@ const readTest = (n: AstNode, holds: boolean, ctx: RequestDataContext, writesTo:
     default:
       return NOTHING;
   }
+};
+
+/** Is this a collection of MongoDB, by the class or the call it came from? A SQL database would also find row 1 for `"1 OR 1=1"`. */
+const isMongoCollection = (raw: AstNode | null | undefined, ctx: RequestDataContext, hops = 2): boolean => {
+  const n = unwrap(raw);
+  if (n?.type === "NewExpression") return n.callee?.type === "Identifier" && /mongo/i.test(n.callee.name);
+  if (n?.type === "CallExpression") return getMethodName(n) === "collection" && (n.arguments as AstNode[]).length > 0;
+  const init = n?.type === "Identifier" && hops > 0 ? constInitializer(ctx.scope.resolveIdentifier(n)) : null;
+  return !!init && isMongoCollection(init, ctx, hops - 1);
+};
+
+/**
+ * `const project = await projects.findOne({ project_id })`, where a project was found:
+ * the text is equal to an id the server gave out. An object in its place would be a
+ * condition to MongoDB, and is `[object Object]` once it is joined into a text.
+ */
+const foundById = (raw: AstNode, ctx: RequestDataContext): Facts => {
+  const call = unwrap(raw);
+  if (call?.type !== "CallExpression" || getMethodName(call) !== "findOne") return NOTHING;
+  const filter = unwrap((call.arguments as AstNode[])[0]);
+  if (filter?.type !== "ObjectExpression" || !isMongoCollection(unwrapChain(call.callee)?.object, ctx)) return NOTHING;
+  const facts = new Map<string, Covers>();
+  for (const p of filter.properties as AstNode[]) {
+    const value = p.type === "Property" && !p.computed && /(?:^|_|[a-z])id$/i.test(String(p.key?.name ?? p.key?.value)) ? unwrap(p.value as AstNode) : null;
+    if (value?.type === "Identifier" || value?.type === "MemberExpression") facts.set(textOf(value, ctx), (part) => part.length === 0);
+  }
+  return facts;
 };
 
 /** `LIST.indexOf(x)` compared with -1 or 0. */
@@ -1006,6 +1036,44 @@ const isTakenOnlySometimes = (w: AstNode, s: Search): boolean => {
   return choice?.type === "IfStatement" && choice.consequent === branch && !choice.alternate && !leaves(branch) && !examinesOpen(choice.test, s);
 };
 
+/** Is `n` a part of `of`? */
+const isWithin = (n: AstNode, of: AstNode): boolean => n.start >= of.start && n.end <= of.end;
+
+/**
+ * `if (config.offset) dates.today = await serverTime();`, in an arm the read is not in:
+ * without the condition, what was there before is what is read. Null when the write always
+ * runs, when a test on the way looks at the variable (`if (id) id = clean(id)`), or when
+ * the new value is made from the old one. Otherwise the arms that run in its place.
+ */
+const armsInstead = (w: AstNode, read: AstNode, binding: Binding, s: Search): AstNode[] | null => {
+  const set = w.parent;
+  if (set?.type !== "AssignmentExpression" || set.operator !== "=" || set.right !== w || set.parent?.type !== "ExpressionStatement") return null;
+  if (enclosingFunction(w) !== enclosingFunction(read)) return null;
+  const isOpen = (n: AstNode): boolean => {
+    if (n.type !== "Identifier") return false;
+    // `data.id` is not the variable `id`.
+    const by = n.parent;
+    if (by && !by.computed && ((by.type === "MemberExpression" && by.property === n) || (by.type === "Property" && by.key === n && by.value !== n))) return false;
+    const named = s.ctx.scope.resolveIdentifier(n);
+    return !!named && (named === binding || s.state.open.some((o) => o.binding === named));
+  };
+  const mentions = (n: AstNode): boolean => isOpen(n) || findDescendant(n, isOpen) !== null;
+  if (mentions(w)) return null;
+  const others: AstNode[] = [];
+  let at: AstNode = set.parent;
+  let up = at.parent as AstNode | null | undefined;
+  for (; up && !isFunctionLike(up) && !isWithin(read, up); at = up, up = up.parent as AstNode | null | undefined) {
+    if (up.type === "BlockStatement") continue;
+    if (up.type !== "IfStatement" || up.test === at || leaves(at) || mentions(up.test)) return null;
+    const other = (up.consequent === at ? up.alternate : up.consequent) as AstNode | null;
+    if (leaves(other)) return null; // only this arm goes on
+    others.push(...(other ? [other] : []));
+  }
+  // The read is in the other arm of the same `if`: this write never comes before it.
+  if (up?.type === "IfStatement" && up.test !== at) return [];
+  return at === set.parent ? null : others;
+};
+
 /** What reaches a list or an object by another name, from one place in the file to all that ask. */
 interface Indirect {
   /** `for (const r of rows) r.id = …`: a write into each element. */
@@ -1083,6 +1151,11 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
 
   let holds: Holds | null = null;
   let doubt = false;
+  /** Values that are not the caller's, each given in an arm that may not run. */
+  const replaced: AstNode[][] = [];
+  /** Where the caller's value came in, and the plain values given for good. */
+  let rawFrom = isPart || isParam ? 0 : Infinity;
+  const settled: { w: AstNode; value: Holds }[] = [];
   if (isPart) holds = RAW;
   else if (isParam) holds = judgeParameter(binding, path, deeper);
   // Another write may be the sanitised value, so every one has to be raw or a plain default.
@@ -1097,10 +1170,23 @@ const judgeVariable = (n: AstNode, path: Path, s: Search): Holds => {
         doubt = true;
         continue;
       }
+      const instead = value === UNKNOWN ? armsInstead(w, n, binding, deeper) : null;
+      if (instead) {
+        replaced.push(instead);
+        continue;
+      }
+      settled.push({ w, value });
+      if (value === RAW) rawFrom = Math.min(rawFrom, w.start);
       holds = holds === null || value === UNKNOWN || value > holds ? value : holds;
       if (value === UNKNOWN) break;
     }
     if (doubt && holds !== RAW) holds = UNKNOWN;
+    if (replaced.length > 0 && holds !== null && holds !== UNKNOWN) {
+      // The other arm replaces it as well, or `id = "0"` came between: nothing of the caller's is left.
+      const isLost = settled.some(({ w, value }) => value !== RAW && w.parent?.type === "AssignmentExpression" && (replaced.flat().some((arm) => isWithin(w, arm)) || (w.start > rawFrom && armsInstead(w, n, binding, deeper) === null)));
+      const bothArms = replaced.flat().some((arm) => findDescendant(arm, (x) => x.type === "AssignmentExpression" && memberPath(x.left).root.type === "Identifier" && ctx.scope.resolveIdentifier(memberPath(x.left).root) === binding && !settled.some((k) => k.w === x.right && k.value === RAW)) !== null);
+      if (holds !== RAW || isLost || bothArms) holds = UNKNOWN;
+    }
   }
   const indirect = holds !== null && holds > UNKNOWN ? indirectTo(binding, ctx, s.writesTo) : undefined;
   if (indirect?.cleaned || indirect?.writes.some((w) => touches(w.path, path) && judge(w.value, path.slice(w.path.length), deeper) < SAME)) holds = UNKNOWN;

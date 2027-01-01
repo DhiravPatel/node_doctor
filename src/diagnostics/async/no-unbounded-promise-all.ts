@@ -5,6 +5,7 @@ import { declarationOf, isClosedType } from "../../core/closed-type.ts";
 import { isTransactionHandle } from "../../core/db-receiver.ts";
 import type { ModuleFacts, ProjectGraph } from "../../core/graph.ts";
 import { rootOf } from "../../core/query-calls.ts";
+import { sourceOfLongList } from "../../core/list-size.ts";
 import { isLocalCall } from "../../core/local-work.ts";
 import { constInitializer, fixedNumber } from "../../core/scope.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
@@ -31,6 +32,8 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  *
  * ❌ const requests = ids.map((id) => axios.post(url, { id })); await Promise.all(requests);
  * ❌ await Promise.all(rows.map(loadOne));  // `loadOne` is read if it is in this file
+ * ❌ const jobs = []; for (const id of ids) jobs.push(remove(id)); await Promise.all(jobs);
+ * ❌ await Promise.all(rows.flatMap((r) => [save(r), index(r)]));
  * ❌ const jobs = []; ids.forEach((id) => jobs.push(db.row.delete({ id }))); await Promise.all(jobs);
  *
  * A helper written elsewhere in the project is read before it is blamed: an `async`
@@ -51,6 +54,13 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * them opens nothing at once and is not reported.
  */
 
+/*
+ * In a project scan the finding also needs a reason to think the list is long
+ * (`core/list-size.ts`): it came with the request, or from a query without a limit. Of 71
+ * findings checked by hand on real projects 31 were right; asking for that reason removes
+ * most of the other 40, which mapped over one user's teams or the steps of one workflow.
+ */
+
 /** Run by hand, by one person: a slow fan-out there harms nobody else. */
 const ONE_OFF_PATH = /(?:^|\/)(?:scripts?|commands)\//i;
 
@@ -63,12 +73,9 @@ interface FileView extends Pick<DiagnosticContext, "program" | "scope"> {
 const COMBINATORS = new Set(["Promise.all", "Promise.allSettled", "Promise.race", "Promise.any"]);
 const LIMITER_RE = /(limit|semaphore|throttle|pqueue|pmap|pall|bottleneck|maplimit)/i;
 
-const usesConcurrencyLimiter = (mapper: AstNode): boolean =>
-  findDescendant(mapper, (n) => {
-    if (n.type !== "CallExpression") return false;
-    const name = getCalleeName(n) ?? getMethodName(n) ?? "";
-    return LIMITER_RE.test(name);
-  }) !== null;
+const isLimiter = (n: AstNode): boolean => n.type === "CallExpression" && LIMITER_RE.test(getCalleeName(n) ?? getMethodName(n) ?? "");
+
+const usesConcurrencyLimiter = ({ body, fn }: PerElement): boolean => isLimiter(body) || findDescendant(fn ?? body, isLimiter) !== null;
 
 /** One slice of a larger list — mapping it IS the concurrency limit. */
 const BATCH_NAME_RE = /^(?:batch|chunk|slice)$|(?:Batch|Chunk|Slice)$/;
@@ -114,7 +121,11 @@ const growsLater = (id: AstNode, ctx: FileView): boolean => {
 
 const PAGE_SIZE_KEYS = new Set(["take", "limit", "pageSize", "perPage", "$limit"]);
 
-const hasPageSizeOption = (options: AstNode | null | undefined): boolean =>
+/** `.limit(1000)` keeps the memory in check, not what is started at once. */
+const isLargeSize = (size: AstNode | null | undefined, ctx: FileView): boolean => !!size && (fixedNumber(size, ctx.scope) ?? 0) > MOST_ROWS;
+const MOST_ROWS = 200;
+
+const hasPageSizeOption = (options: AstNode | null | undefined, ctx: FileView): boolean =>
   options?.type === "ObjectExpression" &&
   (options.properties as AstNode[]).some(
     (p) =>
@@ -122,19 +133,19 @@ const hasPageSizeOption = (options: AstNode | null | undefined): boolean =>
       !p.computed &&
       // `axios.get(url, { params: { limit: 10 } })`: the size has to be written out there.
       ((p.key?.name === "params" && p.value?.type === "ObjectExpression" && (p.value.properties as AstNode[]).some((q) => q.type === "Property" && PAGE_SIZE_KEYS.has(String(q.key?.name ?? q.key?.value)) && typeof q.value?.value === "number")) ||
-        (PAGE_SIZE_KEYS.has(String(p.key?.name ?? p.key?.value)) && !(p.value?.type === "Identifier" && p.value.name === "undefined"))),
+        (PAGE_SIZE_KEYS.has(String(p.key?.name ?? p.key?.value)) && !isLargeSize(p.value as AstNode, ctx) && !(p.value?.type === "Identifier" && p.value.name === "undefined"))),
   );
 
 /** One page of rows: `.find(q).limit(n)`, `findMany({ take })`, `aggregate([…, { $limit }])`. */
-const isPageOfRows = (raw: AstNode | null | undefined): boolean => {
+const isPageOfRows = (raw: AstNode | null | undefined, ctx: FileView): boolean => {
   for (let n = unwrapChain(raw); n; ) {
     if (n.type === "AwaitExpression") n = unwrapChain(n.argument);
     else if (n.type === "TSAsExpression" || n.type === "ParenthesizedExpression" || n.type === "TSNonNullExpression") n = unwrapChain(n.expression);
     else if (n.type === "MemberExpression") n = unwrapChain(n.object);
     else if (n.type === "CallExpression") {
       const args = (n.arguments as AstNode[]) ?? [];
-      if (getMethodName(n) === "limit" && args.length === 1) return true;
-      if (args.some((a) => hasPageSizeOption(a) || (a.type === "ArrayExpression" && (a.elements as AstNode[]).some(hasPageSizeOption)))) return true;
+      if (getMethodName(n) === "limit" && args.length === 1) return !isLargeSize(args[0], ctx);
+      if (args.some((a) => hasPageSizeOption(a, ctx) || (a.type === "ArrayExpression" && (a.elements as AstNode[]).some((e) => hasPageSizeOption(e, ctx))))) return true;
       n = n.callee?.type === "MemberExpression" ? unwrapChain(n.callee) : null;
     } else return false;
   }
@@ -268,8 +279,8 @@ const isSetUpByHand = (raw: AstNode, ctx: DiagnosticContext): boolean => {
 };
 
 /** `prisma.team.findUnique({ where: { id } })` as the first and only thing each element waits for. */
-const isGatheredByPrisma = (mapper: AstNode, isLocal: IsLocal): boolean => {
-  const started = startedWork(mapper.body as AstNode, isLocal);
+const isGatheredByPrisma = (mapper: PerElement, isLocal: IsLocal): boolean => {
+  const started = startedWork(mapper.body, isLocal);
   return started.length === 1 && /^findUnique(?:OrThrow)?$/.test(getMethodName(started[0]!) ?? "") && /(?:^|\.)\w*prisma\w*\./i.test(getCalleeName(started[0]!) ?? "");
 };
 
@@ -295,7 +306,7 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: FileView, hop
   // `(rows ?? [])`, `Array.isArray(xs) ? xs : []`: as bounded as its largest branch.
   if (node.type === "LogicalExpression") return isBoundedCollection(node.left, ctx, hops) && isBoundedCollection(node.right, ctx, hops);
   if (node.type === "ConditionalExpression") return isBoundedCollection(node.consequent, ctx, hops) && isBoundedCollection(node.alternate, ctx, hops);
-  if (isPageOfRows(node)) return true;
+  if (isPageOfRows(node, ctx)) return true;
   // `Array.from({ length: CONCURRENCY }).map(async () => { while (queue.length) … })` IS the limit.
   const length = madeWithLength(node);
   if (length) return isFixedCount(length, ctx, hops);
@@ -309,7 +320,7 @@ const isBoundedCollection = (raw: AstNode | null | undefined, ctx: FileView, hop
   if (node.type === "MemberExpression" && !node.computed) {
     const root = rootOf(node);
     const answer = root?.type === "Identifier" && hops > 0 ? heldValue(root, ctx) : null;
-    return answer?.type === "AwaitExpression" && isPageOfRows(answer);
+    return answer?.type === "AwaitExpression" && isPageOfRows(answer, ctx);
   }
   if (node.type !== "CallExpression" || node.callee?.type !== "MemberExpression") return false;
   const args = (node.arguments as AstNode[]) ?? [];
@@ -372,6 +383,9 @@ const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolea
       return mayBePromise(node.expression, isLocal);
     case "ConditionalExpression":
       return mayBePromise(node.consequent, isLocal) || mayBePromise(node.alternate, isLocal);
+    // `rows.flatMap((r) => [save(r), index(r)])`, `teams.flatMap((t) => t.ids.map(load))`
+    case "ArrayExpression":
+      return (node.elements as (AstNode | null)[]).some((e) => e !== null && mayBePromise(e, isLocal));
     case "LogicalExpression":
       return mayBePromise(node.left, isLocal) || mayBePromise(node.right, isLocal);
     default:
@@ -385,10 +399,9 @@ const mayBePromise = (raw: AstNode | null | undefined, isLocal: IsLocal): boolea
  * and `users.map(async (u) => ({ id: u.id }))` both call things, and settle
  * every element synchronously — there is nothing in flight to bound.
  */
-const producesWork = (mapper: AstNode, isLocal: IsLocal, ctx: FileView): boolean => {
-  const body = (mapper.body ?? mapper) as AstNode;
+const producesWork = ({ body, async, fn }: PerElement, isLocal: IsLocal, ctx: FileView): boolean => {
   // `const found = db.row.findMany(…); jobs.push(found);`, with `jobs` waited for later.
-  if (mapper.parent?.type === "CallExpression" && getMethodName(mapper.parent) === "forEach") {
+  if (fn?.parent?.type === "CallExpression" && getMethodName(fn.parent) === "forEach") {
     const isStoredPromise = (n: AstNode): boolean => {
       const made = getMethodName(n) === "push" && n.arguments[0]?.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(n.arguments[0])) : null;
       return made?.type === "CallExpression" && mayBePromise(made, isLocal);
@@ -396,7 +409,7 @@ const producesWork = (mapper: AstNode, isLocal: IsLocal, ctx: FileView): boolean
     if (findDescendant(body, (n) => n.type === "CallExpression" && isStoredPromise(n), isFunctionLike)) return true;
   }
   const awaits = collectDescendants(body, (n) => n.type === "AwaitExpression" || (n.type === "ForOfStatement" && n.await === true), isFunctionLike, true);
-  if (mapper.async && awaits.some((n) => n.type === "ForOfStatement" || (n.argument?.type !== "ImportExpression" && !isLocal(n.argument)))) return true;
+  if (async && awaits.some((n) => n.type === "ForOfStatement" || (n.argument?.type !== "ImportExpression" && !isLocal(n.argument)))) return true;
   if (body.type !== "BlockStatement") return mayBePromise(body, isLocal);
   // A call made as a statement is started and not waited for — `sendWebhook(s);`
   // still opens one request per element, so it counts as work too.
@@ -430,7 +443,7 @@ const mappedCollection = (node: AstNode, ctx: FileView): AstNode | null => {
     if (growsLater(list, ctx)) return filledByForEach(list, ctx);
     list = unwrapChain(constInitializer(ctx.scope.resolveIdentifier(list)));
   }
-  return list?.type === "CallExpression" && getMethodName(list) === "map" ? list : null;
+  return list?.type === "CallExpression" && /^(?:map|flatMap)$/.test(getMethodName(list) ?? "") ? list : null;
 };
 
 /** The function a `.map` is given, written there or by the name of one in this file. */
@@ -441,10 +454,84 @@ const mapperOf = (map: AstNode, ctx: FileView): AstNode | null => {
   return isFunctionLike(fn) ? fn! : null;
 };
 
+/** What is done for each element. Written as a loop, `body` is the value pushed and there is no function around it. */
+interface PerElement {
+  body: AstNode;
+  async: boolean;
+  fn: AstNode | null;
+}
+
+interface FanOut {
+  collection: AstNode;
+  each: PerElement;
+}
+
+/** What a loop goes through: `rows` in `for (const r of rows)` and in `for (let i = 0; i < rows.length; i++)`. */
+const loopedOver = (loop: AstNode): AstNode | null => {
+  if (loop.type === "ForOfStatement") return loop.await ? null : (loop.right as AstNode);
+  const limit = loop.type === "ForStatement" && loop.test?.type === "BinaryExpression" && /^<=?$/.test(loop.test.operator) ? unwrapChain(loop.test.right) : null;
+  const one = loop.update?.type === "UpdateExpression" && loop.update.operator === "++";
+  return one && limit?.type === "MemberExpression" && !limit.computed && limit.property?.name === "length" ? (limit.object as AstNode) : null;
+};
+
+/**
+ * `const jobs = []; for (const id of ids) jobs.push(remove(id)); await Promise.all(jobs);`
+ *
+ * Only when one `push` in one loop fills the list and nothing else touches it. A list that
+ * is waited for, emptied or counted on the way is somebody's own limit.
+ */
+const filledByLoop = (node: AstNode, ctx: FileView): FanOut | null => {
+  const list = unwrapChain((node.arguments as AstNode[])[0]);
+  if (!COMBINATORS.has(getCalleeName(node) ?? "") || list?.type !== "Identifier") return null;
+  const binding = ctx.scope.resolveIdentifier(list);
+  const init = constInitializer(binding);
+  if (init?.type !== "ArrayExpression" || (init.elements as unknown[]).length > 0) return null;
+  const home = findEnclosingFunction(list);
+  const uses = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === list.name && n !== binding!.declNode && ctx.scope.resolveIdentifier(n) === binding);
+  const pushes = uses.map((n) => (n.parent?.type === "MemberExpression" && n.parent.object === n ? n.parent.parent : null)).filter((n): n is AstNode => n?.type === "CallExpression" && getMethodName(n) === "push");
+  const push = pushes[0];
+  if (!push || pushes.length !== 1 || (push.arguments as AstNode[]).length !== 1 || findEnclosingFunction(push) !== home) return null;
+  let loop = push.parent as AstNode | null | undefined;
+  while (loop && !/^(?:For|While|DoWhile)/.test(loop.type) && !isFunctionLike(loop)) loop = loop.parent as AstNode | null | undefined;
+  const collection = loop && loopedOver(loop);
+  // `while (running >= 5) await next;`: what is waited for in the loop may be the limit.
+  if (loop && findDescendant(loop.body as AstNode, (n) => n.type === "AwaitExpression", isFunctionLike)) return null;
+  // Declared in the loop too, or read inside it: not one list for all of them.
+  if (!collection || init.start >= loop!.start || uses.some((n) => n.start >= loop!.start && n.end <= loop!.end && n.parent?.parent !== push)) return null;
+  const given = (push.arguments as AstNode[])[0]!;
+  const body = given.type === "Identifier" ? constInitializer(ctx.scope.resolveIdentifier(given)) : given;
+  return body && { collection, each: { body, async: false, fn: null } };
+};
+
+/** One operation per element of a list, all waited for together. */
+const fanOutOf = (node: AstNode, ctx: FileView): FanOut | null => {
+  const map = mappedCollection(node, ctx);
+  return map ? fanOutOfMap(map, ctx) : filledByLoop(node, ctx);
+};
+
+/** The same, and each list spread into one call: `Promise.allSettled([...phones.map(text), ...emails.map(mail)])`. */
+const fanOutsOf = (node: AstNode, ctx: FileView): FanOut[] => {
+  const given = COMBINATORS.has(getCalleeName(node) ?? "") ? unwrapChain((node.arguments as AstNode[])[0]) : null;
+  const all =
+    given?.type === "ArrayExpression"
+      ? (given.elements as (AstNode | null)[]).map((e) => {
+          const spread = e?.type === "SpreadElement" ? unwrapChain(e.argument as AstNode) : null;
+          return spread?.type === "CallExpression" && /^(?:map|flatMap)$/.test(getMethodName(spread) ?? "") ? fanOutOfMap(spread, ctx) : null;
+        })
+      : [fanOutOf(node, ctx)];
+  return all.filter((fan) => fan !== null);
+};
+
+const fanOutOfMap = (map: AstNode, ctx: FileView): FanOut | null => {
+  const callee = unwrapChain(map.callee as AstNode);
+  const fn = mapperOf(map, ctx);
+  return callee?.type === "MemberExpression" && fn ? { collection: callee.object as AstNode, each: { body: (fn.body ?? fn) as AstNode, async: fn.async === true, fn } } : null;
+};
+
 /** Is all the mapper starts a query on one transaction's connection, which runs them in turn? */
-const runsInTransaction = (mapper: AstNode, isLocal: IsLocal, ctx: FileView): boolean => {
+const runsInTransaction = (mapper: PerElement, isLocal: IsLocal, ctx: FileView): boolean => {
   const onHandle = (n: AstNode): boolean => n.type === "CallExpression" && isTransactionHandle(rootOf(n.callee as AstNode), ctx.scope);
-  const started = startedWork(mapper.body as AstNode, isLocal);
+  const started = startedWork(mapper.body, isLocal);
   const queries = started.filter(onHandle);
   // `slug(name)` written into a row is a value: a promise there would not be stored.
   const isValueInQuery = (n: AstNode): boolean => n.parent?.type !== "AwaitExpression" && queries.some((q) => n.start > q.start && n.end <= q.end);
@@ -497,38 +584,29 @@ export const noUnboundedPromiseAll = defineDiagnostic({
     const isLocal: IsLocal = (raw) => {
       const call = unwrapChain(raw);
       if (call?.type !== "CallExpression") return false;
-      const map = mappedCollection(call, view);
-      const mapper = map && mapperOf(map, view);
-      if (!mapper) return settles(call, module) || onlyHoldsValues(call, isLocal, view);
-      if (open.has(mapper)) return false;
-      open.add(mapper);
-      const local = !producesWork(mapper, isLocal, view);
-      open.delete(mapper);
+      const fan = fanOutOf(call, view);
+      if (!fan) return settles(call, module) || onlyHoldsValues(call, isLocal, view);
+      if (open.has(fan.each.body)) return false;
+      open.add(fan.each.body);
+      const local = !producesWork(fan.each, isLocal, view);
+      open.delete(fan.each.body);
       return local;
     };
-    const collection = unwrapChain(mappedCollection(node, view)?.callee as AstNode | undefined)?.object as AstNode | undefined;
-    return isLocal(node) || (!!collection && (isBoundedCollection(collection, view, 3) || listsClosedNames(collection, module, graph)));
+    return !fanOutsOf(node, view).some(
+      ({ collection, each }) =>
+        producesWork(each, isLocal, view) && !isBoundedCollection(collection, view, 3) && !listsClosedNames(collection, module, graph) && sourceOfLongList(collection, module, graph) !== null,
+    );
   },
   create: (ctx) => ({
     CallExpression: (node) => {
       if (ONE_OFF_PATH.test(ctx.normalizedFilePath)) return;
-      const arg0 = mappedCollection(node, ctx);
-      if (!arg0) return;
-
-      const mapCallee = unwrapChain(arg0.callee);
-      if (!mapCallee || mapCallee.type !== "MemberExpression") return;
-      const collection = mapCallee.object as AstNode;
-      // A literal array, a capped slice or one batch of a chunked list is known-small.
-      if (collection.type === "ArrayExpression" || isBoundedCollection(collection, ctx, 2) || isCheckedShort(collection, ctx) || isSetUpByHand(collection, ctx)) return;
-
-      const mapper = mapperOf(arg0, ctx);
-      if (!mapper) return;
-
       const isLocal: IsLocal = (call) => isLocalCall(call) || (unwrapChain(call)?.type === "CallExpression" && onlyHoldsValues(unwrapChain(call)!, isLocal, ctx));
-      if (!producesWork(mapper, isLocal, ctx)) return;
-
-      if (usesConcurrencyLimiter(mapper) || isGatheredByPrisma(mapper, isLocal)) return;
-      if (runsInTransaction(mapper, isLocal, ctx)) return;
+      const isUnbounded = ({ collection, each }: FanOut): boolean => {
+        // A literal array, a capped slice or one batch of a chunked list is known-small.
+        if (isBoundedCollection(collection, ctx, 2) || isCheckedShort(collection, ctx) || isSetUpByHand(collection, ctx)) return false;
+        return producesWork(each, isLocal, ctx) && !usesConcurrencyLimiter(each) && !isGatheredByPrisma(each, isLocal) && !runsInTransaction(each, isLocal, ctx);
+      };
+      if (!fanOutsOf(node, ctx).some(isUnbounded)) return;
 
       ctx.report(
         node,

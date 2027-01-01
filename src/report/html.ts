@@ -5,7 +5,7 @@
  */
 
 import type { Category, Finding } from "../core/types.ts";
-import { CATEGORIES } from "../core/types.ts";
+import { CATEGORIES, uncalledNote } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
 
 const esc = (s: string): string =>
@@ -52,7 +52,7 @@ export const toHtml = (report: ScanReport, opts: { version?: string } = {}): str
   const findingHtml = (diagnostic: string, diags: Finding[]): string => {
     const first = diags[0]!;
     const sites = diags
-      .map((d) => `<div class="site">${esc(d.normalizedFilePath)}:${d.line}:${d.column}</div>`)
+      .map((d) => `<div class="site">${esc(d.normalizedFilePath)}:${d.line}:${d.column}${d.uncalled ? ` · ${esc(uncalledNote(d))}` : ""}</div>`)
       .join("");
     return `<div class="finding sev-${first.severity}">
       <div class="finding-head"><span class="glyph">${first.severity === "error" ? "✖" : "⚠"}</span>
