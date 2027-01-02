@@ -301,12 +301,13 @@ finding_weight = severity_weight × category_weight
   category: Security=2.0, Reliability=1.5, Bugs=1.5, Performance=1.0, Maintainability=0.5
 weighted_total = Σ finding_weight
 per_kloc       = (weighted_total / total_lines) × 1000
-penalty        = min(100, (per_kloc / DENSITY_AT_ZERO) × 100)   // DENSITY_AT_ZERO = 100
-score          = max(0, round(100 − penalty))
-label          = score ≥ 75 ? "healthy" : score ≥ 50 ? "needs work" : "critical"
+density        = (per_kloc / DENSITY_AT_ZERO) × 100             // DENSITY_AT_ZERO = 100
+errors         = 10 × log2(1 + Σ weight of errors in called code / 3)
+score          = max(0, round(100 − max(density, errors)))
+label          = score ≥ 75 and no open error ? "healthy" : score ≥ 50 ? "needs work" : "critical"
 ```
 
-Density (not raw count) so a large, well-kept codebase isn't punished for size. Keep the scoring function **pure and unit-tested with worked examples**; expose it via the API. Make weights a single documented constant block so they can be tuned in one place.
+Density (not raw count) so a large, well-kept codebase isn't punished for size; open errors count on their own, so clean code cannot dilute an injection. Keep the scoring function **pure and unit-tested with worked examples**; expose it via the API. Make weights a single documented constant block so they can be tuned in one place.
 
 ---
 

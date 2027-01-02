@@ -1290,7 +1290,10 @@ const runRatchet = async (args: ParsedArgs, version: string): Promise<number> =>
   } else {
     const p = useColor(args);
     process.stdout.write(
-      `\n  Ratchet: ${cmp.passed ? "PASS" : "FAIL"}  ·  score ${ratchet.score} → ${report.score.score} (${cmp.scoreDelta >= 0 ? "+" : ""}${cmp.scoreDelta})\n`,
+      `\n  Ratchet: ${cmp.passed ? "PASS" : "FAIL"}  ·  score ${cmp.scoreComparable ? `${ratchet.score} → ${report.score.score} (${cmp.scoreDelta >= 0 ? "+" : ""}${cmp.scoreDelta})` : `${report.score.score}`}\n` +
+        (cmp.scoreComparable
+          ? ""
+          : "  ○ The score formula changed since this ratchet was set, so only new findings are judged.\n    Run `node-doctor ratchet init` to pin a new score floor.\n"),
     );
     if (cmp.resolved > 0) process.stdout.write(`  ✓ ${cmp.resolved} accepted finding(s) resolved\n`);
     if (cmp.resolved > 0 && !cmp.recordedResolutions) {

@@ -17,6 +17,7 @@ import {
 } from "../../src/core/ratchet.ts";
 import { scanProject, SCHEMA_VERSION } from "../../src/core/scan.ts";
 import type { ScanReport } from "../../src/core/scan.ts";
+import { SCORE_MODEL } from "../../src/core/score.ts";
 import type { Finding } from "../../src/core/types.ts";
 import { PLUGIN } from "../../src/core/types.ts";
 
@@ -439,6 +440,7 @@ describe("ratchet — persistence", () => {
           `  "schemaVersion": ${RATCHET_SCHEMA_VERSION},`,
           '  "toolVersion": "1.2.3",',
           '  "rulesetHash": "ruleset",',
+          `  "scoreModel": ${SCORE_MODEL},`,
           '  "score": 40,',
           '  "counts": {',
           '    "error": 1,',
@@ -825,5 +827,19 @@ describe("§161 — a SUPPRESSED finding is acknowledged debt, never a repair", 
       ["fixed"],
       "the repaired one is remembered; the silenced one is not",
     );
+  });
+});
+
+describe("a floor pinned under an older score formula", () => {
+  test("is not compared, while new findings still fail", () => {
+    const old = { ...buildRatchet(report([], 99)), scoreModel: 1 };
+    const same = compareToRatchet(report([], 40), old);
+    assert.deepEqual([same.passed, same.scoreComparable, same.scoreDelta], [true, false, 0]);
+    const worse = compareToRatchet(report([finding("new")], 40), old);
+    assert.equal(worse.passed, false);
+  });
+  test("a file without the field counts as the first formula", () => {
+    const { scoreModel: _, ...old } = buildRatchet(report([], 99));
+    assert.equal(compareToRatchet(report([], 40), old).scoreComparable, false);
   });
 });

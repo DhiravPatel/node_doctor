@@ -31,7 +31,7 @@ Express handler with no error path, a `readFileSync` on the request path, an N+1
 across a loop, a `Promise.all` that opens a socket per row, injection and
 secret-handling sinks.
 
-It runs **200 diagnostics** — including a whole-tree scan for **committed secrets**
+It runs **205 diagnostics** — including a whole-tree scan for **committed secrets**
 in `.env`, config, CI, and key files — produces a transparent **0–100 health
 score** entirely on your machine (no network, no telemetry), and can push the
 same knowledge **upstream into your coding agent** as an installable skill and an
@@ -49,7 +49,7 @@ Typical output on a codebase that needs help:
 
 ```
   node.doctor v1.0.1  checkout-service
-  148 files · 21,904 lines · 122/200 diagnostics active
+  148 files · 21,904 lines · 122/205 diagnostics active
   detected: typescript esm express prisma jsonwebtoken
 
   ██████░░░░░░░░░░░░░░░░░░░░░░░░  21/100  critical
@@ -74,7 +74,7 @@ Typical output on a codebase that needs help:
 
 ## Features
 
-- **200 diagnostics** across Security, Reliability, Bugs, Performance, and
+- **205 diagnostics** across Security, Reliability, Bugs, Performance, and
   Maintainability — each with a valid + invalid test; FP-prone ones are opt-in.
 - **Whole-tree secret scan** — committed credentials in `.env`, YAML/CI configs,
   and `*.pem`/`*.key` files, gated to git-tracked files so a local `.env` is safe.
@@ -200,8 +200,8 @@ Typical output on a codebase that needs help:
 
 | Category | Focus | Score weight | Count |
 | --- | --- | --- | --- |
-| **Security** | Injection, secrets, auth, deserialization, GraphQL/gRPC + AI-feature security, committed-secret + IaC/container/CI scan | 2.0 | 75 |
-| **Reliability** | Crashes, hangs, lifecycle, runtime portability, deploy config, migrations, env drift | 1.5 | 49 |
+| **Security** | Injection, secrets, auth, deserialization, GraphQL/gRPC + AI-feature security, committed-secret + IaC/container/CI scan | 2.0 | 78 |
+| **Reliability** | Crashes, hangs, lifecycle, runtime portability, deploy config, migrations, env drift | 1.5 | 51 |
 | **Bugs** | Logic errors, wrong results, dead routes | 1.5 | 47 |
 | **Performance** | Event-loop stalls, N+1, AI cost | 1.0 | 13 |
 | **Maintainability** | Structure, hygiene, dead code, complexity, deprecated APIs | 0.5 | 16 |

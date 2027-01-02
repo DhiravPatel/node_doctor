@@ -23,6 +23,7 @@ import { dirname } from "node:path";
 
 import type { Finding } from "./types.ts";
 import type { ScanReport } from "./scan.ts";
+import { SCORE_MODEL } from "./score.ts";
 import { toolVersion } from "./version.ts";
 import { readText, writeReport } from "./safe-fs.ts";
 
@@ -69,6 +70,8 @@ export interface RatchetFile {
    * this against the current scan's hash is what makes "absent" mean "fixed".
    */
   rulesetHash: string;
+  /** The formula `score` was computed with. Absent in older files, which means 1. */
+  scoreModel?: number;
   score: number;
   counts: { error: number; warn: number };
   /** Accepted debt: the evidenceKey of every finding present when the ratchet was set. */
@@ -107,6 +110,8 @@ export interface RatchetComparison {
   resolvedKeys: string[];
   /** Current score minus the ratchet's score floor. Negative means regression. */
   scoreDelta: number;
+  /** False when the floor was pinned under another formula: then only new findings are judged. */
+  scoreComparable: boolean;
   /** False when anything was introduced, or the score fell below the floor. */
   passed: boolean;
   /**
@@ -187,6 +192,7 @@ export const buildRatchet = (
   schemaVersion: RATCHET_SCHEMA_VERSION,
   toolVersion: toolVersion(),
   rulesetHash: report.provenance.rulesetHash,
+  scoreModel: SCORE_MODEL,
   score: report.score.score,
   counts: countBySeverity(report.findings),
   accepted: report.findings.map(identityKey).sort(),
@@ -269,7 +275,9 @@ export const compareToRatchet = (
   // regression the day someone removes the directive.
   const suppressedNow = new Set(report.project.suppressedKeys ?? []);
 
-  const scoreDelta = report.score.score - ratchet.score;
+  // A floor from another formula says nothing about this score. New findings still fail.
+  const scoreComparable = (ratchet.scoreModel ?? 1) === SCORE_MODEL;
+  const scoreDelta = scoreComparable ? report.score.score - ratchet.score : 0;
   const passed = introduced.length === 0 && scoreDelta >= 0;
 
   // Strictly better: nothing new, no score regression, and real debt paid off.
@@ -280,7 +288,7 @@ export const compareToRatchet = (
     passed && resolved > 0 && canRecordResolutions
       ? {
           ...buildRatchet(report),
-          score: Math.max(report.score.score, ratchet.score),
+          score: scoreComparable ? Math.max(report.score.score, ratchet.score) : report.score.score,
           resolvedHistory: recordResolutions(
             ratchet.resolvedHistory,
             // Dedupe (N copies resolved is one fact), and record only keys with
@@ -297,6 +305,7 @@ export const compareToRatchet = (
     resolved,
     resolvedKeys,
     scoreDelta,
+    scoreComparable,
     passed,
     tightened,
     recordedResolutions: canRecordResolutions,
@@ -313,6 +322,7 @@ const isRatchetFile = (value: unknown): value is RatchetFile => {
   if (r.schemaVersion! < 1 || r.schemaVersion! > RATCHET_SCHEMA_VERSION) return false;
   if (typeof r.toolVersion !== "string") return false;
   if (typeof r.score !== "number" || !Number.isFinite(r.score)) return false;
+  if (r.scoreModel !== undefined && !Number.isInteger(r.scoreModel)) return false;
   if (!r.counts || typeof r.counts !== "object" || Array.isArray(r.counts)) return false;
   // Counts are populations, so a fraction or a negative is not a "close enough"
   // value to round — it is proof the file was hand-edited or machine-mangled.
@@ -360,6 +370,7 @@ export const readRatchet = async (path: string): Promise<RatchetFile | null> => 
     toolVersion: parsed.toolVersion,
     // Absent in v1: "" means "unknown ruleset", which never blocks a comparison.
     rulesetHash: typeof parsed.rulesetHash === "string" ? parsed.rulesetHash : "",
+    ...(parsed.scoreModel === undefined ? {} : { scoreModel: parsed.scoreModel }),
     score: parsed.score,
     counts: { error: parsed.counts.error, warn: parsed.counts.warn },
     accepted: parsed.accepted.slice().sort(),
@@ -377,6 +388,7 @@ export const writeRatchet = async (path: string, ratchet: RatchetFile): Promise<
     schemaVersion: ratchet.schemaVersion,
     toolVersion: ratchet.toolVersion,
     rulesetHash: ratchet.rulesetHash ?? "",
+    ...(ratchet.scoreModel === undefined ? {} : { scoreModel: ratchet.scoreModel }),
     score: ratchet.score,
     counts: { error: ratchet.counts.error, warn: ratchet.counts.warn },
     accepted: ratchet.accepted.slice().sort(),

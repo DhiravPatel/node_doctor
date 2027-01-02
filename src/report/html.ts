@@ -7,6 +7,7 @@
 import type { Category, Finding } from "../core/types.ts";
 import { CATEGORIES, uncalledNote } from "../core/types.ts";
 import type { ScanReport } from "../core/scan.ts";
+import type { ScoreLabel } from "../core/score.ts";
 
 const esc = (s: string): string =>
   s
@@ -24,8 +25,8 @@ const CATEGORY_COLORS: Record<Category, string> = {
   Maintainability: "#199e70",
 };
 
-const statusColor = (score: number): string =>
-  score >= 75 ? "#0ca30c" : score >= 50 ? "#fab219" : "#d03b3b";
+const statusColor = (label: ScoreLabel): string =>
+  label === "healthy" ? "#0ca30c" : label === "needs work" ? "#fab219" : "#d03b3b";
 
 const groupBy = <T, K>(items: T[], key: (t: T) => K): Map<K, T[]> => {
   const m = new Map<K, T[]>();
@@ -41,7 +42,7 @@ export const toHtml = (report: ScanReport, opts: { version?: string } = {}): str
   const { project, findings, score } = report;
   const errors = findings.filter((d) => d.severity === "error").length;
   const warnings = findings.length - errors;
-  const color = statusColor(score.score);
+  const color = statusColor(score.label);
 
   const byCategory = groupBy(findings, (d) => d.category);
   const orderedCats = [...byCategory.keys()].sort((a, b) => {

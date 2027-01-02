@@ -200,6 +200,19 @@ const isCutIntoChunks = (push: AstNode, binding: Binding, module: ModuleFacts): 
 /** Where a list that can be long gets its elements, or null when nothing says it can. */
 export const sourceOfLongList = (raw: AstNode, module: ModuleFacts, graph: ProjectGraph): ListSource | null => traceList(raw, module, graph).source;
 
+/** What a rule sees of one file while it runs, before the rest of the project is read. */
+type OneFile = Pick<ModuleFacts, "filePath" | "program" | "scope" | "sourceText" | "taintedBindings">;
+
+/** A project in which nothing can be looked up. */
+const NO_PROJECT = { modules: new Map(), resolveCall: () => null, resolveCallee: () => null, resolveImport: () => null } as unknown as ProjectGraph;
+
+/**
+ * Does this file alone give a reason to believe the list is long? Nothing outside it is asked,
+ * so the answer is the same in a scan of changed files. For how serious a finding is, not for
+ * whether there is one: a list made in another file is long there, and nobody says so here.
+ */
+export const isLongByThisFile = (raw: AstNode, file: OneFile): boolean => traceList(raw, file as ModuleFacts, NO_PROJECT).source !== null;
+
 /**
  * Did this list come with the request, as something one person puts together on one screen:
  * the cards of an ad? Not rows that were looked up with it.

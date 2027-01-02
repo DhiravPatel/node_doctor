@@ -11,6 +11,40 @@ CLI, terminal UX, configuration, and the diagnostic set are substantially
 expanded — closing the remaining parity gaps with react-doctor's tooling surface
 while staying offline-first and deterministic.
 
+### Accuracy: an honest score, MongoDB pipelines, and failures nobody is told about
+
+Found by running node.doctor on a large internal backend and comparing its report with a full
+review. Every finding that came or went was read, except copies of files read elsewhere.
+Covered by `tests/diagnostics/phase31-*.test.ts`.
+
+- **The score counts open errors, whatever the size of the project.** It was findings per
+  1,000 lines alone, so enough clean code hid anything: 963 security findings came out at
+  "83, healthy". Errors now cost points of their own, more for the first than for the
+  fortieth, and a project with an open error is never "healthy". Warnings, and findings in
+  code that nothing calls, count by density as before. **Scores drop on upgrade.** A ratchet
+  file set under the old formula keeps judging new findings and ignores its old score floor
+  until `node-doctor ratchet init` pins a new one; JSON output of the ratchet has
+  `scoreComparable`. The formula is in PROJECT.md.
+- **Operator injection through a pipeline**: `no-nosql-object-injection` reports a request
+  value that decides the first `$match` of an aggregation, or what a `find` returns.
+  `?id[$ne]=x` turns one record into all of them. AdonisJS's `request.qs()` counts as
+  request data, `CheckoutOrder` is no longer taken for a check, and `String(id)` in another
+  query no longer clears the raw `id` in this one. Measured and left out: single lookups
+  (`findOne({ id })`, `updateOne({ id })`), 258 sites, most of them in one backend, where an
+  operator gets one other record.
+- **New: `no-swallowed-write-failure`.** A database helper that catches every error and
+  returns `false`, called by code that ignores it. Reported once, at the helper.
+- **New: `no-signature-over-timestamp-only`, `no-security-check-switched-off`,
+  `no-unlimited-otp-attempts` and `no-create-before-status-claim`**: a signature that leaves
+  the body out, an allowlist turned off by a constant, a one-time code that can be guessed
+  for ever, and an approval that two clicks carry out twice.
+- **`no-query-in-loop` is an error only when the code shows that the list can grow**: it comes
+  from the request or from a query without a limit, or its name says so. Otherwise it is a
+  warning.
+- `no-unbounded-promise-all` leaves alone the saving of a drag-and-drop order, and
+  `require-pagination-limit` a read of one owner's rows that are all deleted or cancelled,
+  where a limit would leave some behind.
+
 ### Accuracy: failed writes, silent handlers and leaked tokens, and rules nobody had read
 
 200 findings drawn at random from the same 73 projects, from the build with the changes

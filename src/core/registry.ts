@@ -129,6 +129,7 @@ import { noNodeBuiltinOnEdge } from "../diagnostics/modernization/no-node-builti
 import { noSequentialIndependentAwaits } from "../diagnostics/performance/no-sequential-independent-awaits.ts";
 // reliability
 import { noCacheWithoutTtl } from "../diagnostics/reliability/no-cache-without-ttl.ts";
+import { noCreateBeforeStatusClaim } from "../diagnostics/reliability/no-create-before-status-claim.ts";
 import { noCrossRequestStateMutation } from "../diagnostics/reliability/no-cross-request-state-mutation.ts";
 import { noDroppedAbortSignal } from "../diagnostics/reliability/no-dropped-abort-signal.ts";
 import { noErrorCauseDiscarded } from "../diagnostics/reliability/no-error-cause-discarded.ts";
@@ -142,6 +143,7 @@ import { noLostAsyncContext } from "../diagnostics/reliability/no-lost-async-con
 import { noMissingStreamErrorHandler } from "../diagnostics/reliability/no-missing-stream-error-handler.ts";
 import { noMissingWebsocketErrorHandler } from "../diagnostics/reliability/no-missing-websocket-error-handler.ts";
 import { noRetryAmplification } from "../diagnostics/reliability/no-retry-amplification.ts";
+import { noSwallowedWriteFailure } from "../diagnostics/reliability/no-swallowed-write-failure.ts";
 import { noThrowInFinally } from "../diagnostics/reliability/no-throw-in-finally.ts";
 import { noUnboundedModuleCache } from "../diagnostics/reliability/no-unbounded-module-cache.ts";
 import { noUncatchableSignalHandler } from "../diagnostics/reliability/no-uncatchable-signal-handler.ts";
@@ -169,9 +171,11 @@ import { noPathTraversal } from "../diagnostics/security/no-path-traversal.ts";
 import { noPredictableSecurityToken } from "../diagnostics/security/no-predictable-security-token.ts";
 import { noPrototypePollution } from "../diagnostics/security/no-prototype-pollution.ts";
 import { noSecretInPublicEnvVar } from "../diagnostics/security/no-secret-in-public-env-var.ts";
+import { noSecurityCheckSwitchedOff } from "../diagnostics/security/no-security-check-switched-off.ts";
 import { noSensitiveDataInJwtPayload } from "../diagnostics/security/no-sensitive-data-in-jwt-payload.ts";
 import { noSensitiveDataInLogs } from "../diagnostics/security/no-sensitive-data-in-logs.ts";
 import { noShellCommandFromInput } from "../diagnostics/security/no-shell-command-from-input.ts";
+import { noSignatureOverTimestampOnly } from "../diagnostics/security/no-signature-over-timestamp-only.ts";
 import { noSqlTemplateInterpolation } from "../diagnostics/security/no-sql-template-interpolation.ts";
 import { noSsrfUnvalidatedUrl } from "../diagnostics/security/no-ssrf-unvalidated-url.ts";
 import { noStateChangeOnGet } from "../diagnostics/security/no-state-change-on-get.ts";
@@ -182,6 +186,7 @@ import { noSubstringHostCheck } from "../diagnostics/security/no-substring-host-
 import { noTaintedSinkViaHelper } from "../diagnostics/security/no-tainted-sink-via-helper.ts";
 import { noTimingUnsafeSecretCompare } from "../diagnostics/security/no-timing-unsafe-secret-compare.ts";
 import { noUnanchoredSecurityRegex } from "../diagnostics/security/no-unanchored-security-regex.ts";
+import { noUnlimitedOtpAttempts } from "../diagnostics/security/no-unlimited-otp-attempts.ts";
 import { noUnnormalizedIdentityComparison } from "../diagnostics/security/no-unnormalized-identity-comparison.ts";
 import { noUnsafeArchiveExtraction } from "../diagnostics/security/no-unsafe-archive-extraction.ts";
 import { noUnsafeDeserialization } from "../diagnostics/security/no-unsafe-deserialization.ts";
@@ -322,6 +327,7 @@ export const DIAGNOSTICS: Diagnostic[] = [
   noSequentialIndependentAwaits,
   // reliability
   noCacheWithoutTtl,
+  noCreateBeforeStatusClaim,
   noCrossRequestStateMutation,
   noDroppedAbortSignal,
   noErrorCauseDiscarded,
@@ -335,6 +341,7 @@ export const DIAGNOSTICS: Diagnostic[] = [
   noMissingStreamErrorHandler,
   noMissingWebsocketErrorHandler,
   noRetryAmplification,
+  noSwallowedWriteFailure,
   noThrowInFinally,
   noUnboundedModuleCache,
   noUncatchableSignalHandler,
@@ -362,9 +369,11 @@ export const DIAGNOSTICS: Diagnostic[] = [
   noPredictableSecurityToken,
   noPrototypePollution,
   noSecretInPublicEnvVar,
+  noSecurityCheckSwitchedOff,
   noSensitiveDataInJwtPayload,
   noSensitiveDataInLogs,
   noShellCommandFromInput,
+  noSignatureOverTimestampOnly,
   noSqlTemplateInterpolation,
   noSsrfUnvalidatedUrl,
   noStateChangeOnGet,
@@ -375,6 +384,7 @@ export const DIAGNOSTICS: Diagnostic[] = [
   noTaintedSinkViaHelper,
   noTimingUnsafeSecretCompare,
   noUnanchoredSecurityRegex,
+  noUnlimitedOtpAttempts,
   noUnnormalizedIdentityComparison,
   noUnsafeArchiveExtraction,
   noUnsafeDeserialization,

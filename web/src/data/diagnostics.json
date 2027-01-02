@@ -1,13 +1,13 @@
 {
   "generatedFrom": "node.doctor registry",
-  "total": 200,
-  "defaultOn": 148,
+  "total": 205,
+  "defaultOn": 153,
   "optIn": 52,
   "byCategory": {
     "Performance": 13,
-    "Security": 75,
+    "Security": 78,
     "Maintainability": 16,
-    "Reliability": 49,
+    "Reliability": 51,
     "Bugs": 47
   },
   "categoryWeights": {
@@ -853,6 +853,22 @@
       "disabledWhen": [],
       "optIn": false,
       "recommendation": "Make the test depend on runtime state, or delete the dead branch. If you meant to compare, use `===` instead of `=`; if assigning a constant in the condition is deliberate, wrap it in extra parentheses: `while ((x = 0))`."
+    },
+    {
+      "id": "no-create-before-status-claim",
+      "title": "Record is created before the status that allows it is claimed",
+      "category": "Reliability",
+      "severity": "warn",
+      "scope": "file",
+      "tags": [
+        "database",
+        "race-condition"
+      ],
+      "requires": [],
+      "requiresAny": [],
+      "disabledWhen": [],
+      "optIn": false,
+      "recommendation": "Change the status first, in one statement that also checks it: `findOneAndUpdate({ id, status: \"PENDING\" }, { status: \"APPROVED\" })`, or `UPDATE … SET status = 'APPROVED' WHERE id = ? AND status = 'PENDING'` and look at the number of rows. Create the record only if that changed a row, and set the status back if creating fails."
     },
     {
       "id": "no-cross-request-state-mutation",
@@ -2040,6 +2056,22 @@
       "recommendation": "Drop the public prefix and read it only on the server (a route handler, a server action, `getServerSideProps`), then return just the derived result to the client. These prefixes are not a naming convention — measured by building both, Next 16.3.4 inlined `NEXT_PUBLIC_API_SECRET` into `.next/static/chunks/` and Vite inlined `VITE_API_SECRET` into `dist/assets/`, while the same variable without the prefix appeared in neither. Nothing warns, the build succeeds, and the value is then in a CDN-cached static asset. If it has already shipped, rotating it is the only remedy."
     },
     {
+      "id": "no-security-check-switched-off",
+      "title": "Security check is switched off by a constant",
+      "category": "Security",
+      "severity": "warn",
+      "scope": "file",
+      "tags": [
+        "auth",
+        "control-flow"
+      ],
+      "requires": [],
+      "requiresAny": [],
+      "disabledWhen": [],
+      "optIn": false,
+      "recommendation": "Take the switch from the environment again (`process.env.NODE_ENV === \"production\"`), and test the check before it goes live: the list may be out of date. If the check is no longer wanted, delete it and take it off the routes, so that nobody counts on it."
+    },
+    {
       "id": "no-send-after-next",
       "title": "Response sent after calling next()",
       "category": "Bugs",
@@ -2162,6 +2194,22 @@
       "disabledWhen": [],
       "optIn": false,
       "recommendation": "Drop the `shell` option and pass an argument array: `spawn(\"convert\", [file])`. The arguments then go to `execve`, where a `;` is just a semicolon — measured on Node 22, `spawnSync(\"echo\", [\"$(id)\"])` prints the literal string, while adding `{ shell: true }` runs `id`. If you only need a PATH lookup, resolve the binary yourself; if you are on Windows and need `.cmd`, name the interpreter (`spawn(\"cmd\", [\"/c\", \"npm\", ...])`). For `exec`, use `execFile` with an array instead — never pass a caller-controlled string as the command."
+    },
+    {
+      "id": "no-signature-over-timestamp-only",
+      "title": "Request signature covers the timestamp but not the body",
+      "category": "Security",
+      "severity": "warn",
+      "scope": "file",
+      "tags": [
+        "auth",
+        "crypto"
+      ],
+      "requires": [],
+      "requiresAny": [],
+      "disabledWhen": [],
+      "optIn": false,
+      "recommendation": "Sign the timestamp together with the raw request body, on both sides: createHmac(\"sha256\", secret).update(`${timestamp}.${rawBody}`). Keep the check that the timestamp is recent, and refuse a signature that was already used if the request must not run twice."
     },
     {
       "id": "no-sparse-array-iteration",
@@ -2343,6 +2391,22 @@
       "disabledWhen": [],
       "optIn": true,
       "recommendation": "Do something with the error: log it (`log.error(err)`), rethrow it (`throw err`), forward it (`next(err)`), or return a meaningful fallback. An empty catch hides the failure entirely."
+    },
+    {
+      "id": "no-swallowed-write-failure",
+      "title": "Helper hides a failed write from callers that ignore its answer",
+      "category": "Reliability",
+      "severity": "warn",
+      "scope": "project",
+      "tags": [
+        "database",
+        "error-handling"
+      ],
+      "requires": [],
+      "requiresAny": [],
+      "disabledWhen": [],
+      "optIn": false,
+      "recommendation": "Let the error reach the caller: drop the `catch`, or log and `throw` again. If the helper has to return a result, make a failure differ from \"nothing matched\" and check it at every write."
     },
     {
       "id": "no-sync-bcrypt-in-request-path",
@@ -2864,6 +2928,21 @@
       "disabledWhen": [],
       "optIn": false,
       "recommendation": "Implement it, or make the gap loud — `throw new Error(\"applyDiscount is not implemented\")` fails on the first call instead of returning `undefined` into arithmetic three layers away. An empty body that a comment admits is unfinished passes type checking, passes a test written against the same misunderstanding, and ships."
+    },
+    {
+      "id": "no-unlimited-otp-attempts",
+      "title": "One-time code can be guessed without a limit",
+      "category": "Security",
+      "severity": "warn",
+      "scope": "file",
+      "tags": [
+        "auth"
+      ],
+      "requires": [],
+      "requiresAny": [],
+      "disabledWhen": [],
+      "optIn": false,
+      "recommendation": "Count wrong answers on the stored record and refuse after about five, even if the next one is right. Count in the same statement that checks the limit, so that parallel requests cannot share one try: `findOneAndUpdate({ phone, tries: { $lt: 5 } }, { $inc: { tries: 1 } })`. Carry the count over when a new code is sent. A limit per IP address alone does not help, because guesses can come from many addresses."
     },
     {
       "id": "no-unnormalized-identity-comparison",

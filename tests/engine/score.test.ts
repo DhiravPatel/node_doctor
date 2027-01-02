@@ -7,7 +7,7 @@ const diag = (category: Category, severity: Severity): Finding =>
   ({ category, severity }) as Finding;
 
 describe("calculateScore", () => {
-  test("worked example: 2000 lines, 3 Security errors + 4 Performance warnings → 89 healthy", () => {
+  test("worked example: 2000 lines, 3 Security errors + 4 Performance warnings → 72 needs work", () => {
     const findings = [
       diag("Security", "error"),
       diag("Security", "error"),
@@ -21,8 +21,9 @@ describe("calculateScore", () => {
     // weighted = 3*(3*2.0) + 4*(1*1.0) = 18 + 4 = 22
     assert.equal(score.weighted, 22);
     assert.equal(score.perThousandLines, 11);
-    assert.equal(score.score, 89);
-    assert.equal(score.label, "healthy");
+    // density penalty 11; error penalty = 10 * log2(1 + 18/3) = 28
+    assert.equal(score.score, 72);
+    assert.equal(score.label, "needs work");
   });
 
   test("empty findings → perfect score", () => {
@@ -51,6 +52,32 @@ describe("calculateScore", () => {
     const score = calculateScore([diag("Security", "error")], { totalLines: 0 });
     assert.equal(score.score, 0);
     assert.ok(Number.isFinite(score.perThousandLines));
+  });
+
+  test("clean code around it does not dilute an error", () => {
+    const one = calculateScore([diag("Security", "error")], { totalLines: 700_000 });
+    assert.equal(one.score, 84);
+    assert.equal(one.label, "needs work", "never healthy with an open error");
+    const many = calculateScore(Array.from({ length: 64 }, () => diag("Reliability", "error")), { totalLines: 700_000 });
+    assert.equal(many.label, "critical");
+    assert.ok(many.score > 0 && many.score < 50, String(many.score));
+  });
+
+  test("warnings, and errors in code nothing calls, count by density only", () => {
+    const warns = calculateScore(Array.from({ length: 40 }, () => diag("Bugs", "warn")), { totalLines: 700_000 });
+    assert.deepEqual([warns.score, warns.label], [100, "healthy"]);
+    const dead = calculateScore([{ ...diag("Security", "error"), uncalled: "old" }], { totalLines: 700_000 });
+    assert.deepEqual([dead.score, dead.label], [100, "healthy"]);
+  });
+
+  test("every error fixed is worth something, and none makes it worse", () => {
+    let last = -1;
+    for (let n = 30; n >= 0; n--) {
+      const { score } = calculateScore(Array.from({ length: n }, () => diag("Security", "error")), { totalLines: 100_000 });
+      assert.ok(score >= last, `${n} errors: ${score} after ${last}`);
+      last = score;
+    }
+    assert.equal(last, 100);
   });
 
   test("byCategory counts every category", () => {

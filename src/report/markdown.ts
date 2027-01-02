@@ -12,7 +12,7 @@ import { plainMarkdown } from "./printable.ts";
 export const SUMMARY_MARKER = "<!-- node-doctor:summary -->";
 
 const SEVERITY_ICON: Record<string, string> = { error: "🔴", warn: "🟡" };
-const scoreEmoji = (score: number): string => (score >= 75 ? "🟢" : score >= 50 ? "🟡" : "🔴");
+const scoreEmoji = (label: string): string => (label === "healthy" ? "🟢" : label === "needs work" ? "🟡" : "🔴");
 
 const escapeCell = (s: string): string => plainMarkdown(s).replace(/\|/g, "\\|").trim();
 /** Inside a code span, where a backtick would end the span. */
@@ -37,7 +37,7 @@ export const renderReportMarkdown = (report: ScanReport): string => {
   const lines: string[] = [];
   lines.push(`## node.doctor — ${escapeCell(project.name)}`);
   lines.push("");
-  lines.push(`**${scoreEmoji(score.score)} ${score.score}/100** (${score.label}) · ${errors} error(s) · ${findings.length - errors} warning(s) · ${project.analyzedFileCount} files`);
+  lines.push(`**${scoreEmoji(score.label)} ${score.score}/100** (${score.label}) · ${errors} error(s) · ${findings.length - errors} warning(s) · ${project.analyzedFileCount} files`);
   lines.push("");
   if (!project.complete) {
     lines.push(`> ⚠️ ${project.parseFailures.length} file(s) could not be parsed — results are incomplete.`);
@@ -67,7 +67,7 @@ export const renderDeltaMarkdown = (
   lines.push(`## node.doctor${options.projectName ? ` — ${escapeCell(options.projectName)}` : ""}`);
   lines.push("");
   if (options.headScore) {
-    lines.push(`Health score: **${scoreEmoji(options.headScore.score)} ${options.headScore.score}/100** (${options.headScore.label})`);
+    lines.push(`Health score: **${scoreEmoji(options.headScore.label)} ${options.headScore.score}/100** (${options.headScore.label})`);
     lines.push("");
   }
 

@@ -49,6 +49,11 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * person connected by hand are a few, unless the list came with the request or is
  * everybody's (`findAll()`).
  *
+ * The order somebody gave a list by dragging its rows, saved as each row's place, is as long
+ * as one screen (`savesOrder`, decided in `refute`, and only for a list the request brought):
+ *
+ * ✅ await Promise.all(input.ids.map((id, position) => db.plan.update({ where: { id }, data: { position } })));
+ *
  * A list checked first is as long as the check allows, up to a hundred:
  *
  * ✅ if (ids.length > 50) return res.status(400).end(); await Promise.all(ids.map(remove));
@@ -580,6 +585,23 @@ const runsInTurn = (mapper: PerElement, isLocal: IsLocal, ctx: FileView): boolea
   return queries.length > 0 && started.every((n) => isQueued(n) || isValue(n));
 };
 
+const PLACE_COLUMN = /^(?:position|order|rank|index|sequence|sort_?order|display_?order|order_?index)$/i;
+
+/** `ids.map((id, position) => db.plan.update({ where: { id }, data: { position } }))`: is the place in the list all that is written? */
+const savesOrder = ({ body, fn }: PerElement, isLocal: IsLocal): boolean => {
+  const place = (fn?.params as AstNode[] | undefined)?.[1];
+  const started = startedWork(body, isLocal);
+  const first = started[0];
+  if (place?.type !== "Identifier" || !first || !started.every((n) => n.start >= first.start && n.end <= first.end)) return false;
+  const isPlace = (value: AstNode): boolean => (value.type === "BinaryExpression" ? isPlace(value.left) && value.right.type === "Literal" : value.type === "Identifier" && value.name === place.name);
+  // The only column written, so a new row that also notes its place is not this.
+  const isOnlyPlace = (n: AstNode): boolean => {
+    const [column, ...more] = n.type === "ObjectExpression" ? (n.properties as AstNode[]) : [];
+    return column?.type === "Property" && more.length === 0 && PLACE_COLUMN.test(String(column.key?.name ?? column.key?.value)) && isPlace(column.value as AstNode);
+  };
+  return collectDescendants(first, (n) => n.type === "CallExpression" && /^update/.test(getMethodName(n) ?? ""), undefined, true).some((n) => findDescendant(n, isOnlyPlace) !== null);
+};
+
 /** The `T` of `T[]`, `readonly T[]`, `Array<T>`. */
 const elementType = (raw: AstNode | null | undefined): AstNode | null => {
   const type = raw?.type === "TSTypeAnnotation" ? (raw.typeAnnotation as AstNode) : raw;
@@ -644,10 +666,12 @@ export const noUnboundedPromiseAll = defineDiagnostic({
       open.delete(fan.each.body);
       return local;
     };
-    return !fanOutsOf(node, view).some(
-      ({ collection, each }) =>
-        producesWork(each, isLocal, view) && !isBoundedCollection(collection, view, 3) && !listsClosedNames(collection, module, graph) && sourceOfLongList(collection, module, graph) !== null,
-    );
+    return !fanOutsOf(node, view).some(({ collection, each }) => {
+      if (!producesWork(each, isLocal, view) || isBoundedCollection(collection, view, 3) || listsClosedNames(collection, module, graph)) return false;
+      const source = sourceOfLongList(collection, module, graph);
+      // A whole table numbered anew is as long as the table.
+      return source !== null && !(source.kind === "request" && savesOrder(each, isLocal));
+    });
   },
   create: (ctx) => ({
     CallExpression: (node) => {

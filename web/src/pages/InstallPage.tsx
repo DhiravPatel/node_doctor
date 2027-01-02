@@ -6,7 +6,7 @@ import "../pages.css";
 const PKG = "@dhiravpatel/node-doctor";
 
 const FIRST_OUTPUT = `  node.doctor v1.0.1  checkout-service
-  148 files · 21,904 lines · 112/200 diagnostics active
+  148 files · 21,904 lines · 112/205 diagnostics active
   detected: typescript esm express prisma
 
   ██████░░░░░░░░░░░░░░░░░░░░░░░░  21/100  critical

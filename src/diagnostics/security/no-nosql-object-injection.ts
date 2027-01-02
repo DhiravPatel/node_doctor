@@ -9,6 +9,7 @@ import {
   findEnclosingFunction,
   getObjectProperty,
   isSecurityShaped,
+  unwrapChain,
 } from "../../core/ast.ts";
 import { findDescendant } from "../../core/walk.ts";
 import { constInitializer, destructuredMember, holdsOneValue } from "../../core/scope.ts";
@@ -24,9 +25,15 @@ import type { Binding, ScopeResolver } from "../../core/scope.ts";
  * We only fire on the unambiguous shapes: the whole request container as the
  * filter, a top-level spread of caller data, or a `$where` built from input. One
  * uncast body field is reported only where `{ "$ne": null }` changes the outcome
- * by itself: it picks what a bulk write touches, or it is the secret the lookup
- * is meant to check. An ordinary `findOne({ id })` stays silent, and so does any
+ * by itself: it picks what a bulk write touches or a `find` returns, or it is the
+ * secret the lookup is meant to check. An ordinary `findOne({ id })` or `updateOne({ id })` stays
+ * silent, as an operator there gets one other record (measured: 258 more sites, 200 of
+ * them in one backend), and so does any
  * field the handler casts or checks.
+ *
+ * A `$match` stage is reported for one raw field too, when nothing else in the pipeline
+ * ties the result to the caller. Mongoose casts a `find` filter by the schema but hands a
+ * pipeline to the server as it is, and `?id[$ne]=x` makes one record into all of them.
  *
  * ❌ User.findOne(req.query);
  * ❌ const { query } = req; User.find(query);
@@ -34,6 +41,7 @@ import type { Binding, ScopeResolver } from "../../core/scope.ts";
  * ❌ User.find({ $where: "this.name == '" + req.query.n + "'" });
  * ❌ Event.deleteMany({ groupId: req.body.groupId });  // {"$ne": null} matches every row
  * ❌ User.findOne({ resetToken: req.body.token });     // {"$ne": null} matches any token
+ * ❌ Lead.aggregate([{ $match: { lead_id: request.input("lead_id") } }]); // ?lead_id[$ne]=x
  * ✅ User.findOne({ email: String(req.body.email) }); // explicit scalar field
  * ✅ Event.deleteMany({ groupId: String(req.body.groupId) });
  * ✅ User.findById(req.params.id); // scalar id, cast by the driver
@@ -139,8 +147,8 @@ const isRequestDerivedKeySet = (
   return false;
 };
 
-/** Writes that touch every document the filter matches. */
-const BULK_WRITES = new Set(["deleteMany", "updateMany"]);
+/** Calls that touch or return every document the filter matches. */
+const BULK_METHODS = new Set(["deleteMany", "updateMany", "find"]);
 
 /**
  * Does knowing this field prove who the caller is? `isSecurityShaped` also accepts
@@ -153,7 +161,7 @@ const ORM_OPTION_KEYS = ["where", "data", "select", "include"];
 
 /** Parsed-body reads. Path params are always strings, so they are not here. */
 const BODY_PATHS = new Set(["req.body", "request.body", "ctx.request.body"]);
-const ADONIS_CONTAINER_METHODS = new Set(["body", "all", "only", "except"]);
+const ADONIS_CONTAINER_METHODS = new Set(["body", "all", "only", "except", "qs"]);
 const REQUEST_NAMES = new Set(["req", "request", "ctx.request"]);
 
 /** `request.body()` / `request.input("x")`: the method, when called on a request. */
@@ -163,8 +171,18 @@ const requestMethod = (node: AstNode): string | null => {
   return receiver !== null && REQUEST_NAMES.has(receiver) ? getMethodName(node) : null;
 };
 
+/** `x as string`, `x!` and `(x)` say something to the compiler and change nothing at run time. */
+const bare = (node: AstNode | null | undefined): AstNode | null => {
+  let n = unwrapChain(node);
+  while (n && (n.type === "TSAsExpression" || n.type === "TSNonNullExpression" || n.type === "TSSatisfiesExpression" || n.type === "ParenthesizedExpression")) {
+    n = unwrapChain(n.expression as AstNode);
+  }
+  return n;
+};
+
 /** Is this the whole parsed body? `const body = req.body` and `const { body } = req` count. */
-const isBodyContainer = (node: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+const isBodyContainer = (written: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+  const node = bare(written);
   if (!node || depth > 3) return false;
   const path = staticMemberPath(node);
   if (path !== null && BODY_PATHS.has(path)) return true;
@@ -176,11 +194,26 @@ const isBodyContainer = (node: AstNode | null | undefined, scope: ScopeResolver,
   return method !== null && ADONIS_CONTAINER_METHODS.has(method);
 };
 
+/** `req.params.id`, or AdonisJS's `request.params().id`. */
+const isPathParam = (node: AstNode | null): boolean => {
+  if (node?.type !== "MemberExpression") return false;
+  const object = bare(node.object as AstNode);
+  return /(?:^|\.)params$/.test(staticMemberPath(object) ?? "") || (object !== null && /^params?$/.test(requestMethod(object) ?? ""));
+};
+
 /** Is this one field of the parsed body, exactly as the caller sent it? */
-const isRawBodyField = (node: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+const isRawBodyField = (written: AstNode | null | undefined, scope: ScopeResolver, depth = 0): boolean => {
+  const node = bare(written);
   if (!node || depth > 3) return false;
   if (node.type === "MemberExpression") return isBodyContainer(node.object as AstNode, scope);
   if (node.type === "CallExpression") return requestMethod(node) === "input";
+  // `input("id") ?? input("order_id")`, with a fixed default, or after a path parameter that
+  // this route may not have.
+  if (node.type === "LogicalExpression" && node.operator !== "&&") {
+    const sides = [bare(node.left as AstNode), bare(node.right as AstNode)];
+    const raw = sides.filter((side) => isRawBodyField(side, scope, depth + 1));
+    return raw.length > 0 && sides.every((side) => raw.includes(side) || side?.type === "Literal" || isPathParam(side));
+  }
   if (node.type !== "Identifier") return false;
   const binding = scope.getBinding(String(node.name), node);
   if (!binding?.initNode || !holdsOneValue(binding)) return false;
@@ -197,7 +230,14 @@ const findDeclarator = (node: AstNode | null | undefined): AstNode | null => {
   return current ?? null;
 };
 
-const CHECKING_NAME_RE = /valid|sanit|schema|parse|assert|check|cast|^is[A-Z]|^(String|Number|BigInt|ObjectId)$/i;
+const CHECKING_NAME_RE = /valid|sanit|schema|parse|assert|check(?!out|-?_?in(?![a-z]))|cast|^is[A-Z]|^(String|Number|BigInt|ObjectId)$/i;
+/** Is this written as a field of an object, or as the argument of a call that checks nothing? */
+const isHandedOn = (node: AstNode): boolean => {
+  const parent = node.parent as AstNode | undefined;
+  if (parent?.type === "Property") return true;
+  return parent?.type === "CallExpression" && parent.callee !== node && !/^(?:test|exec|match|includes|has|isNaN)$/.test(getMethodName(parent) ?? "") && !CHECKING_NAME_RE.test(getMethodName(parent) ?? staticMemberPath(parent.callee as AstNode) ?? "");
+};
+
 /** `validateUser(request)` identifies the caller; it says nothing about the body. */
 const AUTH_CHECK_RE = /user|auth|token|session|login|admin|permission|role/i;
 
@@ -206,7 +246,8 @@ const AUTH_CHECK_RE = /user|auth|token|session|login|admin|permission|role/i;
  * `typeof x`, a cast or check that takes it, a method called on it (an object has
  * no `.trim()`), or a validator given the body or the request as a whole.
  */
-const isTypeChecked = (value: AstNode, scope: ScopeResolver): boolean => {
+const isTypeChecked = (written: AstNode, scope: ScopeResolver): boolean => {
+  const value = bare(written) ?? written;
   const fn = findEnclosingFunction(value);
   if (!fn) return false;
   const bindingOf = (n: AstNode): unknown =>
@@ -223,6 +264,8 @@ const isTypeChecked = (value: AstNode, scope: ScopeResolver): boolean => {
       const callee = n.callee as AstNode | undefined;
       const name = staticMemberPath(callee) ?? getMethodName(n) ?? "";
       const last = name.split(".").pop() ?? "";
+      // `find({ id: String(id) })` cleans what that query gets, and leaves `id` as it was.
+      if (name === "String" && isHandedOn(n)) return false;
       if (!CHECKING_NAME_RE.test(name) && !CHECKING_NAME_RE.test(last)) return false;
       if (args.some((a) => isTarget(a) || findDescendant(a, (d) => isTarget(d)) !== null)) return true;
       if (AUTH_CHECK_RE.test(last)) return false;
@@ -256,6 +299,53 @@ const isNarrowedElsewhere = (filter: AstNode, field: AstNode, scope: ScopeResolv
     return !isRawBodyField(value, scope);
   });
 
+const keyOf = (prop: AstNode): string | null => {
+  const key = prop.key as AstNode | undefined;
+  const name = prop.computed ? null : key?.type === "Identifier" ? key.name : key?.type === "Literal" ? key.value : null;
+  return typeof name === "string" ? name : null;
+};
+
+/**
+ * Is this the stage a pipeline starts from? One further on, or added with
+ * `...(status ? [{ $match }] : [])`, picks among rows that are chosen already, and one in
+ * a `$lookup` filters what is joined.
+ */
+const isFirstStage = (match: AstNode): boolean => {
+  const stage = match.parent as AstNode | undefined;
+  const pipeline = stage?.parent as AstNode | undefined;
+  if (pipeline?.type !== "ArrayExpression" || pipeline.elements[0] !== stage) return false;
+  const holder = pipeline.parent as AstNode | undefined;
+  return holder?.type === "VariableDeclarator" || (holder?.type === "CallExpression" && getMethodName(holder) === "aggregate");
+};
+
+/** The object a `$match` holds, in place or under a name that keeps it. */
+const stageObject = (value: AstNode | null, scope: ScopeResolver): { object: AstNode; binding: Binding | null } | null => {
+  if (value?.type === "ObjectExpression") return { object: value, binding: null };
+  if (value?.type !== "Identifier") return null;
+  const binding = scope.resolveIdentifier(value);
+  const init = bare(constInitializer(binding));
+  return init?.type === "ObjectExpression" ? { object: init, binding } : null;
+};
+
+/**
+ * Is anything else done to the named filter that may tie it to the caller? `match.owner =
+ * user.id` does, also behind a role check, and so may a function that is given the filter.
+ */
+const isNarrowedLater = (binding: Binding, object: AstNode, scope: ScopeResolver): boolean => {
+  const fn = findEnclosingFunction(object);
+  if (!fn) return true;
+  const isIt = (n: AstNode | null | undefined): boolean => n?.type === "Identifier" && n.name === binding.name && scope.resolveIdentifier(n) === binding;
+  return (
+    findDescendant(fn, (n) => {
+      if (n.type === "AssignmentExpression" && n.left?.type === "MemberExpression" && isIt(n.left.object as AstNode)) {
+        const value = n.right as AstNode;
+        return value.type !== "Literal" && !isRawBodyField(value, scope);
+      }
+      return (n.type === "CallExpression" || n.type === "NewExpression") && ((n.arguments as AstNode[]) ?? []).some(isIt);
+    }) !== null
+  );
+};
+
 /** The app or this file strips operators before any filter is built. */
 const SANITIZED_FILE_RE = /mongo-?sanitize|sanitizeFilter/i;
 
@@ -268,6 +358,28 @@ export const noNosqlObjectInjection = defineDiagnostic({
   recommendation:
     "Never pass a raw request object as a filter. Whitelist expected fields and cast each to a scalar (e.g. `String(req.body.email)`), and never build a `$where` clause from input.",
   create: (ctx) => ({
+    // (e) One raw field that decides what a pipeline starts from.
+    Property: (node) => {
+      if (keyOf(node) !== "$match" || !isFirstStage(node)) return;
+      const stage = stageObject(bare(node.value as AstNode), ctx.scope);
+      if (!stage) return;
+      const field = ((stage.object.properties as AstNode[]) ?? []).find((p) => p.type === "Property" && isRawBodyField(p.value as AstNode, ctx.scope));
+      if (!field || isNarrowedElsewhere(stage.object, field, ctx.scope)) return;
+      if (stage.binding && isNarrowedLater(stage.binding, stage.object, ctx.scope)) return;
+      // Another stage of the same pipeline may hold the owner.
+      const pipeline = (node.parent?.parent ?? null) as AstNode | null;
+      const narrowed = ((pipeline?.type === "ArrayExpression" ? pipeline.elements : []) as AstNode[]).some((other) => {
+        const match = other && other !== node.parent ? getObjectProperty(other, "$match") : null;
+        const object = match && stageObject(bare(match.value as AstNode), ctx.scope)?.object;
+        return match !== null && (!object || isNarrowedElsewhere(object, node, ctx.scope));
+      });
+      if (narrowed || isTypeChecked(field.value as AstNode, ctx.scope) || SANITIZED_FILE_RE.test(ctx.sourceText)) return;
+      const name = keyOf(field) ?? "field";
+      ctx.report(
+        field.value as AstNode,
+        `\`${name}\` reaches \`$match\` exactly as the caller sent it, and a pipeline is not cast by the schema. Sending \`{"$ne": "x"}\` for it (in a URL: \`?${name}[$ne]=x\`) matches every other record, not one. Cast it first: \`String(${name})\`.`,
+      );
+    },
     CallExpression: (node) => {
       const method = getMethodName(node);
       if (!method || !FILTER_METHODS.has(method)) return;
@@ -285,7 +397,7 @@ export const noNosqlObjectInjection = defineDiagnostic({
 
       if (arg0.type !== "ObjectExpression") return;
       const ormOptions = ORM_OPTION_KEYS.some((key) => getObjectProperty(arg0, key) !== null);
-      const bulk = BULK_WRITES.has(method);
+      const bulk = BULK_METHODS.has(method);
       for (const prop of (arg0.properties as AstNode[]) ?? []) {
         // (b) Top-level spread of caller-controlled data into the filter.
         if (prop.type === "SpreadElement" && isRequestDerivedKeySet(prop.argument as AstNode, ctx.scope)) {

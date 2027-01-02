@@ -12,7 +12,7 @@ import {
   unwrapChain,
 } from "../../core/ast.ts";
 import { collectDescendants, findDescendant } from "../../core/walk.ts";
-import { isComposedByHand } from "../../core/list-size.ts";
+import { isComposedByHand, isLongByThisFile } from "../../core/list-size.ts";
 import { constInitializer, fixedNumber } from "../../core/scope.ts";
 import { isDbReceiver, isTransactionHandle } from "../../core/db-receiver.ts";
 import {
@@ -128,6 +128,14 @@ import { QUERY_METHODS } from "../../core/signals.ts";
  *
  * A `for…of`/`for…in` loop iterates a collection by construction, so shapes
  * 2, 3 and 4 do not apply to it.
+ *
+ * ## Error or warning
+ *
+ * What makes an N+1 dangerous is a list that grows. It is an error when this file gives a
+ * reason to think one of the loops around the query is long: its list came with the request,
+ * or from a query without a limit (`isLongByThisFile`). `for (const c of cart.coupons)` or
+ * the rows of one contact are mostly a few, so without such a reason it is a warning.
+ * A `while`, or a count that is not the length of a list, says nothing either way: an error.
  *
  * ## Queries that do not say so by name
  *
@@ -604,6 +612,31 @@ const isPerElementQuery = (node: AstNode, loop: AstNode, ctx: DiagnosticContext)
   return true;
 };
 
+/** `rows` in `for (const r of rows)` and in `for (let i = 0; i < rows.length; i++)`; null when the loop does not walk a list. */
+const walkedList = (loop: AstNode): AstNode | null => {
+  if (loop.type === "ForOfStatement" || loop.type === "ForInStatement") return loop.right as AstNode;
+  const limit = loop.type === "ForStatement" && loop.test?.type === "BinaryExpression" ? unwrapChain(loop.test.right as AstNode) : null;
+  return limit?.type === "MemberExpression" && !limit.computed && limit.property.name === "length" ? (limit.object as AstNode) : null;
+};
+
+const CALLS_PER_ELEMENT = /^(?:map|forEach|flatMap|reduce)$/;
+
+/** Does any loop around the query, `rows.map(async (r) => { … })` among them, have a list that this file shows to be long? */
+const isLongLoop = (node: AstNode, ctx: DiagnosticContext, isLongList: (list: AstNode) => boolean): boolean => {
+  for (let n = node.parent as AstNode | null | undefined; n; n = n.parent as AstNode | null | undefined) {
+    if (isFunctionLike(n)) {
+      const call = n.parent as AstNode | null | undefined;
+      if (call?.type !== "CallExpression" || !(call.arguments as AstNode[]).includes(n)) return false;
+      const list = CALLS_PER_ELEMENT.test(getMethodName(call) ?? "") ? receiverOf(call) : null;
+      if (list && isLongList(list)) return true;
+    } else if (LOOP_TYPES.has(n.type) && !iteratesFixedList(n, ctx)) {
+      const list = walkedList(n);
+      if (!list || isLongList(list)) return true;
+    }
+  }
+  return false;
+};
+
 /** The outermost loop around the query in its own function. */
 const outermostLoop = (loop: AstNode): AstNode => {
   let outer = loop;
@@ -1063,6 +1096,8 @@ export const noQueryInLoop = defineDiagnostic({
     const isListQuery = (node: AstNode, loop: AstNode): boolean =>
       loop.type.startsWith("For") &&
       !walksKeys(loop, ctx) && !isOverBatches(loop) && !bringsOwnFilter(node, loop, ctx) && !stopsAtAnswer(node, loop, ctx) && isPerElementQuery(node, loop, ctx);
+    const isLongList = onceIn((list) => isLongByThisFile(list, ctx));
+    const report = (node: AstNode, message: string): void => ctx.report(node, message, isLongLoop(node, ctx, isLongList) ? undefined : { severity: "warn" });
     const perQuery = `A database query runs once per loop iteration — N round trips instead of one. ${BATCH_IT}`;
     return {
       CallExpression: (node) => {
@@ -1070,19 +1105,19 @@ export const noQueryInLoop = defineDiagnostic({
         const loop = kind && growingLoop(node, ctx);
         if (!loop || isSentBeside(node, loop) || expectsDuplicate(node, loop) || answersFailure(node, loop, ctx)) return;
         if (kind === "query") {
-          if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) ctx.report(node, perQuery);
+          if (isPerElementQuery(node, loop, ctx) && !buildsEntity(node, ctx)) report(node, perQuery);
         } else if (kind === "transaction") {
-          if (isListQuery(node, loop)) ctx.report(node, perQuery);
+          if (isListQuery(node, loop)) report(node, perQuery);
         } else if (kind === "insert") {
-          if (isListQuery(node, loop)) ctx.report(node, ONE_ROW_AT_A_TIME);
+          if (isListQuery(node, loop)) report(node, ONE_ROW_AT_A_TIME);
         } else if (isListQuery(node, loop)) {
-          ctx.report(node, `\`${getMethodName(node)}()\` runs a database query, and this loop waits for it once per item — N round trips one after another. ${BATCH_IT}`);
+          report(node, `\`${getMethodName(node)}()\` runs a database query, and this loop waits for it once per item — N round trips one after another. ${BATCH_IT}`);
         }
       },
       TaggedTemplateExpression: (node) => {
         if (!isAwaitedSqlTag(node)) return;
         const loop = growingLoop(node, ctx);
-        if (loop && isListQuery(node, loop)) ctx.report(node, perQuery);
+        if (loop && isListQuery(node, loop)) report(node, perQuery);
       },
     };
   },

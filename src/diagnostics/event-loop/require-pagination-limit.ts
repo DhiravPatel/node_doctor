@@ -1,6 +1,6 @@
 import { defineDiagnostic } from "../../core/types.ts";
 import type { AstNode, DiagnosticContext } from "../../core/types.ts";
-import { getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
+import { getCalleeName, getMethodName, getObjectProperty, getReceiverName, isFunctionLike, unwrapChain } from "../../core/ast.ts";
 import { constInitializer, destructuredMember } from "../../core/scope.ts";
 import { collectsKeys, isBoundedWhere, isOwnersUnexpired, isOwnersWindow, keyName, namesUniqueRows, resolveFilter, unwrapValue } from "../../core/query-filter.ts";
 import { prismaSchemaFor } from "../../core/prisma-schema.ts";
@@ -19,6 +19,7 @@ import { collectDescendants, findDescendant } from "../../core/walk.ts";
  * ✅ const rows = items.findMany();   // non-db receiver → not our concern
  * ✅ const rows = await optionRepository.findMany({ orgId });  // the project's own method
  * ✅ const keys = await prisma.apiKey.findMany({ where: { teamId } });  // one owner's rows
+ * ✅ const jobs = await prisma.job.findMany({ where: { planId } }); await deleteJobs(jobs);  // all have to go
  * ✅ await prisma.hold.findMany({ where: { userId: { in: ids }, expiresAt: { gt: new Date() } } });
  */
 
@@ -110,6 +111,31 @@ const expectsOneRow = (call: AstNode): boolean => {
   });
 };
 
+const REMOVES_RE = /^(?:delete|cancel|remove|unschedule)(?![a-z])/;
+
+/** Does the filter name what the rows belong to, however far: `step: { workflow: { teamId } }`? `{ not: id }` names all the others. */
+const namesOwnerSomewhere = (filter: AstNode | null): boolean =>
+  filter !== null &&
+  collectDescendants(
+    filter,
+    (n) => n.type === "Property" && /^(?:id|\w*[a-z]Id|\w+_id)$/.test(keyName(n) ?? "") && !["Literal", "ConditionalExpression"].includes(unwrapValue(n.value as AstNode).type),
+    (n) => n.type === "Property" && /^(?:not|none|notIn|NOT)$/.test(keyName(n) ?? ""),
+  ).some((p) => unwrapValue(p.value as AstNode).type !== "ObjectExpression" || getObjectProperty(unwrapValue(p.value as AstNode), "in") !== null);
+
+/**
+ * `const reminders = await …findMany({ where: { workflowId } }); await deleteReminders(reminders);`:
+ * read for nothing but to be removed with what they belong to. A `take` would leave the rest behind.
+ */
+const removesEveryRow = (call: AstNode, where: AstNode | undefined, ctx: DiagnosticContext): boolean => {
+  const made = call.parent?.type === "AwaitExpression" ? call.parent.parent : null;
+  const binding = made?.type === "VariableDeclarator" && made.id.type === "Identifier" ? ctx.scope.resolveIdentifier(made.id as AstNode) : null;
+  if (!binding || !namesOwnerSomewhere(resolveFilter(where, ctx))) return false;
+  const uses = collectDescendants(ctx.program, (n) => n.type === "Identifier" && n.name === binding.name && n !== binding.declNode && ctx.scope.resolveIdentifier(n) === binding);
+  const isRemoved = (n: AstNode): boolean => n.parent?.type === "CallExpression" && (n.parent.arguments as AstNode[]).includes(n) && REMOVES_RE.test((getCalleeName(n.parent) ?? "").split(".").pop()!);
+  const isLength = (n: AstNode): boolean => n.parent?.type === "MemberExpression" && n.parent.object === n && !n.parent.computed && n.parent.property.name === "length";
+  return uses.some(isRemoved) && uses.every((n) => isRemoved(n) || isLength(n));
+};
+
 /** What each `return` of a function gives back, or null when one gives nothing. */
 const returnedBy = (fn: AstNode): AstNode[] | null => {
   if (fn.body?.type !== "BlockStatement") return fn.body ? [fn.body as AstNode] : null;
@@ -164,7 +190,7 @@ export const requirePaginationLimit = defineDiagnostic({
       if (findDescendant(arg0, isBoundProp) !== null) return;
       if (isOwnMethod(arg0) || isOwnStaticMethod(node, ctx)) return;
       const where = getObjectProperty(arg0, "where")?.value as AstNode | undefined;
-      if (DEVELOPERS_TABLE_RE.test(receiver) || isOnePerListed(arg0, where, ctx) || isOneCountrysHolidays(receiver, where, ctx) || expectsOneRow(node)) return;
+      if (DEVELOPERS_TABLE_RE.test(receiver) || isOnePerListed(arg0, where, ctx) || isOneCountrysHolidays(receiver, where, ctx) || expectsOneRow(node) || removesEveryRow(node, where, ctx)) return;
       if (isBoundedWhere(where, node, receiver, ctx) || isOwnersWindow(where, ctx) || isOwnersUnexpired(where, ctx) || collectsKeys(node, arg0, where, ctx)) return;
 
       ctx.report(

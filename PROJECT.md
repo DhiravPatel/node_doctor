@@ -695,16 +695,27 @@ error every ~30 lines bottoms out at zero. The constant that encodes this is
 penalty):
 
 ```
-penalty = min(100, (per_kloc / 100) × 100)
-score   = max(0, round(100 − penalty))
+penalty = (per_kloc / 100) × 100
 ```
 
-**Step 4 — label the score:**
+**Step 4 — count the open errors.** Density alone lets enough clean code dilute anything:
+a 700,000-line backend with 64 errors came out at 100. An injection is no safer for the
+lines around it, so errors also cost points whatever the size. The cost grows with the
+logarithm: the first error costs most, and a large project with forty is not simply at 0.
+Warnings, and findings in functions nothing calls, count by density only.
+
+```
+open_errors   = Σ finding_weight of errors in code that is called
+error_penalty = 10 × log2(1 + open_errors / 3)
+score         = max(0, round(100 − max(penalty, error_penalty)))
+```
+
+**Step 5 — label the score:**
 
 | Score | Label |
 | --- | --- |
-| 75–100 | `healthy` |
-| 50–74 | `needs work` |
+| 75–100, and no open error | `healthy` |
+| 50–74, or higher with an open error | `needs work` |
 | 0–49 | `critical` |
 
 ### Worked example
@@ -714,14 +725,15 @@ A 2,000-line service with 3 Security errors and 4 Performance warnings:
 ```
 weighted_total = (3 × 3 × 2.0) + (4 × 1 × 1.0) = 18.0 + 4.0 = 22.0
 per_kloc       = (22.0 / 2000) × 1000          = 11.0
-penalty        = min(100, (11.0 / 100) × 100)  = 11.0
-score          = round(100 − 11.0)             = 89  → healthy
+penalty        = (11.0 / 100) × 100            = 11.0
+error_penalty  = 10 × log2(1 + 18.0 / 3)       = 28.1
+score          = round(100 − 28.1)             = 72  → needs work
 ```
 
-### Why density, not raw count
+### Why density for warnings, and not for errors
 
 A raw-count score would tell a 500k-line monolith it is hopeless and a 50-line
-script it is perfect, regardless of how careful each actually is. Density asks
+script it is perfect, regardless of how careful each actually is. For warnings, density asks
 the fair question: *given how much code there is, how concentrated are the
 problems?* A small file with one injection scores far worse than a large,
 well-kept service with the same single finding — which is exactly the signal you
